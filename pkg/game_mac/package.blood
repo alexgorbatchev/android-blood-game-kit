@@ -1,0 +1,41 @@
+Package {
+    name: "game_mac"
+    version: "0.1.0"
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
+        Dep { name: "game_hud" },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "game_render_set",
+            "game_render_clear",
+            "game_render_upload_mesh",
+            "game_render_free_mesh",
+            "game_render_upload_texture",
+            "game_host_top_inset_dp",
+            "game_host_bottom_inset_dp",
+            "game_host_left_inset_dp",
+            "game_host_right_inset_dp",
+            "game_host_poll_input",
+            "game_audio_start",
+            "game_audio_stop",
+            "game_audio_push",
+            "game_audio_queued_frames",
+            "game_mac_render_rgba",
+            "game_mac_shutdown",
+        ]
+        macos: Link {
+            c_sources: ["mac/scene3d_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Metal", "Foundation", "AudioToolbox"]
+        }
+    }
+}

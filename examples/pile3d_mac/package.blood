@@ -1,0 +1,19 @@
+Package {
+    name: "pile3d_mac"
+    version: "0.1.0"
+    entry: "pile3d_mac.main"
+    deps: [
+        Dep { name: "pile3d" },
+        Dep { name: "game_mac", allow_ffi: true },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
+        Dep { name: "game_hud" },
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+}

@@ -9,7 +9,7 @@ pub struct SafeArea {
 }
 
 pub fn SafeArea.desktop() -> SafeArea {
-    SafeArea { left: 16.0f32, top: 16.0f32, right: 16.0f32, bottom: 16.0f32 }
+    SafeArea { left: 16.0f32, top: 34.0f32, right: 16.0f32, bottom: 16.0f32 }
 }
 
 pub fn SafeArea.to_insets(sa: SafeArea) -> ui.Insets {

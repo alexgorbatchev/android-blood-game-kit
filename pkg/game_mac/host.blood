@@ -1,0 +1,6 @@
+namespace game_mac
+
+extern service MacHost {
+    fn render_rgba(width: u32, height: u32, mut out_rgba: [u8]) -> bool = "game_mac_render_rgba"
+    fn shutdown() = "game_mac_shutdown"
+}

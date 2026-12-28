@@ -1,0 +1,76 @@
+namespace pile3d_mac
+
+pub struct DesktopState {
+    pub model: pile3d.Model
+    pub bg_image: ui.ImageId = ui.ImageId.none()
+}
+
+fn draw_desktop(s: DesktopState, mut v: ui.View<pile3d.Msg>) {
+    v.stack("desktop_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if !s.bg_image.is_none() {
+            v.image("bg3d", v.vp(), s.bg_image)
+        }
+        pile3d.draw(s.model, mut v)
+        v.key(.Space, ui.Mods {}, .TogglePause)
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .Reset)
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMenu)
+        v.key(.Char { ch: '1' }, ui.Mods {}, .SetTool(.Grab))
+        v.key(.Char { ch: '2' }, ui.Mods {}, .SetTool(.Spawn))
+        v.key(.Char { ch: '3' }, ui.Mods {}, .SetTool(.Blast))
+    }
+}
+
+fn on_desktop(mut s: DesktopState, move msg: pile3d.Msg, move cmds: ui.Cmds<pile3d.Msg>) -> ui.Cmds<pile3d.Msg> {
+    pile3d.on(mut s.model, move msg, move cmds)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost } {
+        let init_w = 430.0f32
+        let init_h = 860.0f32
+        let sh = ui.Window.open(init_w, init_h, "3D Pile (Blood)", .Dark, .Standard)
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        defer game_mac.MacHost.shutdown()
+
+        let w = ui.Scene.open<pile3d.Msg>(512u64, init_w, init_h)
+        let state = DesktopState { model: pile3d.Model.new(game_hud.SafeArea.desktop()) }
+        state.model.vp_w = init_w
+        state.model.vp_h = init_h
+
+        let evs: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
+        let rgba: Vec<u8> = Vec.with_capacity(430u64 * 860u64 * 4u64)
+
+        while sh.is_open() {
+            let _ = sh.poll_inputs_with(16u64, mut evs, mut w, mut state, ui.OutlineText {}, draw_desktop, on_desktop)
+            if !sh.is_open() || w.quit { break }
+
+            let vp = w.slab.v.vp()
+            if vp.w > 1.0f32 && vp.h > 1.0f32 {
+                state.model.vp_w = vp.w
+                state.model.vp_h = vp.h
+            }
+            let ps = sh.pixel_size()
+            let rw = if ps.w > 16u32 { ps.w } else { state.model.vp_w.round().to_u32() }
+            let rh = if ps.h > 16u32 { ps.h } else { state.model.vp_h.round().to_u32() }
+
+            let now_ns = std.perf.now_ns()
+            pile3d.step_physics(mut state.model, now_ns)
+            pile3d.pump_audio(mut state.model)
+            pile3d.upload_scene(mut state.model)
+
+            let need = rw.to_u64() * rh.to_u64() * 4u64
+            if rgba.len() != need {
+                rgba = Vec.filled(need, 0u8)
+            }
+            if game_mac.MacHost.render_rgba(rw, rh, mut rgba.view_of_mut()) {
+                state.bg_image = sh.replace_image(state.bg_image, rgba.view_of(), rw.to_u64(), rh.to_u64())
+            }
+
+            w.invalidate()
+            let kind = w.step_host_with(state, mut sh, draw_desktop)
+            let _ = sh.present(mut w, kind, true)
+        }
+        0u8
+    }
+}

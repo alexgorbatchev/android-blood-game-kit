@@ -17,6 +17,9 @@ test:
 shaders:
     bash scripts/compile-shaders.sh
 
+run:
+    blood run pile3d_mac.main --release
+
 build:
     bash android/package.sh
 
