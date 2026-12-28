@@ -1,0 +1,42 @@
+Package {
+    name: "pile3d"
+    entry: "pile3d.main"
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "fletch_physics3d" },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_android_open",
+            "blood_android_close",
+            "blood_android_event",
+            "blood_android_snapshot",
+            "pile3d_scene_set",
+            "pile3d_scene_clear",
+            "pile3d_top_inset_dp",
+            "pile3d_bottom_inset_dp",
+        ]
+        common: Link {
+            c_sources: [
+                "android/host/native_activity.c",
+                "android/host/vulkan_android.c",
+                "android/host/vulkan_text_android.c",
+                "android/host/text_android.c",
+                "android/host/text_atlas_android.c",
+                "android/host/scene3d_vk.c",
+                "android/host/bootstrap_android.c",
+            ]
+            include_dirs: ["android"]
+            c_flags: ["-std=c23"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    }
+}

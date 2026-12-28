@@ -1,0 +1,6 @@
+.tmp/
+.state/
+.cache/
+dist/
+*.apk
+*.so

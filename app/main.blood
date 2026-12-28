@@ -1,0 +1,536 @@
+namespace pile3d
+
+@derive(Copy, Eq)
+pub enum HoldMode {
+    None,
+    Orbit,
+    Body,
+    Pour,
+}
+
+@derive(Copy)
+pub enum Msg {
+    TogglePause,
+    Reset,
+    ToggleMenu,
+    SetTool(Tool),
+    SetPaint(PaintMode),
+    SetBodies(f32),
+    SetGravity(f32),
+    SetBounce(f32),
+    SetZoom(f32),
+    ToggleSleep,
+    DropTen,
+    PtrDown { x: f32, y: f32 },
+    PtrMove { x: f32, y: f32 },
+    PtrUp,
+}
+
+pub struct Model {
+    pub world: fletch_physics3d.PhysicsWorld3D
+    pub recs: Vec<BodyRec>
+    pub insts: Vec<Scene3DInstance>
+    pub dice: Dice = Dice { state: 0x9E37_79B9u32 }
+    pub spawn_seq: u32 = 1000u32
+
+    pub orbit: Orbit = Orbit {}
+    pub zoom: f32 = 1.0f32
+    pub vp_w: f32 = 412.0f32
+    pub vp_h: f32 = 892.0f32
+    pub safe_top_dp: f32 = 82.0f32
+    pub safe_bottom_dp: f32 = 52.0f32
+
+    pub target_bodies: u32 = 80u32
+    pub gravity: f32 = 9.8f32
+    pub bounce: f32 = 0.25f32
+    pub sleeping: bool = true
+    pub paused: bool = false
+    pub menu_open: bool = false
+    pub tool: Tool = .Grab
+    pub paint: PaintMode = .Palette
+
+    pub hold: HoldMode = .None
+    pub last_x: f32 = 0.0f32
+    pub last_y: f32 = 0.0f32
+    pub grab_id: fletch_physics3d.Body3DId = fletch_physics3d.Body3DId { id: 0u32, gen: 0u32 }
+    pub grab_dist: f32 = 10.0f32
+
+    pub last_tick_ns: u64 = 0u64
+    pub sim_accum: f32 = 0.0f32
+    pub fps_smooth: f32 = 60.0f32
+    pub frame_count: u64 = 0u64
+}
+
+pub struct AppState {
+    pub surface: ui.android.Surface<Msg>
+    pub model: Model
+}
+
+fn tool_index(t: Tool) -> u64 {
+    match t {
+        .Grab => 0u64
+        .Spawn => 1u64
+        .Blast => 2u64
+    }
+}
+
+fn tool_from_index(i: u64) -> Tool {
+    match i {
+        0u64 => .Grab
+        1u64 => .Spawn
+        _ => .Blast
+    }
+}
+
+fn paint_index(p: PaintMode) -> u64 {
+    match p {
+        .Palette => 0u64
+        .Speed => 1u64
+        .Sleep => 2u64
+    }
+}
+
+fn paint_from_index(i: u64) -> PaintMode {
+    match i {
+        0u64 => .Palette
+        1u64 => .Speed
+        _ => .Sleep
+    }
+}
+
+fn is_dynamic_rec(recs: [BodyRec], id: fletch_physics3d.Body3DId) -> bool {
+    for r in recs {
+        if r.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn reset_pile(mut m: Model) {
+    m.hold = .None
+    populate_pile(
+        mut m.world,
+        mut m.recs,
+        mut m.dice,
+        m.target_bodies,
+        m.gravity,
+        m.bounce,
+        m.sleeping,
+    )
+    m.spawn_seq = m.target_bodies + 1u32
+}
+
+fn spawn_at_screen(mut m: Model, sx: f32, sy: f32) {
+    if m.recs.len() >= MAX_BODIES - 4u64 { return }
+    let ray = screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, sx, sy)
+    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let pt = if hit.hit {
+        hit.point.add(math.Vec3.new(0.0f32, 1.4f32, 0.0f32))
+    } else {
+        match ray_plane_y(ray, 3.0f32) {
+            .Some(p) => p
+            .None => math.Vec3.new(0.0f32, 5.0f32, 0.0f32)
+        }
+    }
+    let rec = spawn_pile_body(mut m.world, mut m.dice, m.spawn_seq, pt, m.bounce)
+    m.spawn_seq += 1u32
+    m.recs.push(rec)
+}
+
+fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
+    let ray = screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, sx, sy)
+    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let center = if hit.hit {
+        hit.point
+    } else {
+        match ray_plane_y(ray, 0.5f32) {
+            .Some(p) => p
+            .None => math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        }
+    }
+    let radius = 9.0f32
+    m.world.wake_all()
+    for r in m.recs {
+        if m.world.position(r.id) is .Some(pos) {
+            let delta = pos.sub(center)
+            let dist = delta.length()
+            if dist < radius {
+                let falloff = 1.0f32 - (dist / radius)
+                let dir = if dist > 0.05f32 {
+                    delta.scale(1.0f32 / dist)
+                } else {
+                    math.Vec3.Y
+                }
+                let imp = dir.scale(16.0f32 * falloff).add(math.Vec3.new(0.0f32, 9.5f32 * falloff, 0.0f32))
+                m.world.apply_impulse(r.id, imp)
+            }
+        }
+    }
+}
+
+fn step_physics(mut m: Model, now_ns: u64) {
+    if m.last_tick_ns == 0u64 || now_ns <= m.last_tick_ns {
+        m.last_tick_ns = now_ns
+        return
+    }
+    let dt_raw = ((now_ns - m.last_tick_ns).to_f64() / 1_000_000_000.0).to_f32()
+    m.last_tick_ns = now_ns
+    if dt_raw > 0.001f32 && dt_raw < 0.25f32 {
+        let inst_fps = 1.0f32 / dt_raw
+        m.fps_smooth = m.fps_smooth * 0.9f32 + inst_fps * 0.1f32
+    }
+    if m.paused { return }
+
+    let dt_clamped = if dt_raw > 0.05f32 { 0.05f32 } else { dt_raw }
+    // Pace matches 3D Pile lab (models on a table fall briskly).
+    m.sim_accum = m.sim_accum + dt_clamped * 1.4f32
+    let fixed_dt = 1.0f32 / 60.0f32
+    let steps: u32 = 0u32
+    while m.sim_accum >= fixed_dt && steps < 4u32 {
+        if m.hold is .Body && m.world.is_alive(m.grab_id) {
+            let ray = screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, m.last_x, m.last_y)
+            let target = ray.origin.add(ray.dir.scale(m.grab_dist))
+            let ty = if target.y < 0.45f32 { 0.45f32 } else { target.y }
+            let clamped_target = math.Vec3.new(target.x, ty, target.z)
+            if m.world.position(m.grab_id) is .Some(pos) {
+                let err = clamped_target.sub(pos)
+                m.world.wake_body(m.grab_id)
+                m.world.set_velocity(m.grab_id, err.scale(14.0f32))
+            }
+        }
+        let _ = m.world.step(fixed_dt, 4u32)
+        m.sim_accum = m.sim_accum - fixed_dt
+        steps += 1u32
+    }
+    if steps >= 4u32 { m.sim_accum = 0.0f32 }
+    m.frame_count += 1u64
+}
+
+fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .TogglePause => { m.paused = !m.paused }
+        .Reset => { reset_pile(mut m) }
+        .ToggleMenu => { m.menu_open = !m.menu_open }
+        .SetTool(t) => {
+            m.tool = t
+            m.hold = .None
+        }
+        .SetPaint(p) => { m.paint = p }
+        .SetBodies(val) => {
+            let next = val.round().to_u32()
+            let clamped = if next < 20u32 { 20u32 } else if next > 200u32 { 200u32 } else { next }
+            if clamped != m.target_bodies {
+                m.target_bodies = clamped
+                reset_pile(mut m)
+            }
+        }
+        .SetGravity(g) => {
+            m.gravity = g
+            m.world.set_gravity(math.Vec3.new(0.0f32, -g, 0.0f32))
+            m.world.wake_all()
+        }
+        .SetBounce(b) => {
+            m.bounce = b
+            reset_pile(mut m)
+        }
+        .SetZoom(z) => { m.zoom = z }
+        .ToggleSleep => {
+            m.sleeping = !m.sleeping
+            m.world.set_sleep_enabled(m.sleeping)
+            if !m.sleeping { m.world.wake_all() }
+        }
+        .DropTen => {
+            m.world.wake_all()
+            for i in 0u32..10u32 {
+                if m.recs.len() >= MAX_BODIES - 4u64 { break }
+                let px = m.dice.spread(2.2f32)
+                let pz = m.dice.spread(2.2f32)
+                let py = 6.5f32 + i.to_f32() * 0.45f32
+                let rec = spawn_pile_body(mut m.world, mut m.dice, m.spawn_seq, math.Vec3.new(px, py, pz), m.bounce)
+                m.spawn_seq += 1u32
+                m.recs.push(rec)
+            }
+        }
+        .PtrDown { x, y } => {
+            m.last_x = x
+            m.last_y = y
+            match m.tool {
+                .Grab => {
+                    let ray = screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, x, y)
+                    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+                    if hit.hit && is_dynamic_rec(m.recs.view_of(), hit.body) {
+                        m.hold = .Body
+                        m.grab_id = hit.body
+                        m.grab_dist = hit.distance
+                        m.world.wake_body(hit.body)
+                    } else {
+                        m.hold = .Orbit
+                    }
+                }
+                .Spawn => {
+                    spawn_at_screen(mut m, x, y)
+                    m.hold = .Pour
+                }
+                .Blast => {
+                    blast_at_screen(mut m, x, y)
+                    m.hold = .Orbit
+                }
+            }
+        }
+        .PtrMove { x, y } => {
+            let dx = x - m.last_x
+            let dy = y - m.last_y
+            match m.hold {
+                .Orbit => {
+                    m.orbit.turn(dx, dy)
+                    m.last_x = x
+                    m.last_y = y
+                }
+                .Body => {
+                    m.last_x = x
+                    m.last_y = y
+                }
+                .Pour => {
+                    if dx * dx + dy * dy > 625.0f32 {
+                        spawn_at_screen(mut m, x, y)
+                        m.last_x = x
+                        m.last_y = y
+                    }
+                }
+                .None => {}
+            }
+        }
+        .PtrUp => {
+            m.hold = .None
+        }
+    }
+    move cmds
+}
+
+fn draw(m: Model, mut v: ui.View<Msg>) {
+    let panel_bg = ui.Color.from_rgb(0x141923u32, 0.84f32)
+    let panel_border = ui.Color.from_rgb(0xffffffu32, 0.12f32)
+    let panel_st = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(panel_border),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets { left: 12.0f32, top: 10.0f32, right: 12.0f32, bottom: 10.0f32, specified: true },
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 16.0f32, face: ui.FACE_BOLD },
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
+        font: ui.Font { size_pt: 12.0f32, tabular_digits: true },
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xcbd5e1u32, 1.0f32)),
+        font: ui.Font { size_pt: 13.0f32, tabular_digits: true },
+    })
+
+    let root_pad = ui.Insets { left: 12.0f32, top: m.safe_top_dp, right: 12.0f32, bottom: m.safe_bottom_dp, specified: true }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: root_pad }) { mut v =>
+        // Top HUD bar
+        v.row("topbar", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, style: panel_st }) { mut v =>
+            v.col("brand", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
+                v.text("title", "3D Pile", title_st)
+                let fps_i = m.fps_smooth.round().to_u32()
+                let status = if m.paused { "Paused" } else { "${fps_i} fps" }
+                v.text("stats", "${m.recs.len()} bodies · ${status}", sub_st)
+            }
+            let pause_lbl = if m.paused { "Play" } else { "Pause" }
+            ui.kit.button(mut v, "pause", pause_lbl, ui.kit.ButtonStyle { size: .Sm }, .Dark, .TogglePause)
+            ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { size: .Sm }, .Dark, .Reset)
+            let menu_kind = if m.menu_open { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+            ui.kit.button(mut v, "menu", "Menu", ui.kit.ButtonStyle { kind: menu_kind, size: .Sm }, .Dark, .ToggleMenu)
+        }
+
+        // Collapsible tweaks menu
+        if m.menu_open {
+            v.col("tweaks", ui.Box { w: .Fill, gap: 10.0f32, style: panel_st }) { mut v =>
+                v.row("row_bodies", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    v.col("lbl_bodies", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tb", "Bodies: ${m.target_bodies}", label_st)
+                    }
+                    ui.kit.slider(
+                        mut v,
+                        "sl_bodies",
+                        "Bodies",
+                        m.target_bodies.to_f32(),
+                        ui.kit.SliderSpec { min: 20.0f32, max: 200.0f32, step: 10.0f32, width: 224.0f32 },
+                        .Dark,
+                    ) { val => Msg.SetBodies(val) }
+                }
+                v.row("row_grav", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    let g10 = (m.gravity * 10.0f32).round().to_u32()
+                    v.col("lbl_grav", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tg", "Gravity: ${g10 / 10u32}.${g10 % 10u32}", label_st)
+                    }
+                    ui.kit.slider(
+                        mut v,
+                        "sl_grav",
+                        "Gravity",
+                        m.gravity,
+                        ui.kit.SliderSpec { min: 0.0f32, max: 25.0f32, step: 0.5f32, width: 224.0f32 },
+                        .Dark,
+                    ) { val => Msg.SetGravity(val) }
+                }
+                v.row("row_bounce", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    let b_pct = (m.bounce * 100.0f32).round().to_u32()
+                    v.col("lbl_bounce", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tbo", "Bounce: ${b_pct}%", label_st)
+                    }
+                    ui.kit.slider(
+                        mut v,
+                        "sl_bounce",
+                        "Bounce",
+                        m.bounce,
+                        ui.kit.SliderSpec { min: 0.0f32, max: 0.95f32, step: 0.05f32, width: 224.0f32 },
+                        .Dark,
+                    ) { val => Msg.SetBounce(val) }
+                }
+                v.row("row_zoom", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    let z_pct = (m.zoom * 100.0f32).round().to_u32()
+                    v.col("lbl_zoom", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tz", "Zoom: ${z_pct}%", label_st)
+                    }
+                    ui.kit.slider(
+                        mut v,
+                        "sl_zoom",
+                        "Zoom",
+                        m.zoom,
+                        ui.kit.SliderSpec { min: 0.5f32, max: 2.0f32, step: 0.05f32, width: 224.0f32 },
+                        .Dark,
+                    ) { val => Msg.SetZoom(val) }
+                }
+                v.row("row_paint", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    v.col("lbl_paint", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tp", "Paint", label_st)
+                    }
+                    let labels: [str; 3] = ["Palette", "Speed", "Sleep"]
+                    ui.kit.segments(mut v, "seg_paint", labels, paint_index(m.paint), 224.0f32, .Dark) { i =>
+                        Msg.SetPaint(paint_from_index(i))
+                    }
+                }
+                v.row("row_sleep", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                    v.col("lbl_sleep", ui.Box { w: .Fill }) { mut v =>
+                        v.text("tsl", "Allow sleeping", label_st)
+                    }
+                    let sleep_lbl = if m.sleeping { "On" } else { "Off" }
+                    let sleep_kind = if m.sleeping { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                    ui.kit.button(mut v, "btn_sleep", sleep_lbl, ui.kit.ButtonStyle { kind: sleep_kind, size: .Sm }, .Dark, .ToggleSleep)
+                }
+            }
+        }
+
+        // Open 3D touch viewport between top bar/menu and bottom tool dock
+        v.spacer("viewport", .Fill, .Fill)
+        v.on_input { move ev =>
+            let sx = ev.rect.x + ev.x
+            let sy = ev.rect.y + ev.y
+            match ev.kind {
+                .Down { .. } => ui.Reply.Send(Msg.PtrDown { x: sx, y: sy })
+                .Move => ui.Reply.Send(Msg.PtrMove { x: sx, y: sy })
+                .Up { .. } => ui.Reply.Send(Msg.PtrUp)
+                .Cancel => ui.Reply.Send(Msg.PtrUp)
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Bottom tool dock
+        v.row("dock", ui.Box { w: .Fill, gap: 10.0f32, align: .Center, style: panel_st }) { mut v =>
+            let tools: [str; 3] = ["Grab", "Spawn", "Blast"]
+            ui.kit.segments(mut v, "seg_tool", tools, tool_index(m.tool), 220.0f32, .Dark) { i =>
+                Msg.SetTool(tool_from_index(i))
+            }
+            v.spacer("dock_gap", .Fill, .Fixed { pt: 1.0f32 })
+            ui.kit.button(mut v, "drop10", "+10", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .DropTen)
+        }
+    }
+}
+
+@export("blood_android_open")
+pub fn blood_android_open(_snapshot: [u8]) -> u64 {
+    let surface = ui.android.Surface.new<Msg>(512u64, .Dark)
+    let world = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), MAX_BODIES, 4096u64)
+    let recs: Vec<BodyRec> = Vec.with_capacity(MAX_BODIES)
+    let insts: Vec<Scene3DInstance> = Vec.with_capacity(MAX_BODIES + 8u64)
+    let model = Model {
+        world: move world,
+        recs: move recs,
+        insts: move insts,
+    }
+    reset_pile(mut model)
+    let state = AppState { surface: move surface, model: move model }
+    match std.hot.try_box_new(move state) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+@export("blood_android_close")
+pub fn blood_android_close(handle: u64) -> bool needs { Scene3D } {
+    Scene3D.clear()
+    std.hot.try_box_drop<AppState>(handle)
+}
+
+@export("blood_android_event")
+pub fn blood_android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    _text: [u8],
+) -> u32 needs { ui.WindowHost, Scene3D } {
+    let _ = reduce_motion
+    let req: u32 = 0u32
+    let claimed = std.hot.try_box_take<AppState>(handle)
+    match move claimed {
+        .Some(state) => {
+            if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
+                state.model.vp_w = a.to_f32() / 16.0f32
+                state.model.vp_h = b.to_f32() / 16.0f32
+            }
+            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+            ui.android.route_with(mut state.surface.inner.window, mut state.model, ev, draw, on)
+            if kind == ui.engine.EV_TICK {
+                let top_in = Scene3D.top_inset_dp() + 10.0f32
+                state.model.safe_top_dp = if top_in > 82.0f32 { top_in } else { 82.0f32 }
+                let bot_in = Scene3D.bottom_inset_dp() + 12.0f32
+                state.model.safe_bottom_dp = if bot_in > 52.0f32 { bot_in } else { 52.0f32 }
+                step_physics(mut state.model, now_ns)
+                upload_scene(
+                    state.model.world,
+                    state.model.recs.view_of(),
+                    mut state.model.insts,
+                    state.model.orbit,
+                    state.model.zoom,
+                    state.model.vp_w,
+                    state.model.vp_h,
+                    state.model.paint,
+                )
+                // Always invalidate UI paint on tick so the 3D scene presents every frame
+                // and the live FPS/body readout stays fresh.
+                state.surface.inner.window.invalidate()
+                state.surface.frame_with(state.model, handle, draw)
+            }
+            req = state.surface.requests(0u32, false) | ui.android.REQ_WANTS_FRAME
+            let _ = std.hot.try_box_put(handle, move state)
+        }
+        .None => {}
+    }
+    req
+}
+
+@export("blood_android_snapshot")
+pub fn blood_android_snapshot(_handle: u64, mut _out: [u8]) -> u64 {
+    0u64
+}
+
+pub fn main() -> u8 { 0u8 }

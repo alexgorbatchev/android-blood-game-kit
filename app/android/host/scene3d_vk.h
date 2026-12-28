@@ -1,0 +1,113 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define VK_USE_PLATFORM_ANDROID_KHR
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SCENE3D_SHAPE_BOX       0u
+#define SCENE3D_SHAPE_SPHERE    1u
+#define SCENE3D_SHAPE_CAPSULE   2u
+#define SCENE3D_FLAG_FLOOR_GRID 0x100u
+#define SCENE3D_MAX_INSTANCES   512u
+#define SCENE3D_FRAMES          2u
+
+typedef struct Scene3DCamera {
+    float view_proj[16];
+    float eye[4];
+    float light_dir[4];
+    float backdrop[4];
+} Scene3DCamera;
+
+_Static_assert(sizeof(Scene3DCamera) == 112u, "Scene3DCamera must be 112 bytes");
+
+typedef struct Scene3DInstance {
+    float pos[3];
+    uint32_t shape;
+    float quat[4];
+    float scale[3];
+    uint32_t color_rgba;
+} Scene3DInstance;
+
+_Static_assert(sizeof(Scene3DInstance) == 48u, "Scene3DInstance must be 48 bytes");
+
+typedef struct Scene3DVk Scene3DVk;
+
+typedef struct Scene3DVkFns {
+    PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
+    PFN_vkCreateImage CreateImage;
+    PFN_vkDestroyImage DestroyImage;
+    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
+    PFN_vkBindImageMemory BindImageMemory;
+    PFN_vkCreateImageView CreateImageView;
+    PFN_vkDestroyImageView DestroyImageView;
+    PFN_vkCreateRenderPass CreateRenderPass;
+    PFN_vkDestroyRenderPass DestroyRenderPass;
+    PFN_vkCreateFramebuffer CreateFramebuffer;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer;
+    PFN_vkCreateShaderModule CreateShaderModule;
+    PFN_vkDestroyShaderModule DestroyShaderModule;
+    PFN_vkCreatePipelineLayout CreatePipelineLayout;
+    PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
+    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
+    PFN_vkDestroyPipeline DestroyPipeline;
+    PFN_vkCreateBuffer CreateBuffer;
+    PFN_vkDestroyBuffer DestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
+    PFN_vkAllocateMemory AllocateMemory;
+    PFN_vkFreeMemory FreeMemory;
+    PFN_vkBindBufferMemory BindBufferMemory;
+    PFN_vkMapMemory MapMemory;
+    PFN_vkUnmapMemory UnmapMemory;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass;
+    PFN_vkCmdSetViewport CmdSetViewport;
+    PFN_vkCmdSetScissor CmdSetScissor;
+    PFN_vkCmdBindPipeline CmdBindPipeline;
+    PFN_vkCmdPushConstants CmdPushConstants;
+    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
+    PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
+    PFN_vkCmdDrawIndexed CmdDrawIndexed;
+} Scene3DVkFns;
+
+Scene3DVk *scene3d_vk_create(
+    VkPhysicalDevice phys_device,
+    VkDevice device,
+    const VkPhysicalDeviceMemoryProperties *mem_props,
+    const Scene3DVkFns *fns);
+
+bool scene3d_vk_on_swapchain(
+    Scene3DVk *s,
+    const VkImageView *color_views,
+    uint32_t image_count,
+    VkExtent2D extent,
+    VkFormat color_format,
+    bool encoded);
+
+void scene3d_vk_destroy_swapchain(Scene3DVk *s);
+void scene3d_vk_destroy(Scene3DVk *s);
+
+void scene3d_vk_record(
+    Scene3DVk *s,
+    VkCommandBuffer cmd,
+    uint32_t frame_idx,
+    uint32_t img_idx,
+    uint32_t rot_bits);
+
+// Blood FFI entrypoints called from the UI thread before presenting each frame.
+void pile3d_scene_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
+void pile3d_scene_clear(void);
+void pile3d_set_content_insets(float top_dp, float bottom_dp);
+float pile3d_top_inset_dp(void);
+float pile3d_bottom_inset_dp(void);
+
+#ifdef __cplusplus
+}
+#endif
