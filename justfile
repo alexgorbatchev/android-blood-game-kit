@@ -12,7 +12,7 @@ check:
     blood check
 
 test:
-    blood test pkg/game_core/
+    blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/
 
 shaders:
     bash scripts/compile-shaders.sh

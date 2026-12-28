@@ -1,0 +1,42 @@
+namespace game_audio
+
+test "mixer renders silence when idle and muted" {
+    let m = SfxMixer.new()
+    let buf: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    m.render_stereo(mut buf.view_of_mut(), 128u64)
+    for s in buf {
+        assert s == 0.0f32
+    }
+    m.muted = true
+    m.trigger_blast(1.0f32)
+    m.render_stereo(mut buf.view_of_mut(), 128u64)
+    for s in buf {
+        assert s == 0.0f32
+    }
+}
+
+test "mixer synthesizes bounded energy for thud, pop, and blast and decays to silence" {
+    let m = SfxMixer.new()
+    m.trigger_thud(0.8f32, 1.0f32, 0.2f32)
+    m.trigger_pop(1.1f32)
+    m.trigger_blast(0.9f32)
+    let buf: Vec<f32> = Vec.filled(1024u64, 0.0f32)
+    m.render_stereo(mut buf.view_of_mut(), 512u64)
+    let peak = 0.0f32
+    for s in buf {
+        let a = s.abs()
+        assert a <= 1.0f32
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05f32
+
+    // After 1 second (48000 frames), all voices should have finished cleanly.
+    for _ in 0u32..100u32 {
+        m.render_stereo(mut buf.view_of_mut(), 512u64)
+    }
+    let tail_peak = 0.0f32
+    for s in buf {
+        if s.abs() > tail_peak { tail_peak = s.abs() }
+    }
+    assert tail_peak == 0.0f32
+}

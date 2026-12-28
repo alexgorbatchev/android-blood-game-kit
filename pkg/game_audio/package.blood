@@ -1,0 +1,14 @@
+Package {
+    name: "game_audio"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "game_audio_start",
+            "game_audio_stop",
+            "game_audio_push",
+            "game_audio_queued_frames",
+        ]
+    }
+}

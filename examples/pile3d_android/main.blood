@@ -17,7 +17,8 @@ pub fn blood_android_open(_snapshot: [u8]) -> u64 {
 }
 
 @export("blood_android_close")
-pub fn blood_android_close(handle: u64) -> bool needs { game_render.Scene3D } {
+pub fn blood_android_close(handle: u64) -> bool needs { game_render.Scene3D, game_audio.AudioOut } {
+    game_audio.AudioOut.stop()
     game_render.Scene3D.clear()
     std.hot.try_box_drop<AppState>(handle)
 }
@@ -32,7 +33,7 @@ pub fn blood_android_event(
     now_ns: u64,
     reduce_motion: bool,
     _text: [u8],
-) -> u32 needs { ui.WindowHost, game_render.Scene3D } {
+) -> u32 needs { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut } {
     let _ = reduce_motion
     let req: u32 = 0u32
     let claimed = std.hot.try_box_take<AppState>(handle)
@@ -50,6 +51,7 @@ pub fn blood_android_event(
                 game_render.Scene3D.poll_input(mut hin)
                 pile3d.apply_host_input(mut state.model, hin)
                 pile3d.step_physics(mut state.model, now_ns)
+                pile3d.pump_audio(mut state.model)
                 pile3d.upload_scene(mut state.model)
                 state.surface.inner.window.invalidate()
                 state.surface.frame_with(state.model, handle, pile3d.draw)

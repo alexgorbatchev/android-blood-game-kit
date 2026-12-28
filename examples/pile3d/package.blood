@@ -14,6 +14,7 @@ Package {
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "game_core" },
         Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
         Dep { name: "fletch_physics3d" },
     ]

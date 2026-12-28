@@ -25,6 +25,7 @@ pub enum Msg {
     SetZoom(f32),
     ToggleSleep,
     ToggleShadows,
+    ToggleSound,
     DropTen,
     PtrDown { x: f32, y: f32 },
     PtrMove { x: f32, y: f32 },
@@ -36,6 +37,11 @@ pub struct Model {
     pub world: fletch_physics3d.PhysicsWorld3D
     pub recs: Vec<BodyRec>
     pub insts: Vec<game_render.Scene3DInstance>
+    pub mixer: game_audio.SfxMixer
+    pub audio_buf: Vec<f32>
+    pub audio_started: bool = false
+    pub prev_contacts: u64 = 0u64
+    pub thud_cooldown: f32 = 0.0f32
     pub dice: game_core.Dice = game_core.Dice {}
     pub clock: game_core.FixedClock = game_core.FixedClock { fixed_dt: 0.016666668f32, pace: 1.4f32 }
     pub spawn_seq: u32 = 1000u32
@@ -69,10 +75,13 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
     let world = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), MAX_BODIES, 4096u64)
     let recs: Vec<BodyRec> = Vec.with_capacity(MAX_BODIES)
     let insts: Vec<game_render.Scene3DInstance> = Vec.with_capacity(MAX_BODIES + 8u64)
+    let audio_buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
     let m = Model {
         world: move world,
         recs: move recs,
         insts: move insts,
+        mixer: game_audio.SfxMixer.new(),
+        audio_buf: move audio_buf,
         safe_area,
     }
     reset_pile(mut m)
@@ -186,6 +195,7 @@ fn spawn_at_screen(mut m: Model, sx: f32, sy: f32) {
     let rec = spawn_body(mut m.world, mut m.dice, m.spawn_seq, pt, m.bounce)
     m.spawn_seq += 1u32
     m.recs.push(rec)
+    m.mixer.trigger_pop(0.85f32 + (m.spawn_seq % 5u32).to_f32() * 0.12f32)
 }
 
 fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
@@ -200,6 +210,7 @@ fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
         }
     }
     let radius = 9.0f32
+    m.mixer.trigger_blast(0.95f32)
     m.world.wake_all()
     for r in m.recs {
         if m.world.position(r.id) is .Some(pos) {
@@ -260,6 +271,34 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
             }
         }
         let _ = m.world.step(m.clock.fixed_dt, 4u32)
+        if m.thud_cooldown > 0.0f32 {
+            m.thud_cooldown = m.thud_cooldown - m.clock.fixed_dt
+        }
+        let cc = m.world.contact_count()
+        if cc > m.prev_contacts + 3u64 && m.thud_cooldown <= 0.0f32 {
+            let delta = (cc - m.prev_contacts).to_f32()
+            let intensity = if delta > 18.0f32 { 0.85f32 } else { 0.22f32 + delta * 0.035f32 }
+            let pitch = 0.8f32 + m.dice.unit() * 0.45f32
+            m.mixer.trigger_thud(intensity, pitch, m.dice.spread(0.35f32))
+            m.thud_cooldown = 0.065f32
+        }
+        m.prev_contacts = cc
+    }
+}
+
+pub fn pump_audio(mut m: Model) needs { game_audio.AudioOut } {
+    if !m.audio_started {
+        let _ = game_audio.AudioOut.start(game_audio.SAMPLE_RATE)
+        m.audio_started = true
+    }
+    let target_q: u32 = 2400u32
+    let queued = game_audio.AudioOut.queued_frames()
+    if queued < target_q {
+        let need = (target_q - queued).to_u64()
+        let chunk = if need > 2048u64 { 2048u64 } else { need }
+        m.mixer.render_stereo(mut m.audio_buf.view_of_mut(), chunk)
+        let slice = m.audio_buf.view_of()
+        let _ = game_audio.AudioOut.push(slice[0u64..(chunk * 2u64)])
     }
 }
 
@@ -348,8 +387,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if !m.sleeping { m.world.wake_all() }
         }
         .ToggleShadows => { m.shadows = !m.shadows }
+        .ToggleSound => { m.mixer.muted = !m.mixer.muted }
         .DropTen => {
             m.world.wake_all()
+            m.mixer.trigger_pop(1.05f32)
             for i in 0u32..10u32 {
                 if m.recs.len() >= MAX_BODIES - 4u64 { break }
                 let px = m.dice.spread(2.2f32)
@@ -445,6 +486,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 }
                 game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.sleeping, .ToggleSleep)
                 game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
+                game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
             }
         }
 

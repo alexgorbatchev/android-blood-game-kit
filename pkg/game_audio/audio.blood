@@ -1,0 +1,169 @@
+namespace game_audio
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const MAX_VOICES: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum VoiceKind {
+    Off,
+    Thud,
+    Pop,
+    Blast,
+}
+
+@derive(Copy)
+pub struct Voice {
+    pub kind: VoiceKind = .Off
+    pub age: f32 = 0.0f32
+    pub duration: f32 = 0.1f32
+    pub freq: f32 = 160.0f32
+    pub phase: f32 = 0.0f32
+    pub gain: f32 = 0.0f32
+    pub pan: f32 = 0.0f32
+}
+
+pub struct SfxMixer {
+    pub voices: [Voice; 16]
+    pub muted: bool = false
+    pub master_gain: f32 = 0.75f32
+    pub noise_state: u32 = 0x1357_9BDFu32
+    pub next_slot: u64 = 0u64
+}
+
+pub fn SfxMixer.new() -> SfxMixer {
+    SfxMixer {
+        voices: [Voice {}; 16],
+        muted: false,
+        master_gain: 0.75f32,
+        noise_state: 0x1357_9BDFu32,
+        next_slot: 0u64,
+    }
+}
+
+fn next_noise(mut m: SfxMixer) -> f32 {
+    let x = m.noise_state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    m.noise_state = x
+    let u = (x >> 8u32).to_f32() / 16777216.0f32
+    u * 2.0f32 - 1.0f32
+}
+
+fn alloc_slot(mut m: SfxMixer) -> u64 {
+    for i in 0u64..MAX_VOICES {
+        if m.voices[i].kind is .Off { return i }
+    }
+    let s = m.next_slot % MAX_VOICES
+    m.next_slot += 1u64
+    s
+}
+
+pub fn SfxMixer.trigger_thud(mut m: SfxMixer, intensity: f32, pitch: f32, pan: f32) {
+    let g = if intensity < 0.05f32 { return } else if intensity > 1.0f32 { 1.0f32 } else { intensity }
+    let slot = alloc_slot(mut m)
+    let p = if pitch < 0.5f32 { 0.5f32 } else if pitch > 2.0f32 { 2.0f32 } else { pitch }
+    let pn = if pan < -1.0f32 { -1.0f32 } else if pan > 1.0f32 { 1.0f32 } else { pan }
+    m.voices[slot] = Voice {
+        kind: .Thud,
+        age: 0.0f32,
+        duration: 0.14f32,
+        freq: 145.0f32 * p,
+        phase: 0.0f32,
+        gain: g * 0.45f32,
+        pan: pn,
+    }
+}
+
+pub fn SfxMixer.trigger_pop(mut m: SfxMixer, pitch: f32) {
+    let slot = alloc_slot(mut m)
+    let p = if pitch < 0.6f32 { 0.6f32 } else if pitch > 1.8f32 { 1.8f32 } else { pitch }
+    m.voices[slot] = Voice {
+        kind: .Pop,
+        age: 0.0f32,
+        duration: 0.085f32,
+        freq: 320.0f32 * p,
+        phase: 0.0f32,
+        gain: 0.34f32,
+        pan: 0.0f32,
+    }
+}
+
+pub fn SfxMixer.trigger_blast(mut m: SfxMixer, intensity: f32) {
+    let g = if intensity < 0.1f32 { 0.1f32 } else if intensity > 1.0f32 { 1.0f32 } else { intensity }
+    let slot = alloc_slot(mut m)
+    m.voices[slot] = Voice {
+        kind: .Blast,
+        age: 0.0f32,
+        duration: 0.42f32,
+        freq: 115.0f32,
+        phase: 0.0f32,
+        gain: g * 0.75f32,
+        pan: 0.0f32,
+    }
+}
+
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs()
+    x / (1.0f32 + a * 0.6f32)
+}
+
+/// Renders `frames` interleaved stereo float samples into `out[0..frames*2]`.
+pub fn SfxMixer.render_stereo(mut m: SfxMixer, mut out: [f32], frames: u64) {
+    let max_f = out.len() / 2u64
+    let n = if frames < max_f { frames } else { max_f }
+    let dt = 1.0f32 / SAMPLE_RATE.to_f32()
+    let pi2 = 6.283185307179586f32
+
+    for f in 0u64..n {
+        let left = 0.0f32
+        let right = 0.0f32
+        if !m.muted {
+            for vi in 0u64..MAX_VOICES {
+                let kind = m.voices[vi].kind
+                if kind is .Off { continue }
+                let age = m.voices[vi].age
+                let dur = m.voices[vi].duration
+                if age >= dur {
+                    m.voices[vi].kind = .Off
+                    continue
+                }
+                let t = age / dur
+                let inv = 1.0f32 - t
+                let env = inv * inv
+                let inst_f = match kind {
+                    .Thud => m.voices[vi].freq * (0.45f32 + 0.55f32 * inv)
+                    .Pop => m.voices[vi].freq * (1.0f32 + 0.9f32 * t)
+                    .Blast => m.voices[vi].freq * (0.25f32 + 0.75f32 * inv * inv)
+                    .Off => 0.0f32
+                }
+                let ph = m.voices[vi].phase + pi2 * inst_f * dt
+                let ph_wrap = if ph > pi2 { ph - pi2 } else { ph }
+                m.voices[vi].phase = ph_wrap
+                m.voices[vi].age = age + dt
+
+                let body = ph_wrap.sin()
+                let sig = match kind {
+                    .Thud => (body * 0.8f32 + next_noise(mut m) * 0.2f32 * inv) * env * m.voices[vi].gain
+                    .Pop => body * env * m.voices[vi].gain
+                    .Blast => (body * 0.55f32 + next_noise(mut m) * 0.45f32) * env * m.voices[vi].gain
+                    .Off => 0.0f32
+                }
+                let pan = m.voices[vi].pan
+                let gl = 0.5f32 * (1.0f32 - pan) + 0.5f32
+                let gr = 0.5f32 * (1.0f32 + pan) + 0.5f32
+                left = left + sig * (if gl > 1.0f32 { 1.0f32 } else { gl })
+                right = right + sig * (if gr > 1.0f32 { 1.0f32 } else { gr })
+            }
+        }
+        out[f * 2u64] = soft_clip(left * m.master_gain)
+        out[f * 2u64 + 1u64] = soft_clip(right * m.master_gain)
+    }
+}
+
+extern service AudioOut {
+    fn start(sample_rate: u32) -> bool = "game_audio_start"
+    fn stop() = "game_audio_stop"
+    fn push(samples: [f32]) -> u32 = "game_audio_push"
+    fn queued_frames() -> u32 = "game_audio_queued_frames"
+}

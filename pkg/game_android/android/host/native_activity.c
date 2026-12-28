@@ -39,6 +39,7 @@
 #include "font_assets.h"
 #include "scene3d_vk.h"
 #include "game_host_ext.h"
+#include "audio_android.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -2288,6 +2289,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         host->keyboard_shown_in_tap = false;
         blood_android_reset_pointer(host);
         game_host_reset_ext_input();
+        game_audio_pause();
         if (host->event_in_flight || host->configure_in_flight || host->draining_retired) {
             host->blur_pending = true;
         } else {
@@ -2310,6 +2312,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
             host, BLOOD_ANDROID_EV_FOCUS, 0u, 0, 0, blood_android_mono_ns(), NULL, 0, false);
         (void)blood_android_sync_keyboard(host);
         game_host_query_window_insets(activity, host->scale);
+        game_audio_resume();
     }
     (void)blood_android_unpin(host);
 }
@@ -2375,6 +2378,7 @@ static void blood_android_on_native_window_destroyed(ANativeActivity *activity, 
     blood_android_reset_surface_keyboard(host);
     blood_android_reset_pointer(host);
     game_host_reset_ext_input();
+    game_audio_pause();
     blood_android_retire_renderer(host);
     if (old_win != NULL) {
         ANativeWindow_release(old_win);

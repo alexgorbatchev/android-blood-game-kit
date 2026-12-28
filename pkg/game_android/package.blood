@@ -11,6 +11,7 @@ Package {
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
     ]
     ffi: Ffi {
@@ -25,6 +26,10 @@ Package {
             "game_host_left_inset_dp",
             "game_host_right_inset_dp",
             "game_host_poll_input",
+            "game_audio_start",
+            "game_audio_stop",
+            "game_audio_push",
+            "game_audio_queued_frames",
         ]
         common: Link {
             c_sources: [
@@ -35,6 +40,7 @@ Package {
                 "android/host/text_atlas_android.c",
                 "android/host/scene3d_vk.c",
                 "android/host/game_host_ext.c",
+                "android/host/audio_android.c",
                 "android/host/bootstrap_android.c",
             ]
             include_dirs: ["android"]
