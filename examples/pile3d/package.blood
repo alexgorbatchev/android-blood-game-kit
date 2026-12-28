@@ -18,7 +18,7 @@ Package {
         Dep { name: "game_hud" },
         Dep {
             name: "android_updater_kit"
-            source: .Git { url: "https://github.com/alexgorbatchev/android-updater-kit.git", rev: "95dd1982ffc7bf4a28c6a30eb1dcdfd9901c4088", path: "blood" }
+            source: .Git { url: "https://github.com/alexgorbatchev/android-updater-kit.git", rev: "ac66777c8cce7cc5fd6d11225cafb62be2202dd1", path: "blood" }
             allow_ffi: true
         },
         Dep { name: "fletch_physics3d" },

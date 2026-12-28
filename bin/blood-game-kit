@@ -6,7 +6,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 KIT_ROOT=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")
 KIT_GIT_URL="${BLOOD_GAME_KIT_URL:-https://github.com/alexgorbatchev/android-blood-game-kit.git}"
 UPDATER_GIT_URL="${ANDROID_UPDATER_KIT_URL:-https://github.com/alexgorbatchev/android-updater-kit.git}"
-UPDATER_COMMIT="${ANDROID_UPDATER_KIT_REV:-95dd1982ffc7bf4a28c6a30eb1dcdfd9901c4088}"
+UPDATER_COMMIT="${ANDROID_UPDATER_KIT_REV:-ac66777c8cce7cc5fd6d11225cafb62be2202dd1}"
 
 usage() {
     cat <<'EOF'

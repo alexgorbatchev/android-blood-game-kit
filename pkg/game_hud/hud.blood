@@ -431,7 +431,7 @@ pub fn Updates.should_show_card(u: Updates) -> bool {
 /// Returns true if dismissing should also cancel an in-progress download/install attempt.
 pub fn Updates.dismiss(mut u: Updates) -> bool {
     let should_cancel = match u.state {
-        .Available(_) | .Idle | .Checking | .Current | .Unreachable => false
+        .Available(_) | .Idle | .Checking | .Current | .Unreachable(_) => false
         _ => true
     }
     if u.state.update_version() is .Some(v) {
@@ -472,7 +472,7 @@ pub fn update_about_row<Msg>(
         .Idle => ""
         .Checking => "Checking…"
         .Current => "Up to date"
-        .Unreachable => "Could not check. Are you online?"
+        .Unreachable(detail) => if detail.len() > 0u64 { detail.clone() } else { "Update check failed" }
         _ => match u.state.update_version() {
             .Some(ver) => "Version ${ver} is ready"
             .None => ""
