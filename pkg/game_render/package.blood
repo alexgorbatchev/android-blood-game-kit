@@ -6,11 +6,15 @@ Package {
     deps: [
         Dep { name: "math", source: .Blood },
         Dep { name: "game_core" },
+        Dep { name: "fletch_3d" },
     ]
     ffi: Ffi {
         symbols: [
             "game_render_set",
             "game_render_clear",
+            "game_render_upload_mesh",
+            "game_render_free_mesh",
+            "game_render_upload_texture",
             "game_host_top_inset_dp",
             "game_host_bottom_inset_dp",
         ]

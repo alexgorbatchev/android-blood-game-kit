@@ -1889,6 +1889,10 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
             .CreateImage = r->vk.CreateImage, .DestroyImage = r->vk.DestroyImage,
             .GetImageMemoryRequirements = r->vk.GetImageMemoryRequirements, .BindImageMemory = r->vk.BindImageMemory,
             .CreateImageView = r->vk.CreateImageView, .DestroyImageView = r->vk.DestroyImageView,
+            .CreateSampler = r->vk.CreateSampler, .DestroySampler = r->vk.DestroySampler,
+            .CreateDescriptorSetLayout = r->vk.CreateDescriptorSetLayout, .DestroyDescriptorSetLayout = r->vk.DestroyDescriptorSetLayout,
+            .CreateDescriptorPool = r->vk.CreateDescriptorPool, .DestroyDescriptorPool = r->vk.DestroyDescriptorPool,
+            .AllocateDescriptorSets = r->vk.AllocateDescriptorSets, .UpdateDescriptorSets = r->vk.UpdateDescriptorSets,
             .CreateRenderPass = r->vk.CreateRenderPass, .DestroyRenderPass = r->vk.DestroyRenderPass,
             .CreateFramebuffer = r->vk.CreateFramebuffer, .DestroyFramebuffer = r->vk.DestroyFramebuffer,
             .CreateShaderModule = r->vk.CreateShaderModule, .DestroyShaderModule = r->vk.DestroyShaderModule,
@@ -1900,9 +1904,11 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
             .BindBufferMemory = r->vk.BindBufferMemory, .MapMemory = r->vk.MapMemory, .UnmapMemory = r->vk.UnmapMemory,
             .CmdBeginRenderPass = r->vk.CmdBeginRenderPass, .CmdEndRenderPass = r->vk.CmdEndRenderPass,
             .CmdSetViewport = r->vk.CmdSetViewport, .CmdSetScissor = r->vk.CmdSetScissor,
-            .CmdBindPipeline = r->vk.CmdBindPipeline, .CmdPushConstants = r->vk.CmdPushConstants,
+            .CmdBindPipeline = r->vk.CmdBindPipeline, .CmdBindDescriptorSets = r->vk.CmdBindDescriptorSets,
+            .CmdPushConstants = r->vk.CmdPushConstants,
             .CmdBindVertexBuffers = r->vk.CmdBindVertexBuffers,
             .CmdBindIndexBuffer = r->vk.CmdBindIndexBuffer, .CmdDrawIndexed = r->vk.CmdDrawIndexed,
+            .CmdPipelineBarrier = r->vk.CmdPipelineBarrier, .CmdCopyBufferToImage = r->vk.CmdCopyBufferToImage,
         };
         r->scene3d = scene3d_vk_create(r->phys_device, r->device, &r->mem_props, &sfns);
         if (r->scene3d == NULL) goto fail;

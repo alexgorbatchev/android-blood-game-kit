@@ -1,24 +1,30 @@
 #version 450
 
-layout(push_constant) uniform Pc {
+layout(set = 0, binding = 0) uniform FrameUbo {
     mat4 view_proj;
-    vec4 eye_and_flags;   // xyz = eye pos, w = uintBitsToFloat(flags: bits 0..1 rot, bit 2 encoded)
+    mat4 light_vp;
+    vec4 eye_and_flags;   // xyz = eye pos, w = uintBitsToFloat(flags: bits 0..1 rot, bit 2 encoded, bit 3 shadows_enabled)
     vec4 light_dir_amb;   // xyz = normalized key light dir, w = ambient strength
-} pc;
+} ubo;
 
 // Per-vertex (binding 0)
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec3 in_normal;
+layout(location = 2) in vec2 in_uv;
 
 // Per-instance (binding 1)
-layout(location = 2) in vec4 in_inst_pos_shape;  // xyz = pos, w = uintBitsToFloat(shape_flags)
-layout(location = 3) in vec4 in_inst_quat;       // xyzw unit quaternion
-layout(location = 4) in vec4 in_inst_scale_col;  // xyz = scale, w = uintBitsToFloat(rgba8)
+layout(location = 3) in vec4 in_inst_pos_shape;  // xyz = pos, w = uintBitsToFloat(shape_flags)
+layout(location = 4) in vec4 in_inst_quat;       // xyzw unit quaternion
+layout(location = 5) in vec4 in_inst_scale_col;  // xyz = scale, w = uintBitsToFloat(rgba8)
+layout(location = 6) in vec4 in_inst_mat;        // x=roughness, y=metallic, z=emissive, w=uv_scale
 
 layout(location = 0) out vec3 v_world_pos;
 layout(location = 1) out vec3 v_world_normal;
 layout(location = 2) out vec3 v_base_color;
-layout(location = 3) flat out uint v_flags;
+layout(location = 3) out vec2 v_uv;
+layout(location = 4) out vec4 v_mat;
+layout(location = 5) out vec4 v_light_clip;
+layout(location = 6) flat out uint v_flags;
 
 vec3 quat_rotate(vec4 q, vec3 v) {
     vec3 t = 2.0 * cross(q.xyz, v);
@@ -38,7 +44,6 @@ void main() {
 
     vec3 local_pos;
     if (shape == 2u) {
-        // Unit capsule: top hemisphere centered at y=+1, bottom at y=-1
         float sgn = in_pos.y >= 0.0 ? 1.0 : -1.0;
         local_pos = vec3(
             in_pos.x * sc.x,
@@ -51,12 +56,14 @@ void main() {
 
     vec4 q = in_inst_quat;
     vec3 world_pos = in_inst_pos_shape.xyz + quat_rotate(q, local_pos);
-    // Normal transform: handle non-uniform box scale properly
     vec3 inv_sc = (shape == 2u) ? vec3(1.0) : (1.0 / max(sc, vec3(1e-4)));
     vec3 world_nrm = normalize(quat_rotate(q, normalize(in_normal * inv_sc)));
 
     v_world_pos = world_pos;
     v_world_normal = world_nrm;
+    float uv_scale = in_inst_mat.w > 0.0 ? in_inst_mat.w : 1.0;
+    v_uv = in_uv * uv_scale;
+    v_mat = in_inst_mat;
 
     uint rgba = floatBitsToUint(in_inst_scale_col.w);
     vec3 srgb = vec3(
@@ -66,11 +73,12 @@ void main() {
     ) / 255.0;
     v_base_color = srgb_to_linear(srgb);
 
-    uint pc_flags = floatBitsToUint(pc.eye_and_flags.w);
-    // Pack pc_flags in low 8 bits, shape_flags in upper bits
+    uint pc_flags = floatBitsToUint(ubo.eye_and_flags.w);
     v_flags = (pc_flags & 0xFFu) | (shape_flags & 0xFFFFFF00u);
 
-    vec4 clip = pc.view_proj * vec4(world_pos, 1.0);
+    v_light_clip = ubo.light_vp * vec4(world_pos + world_nrm * 0.02, 1.0);
+
+    vec4 clip = ubo.view_proj * vec4(world_pos, 1.0);
     uint rot = pc_flags & 3u;
     if (rot == 1u) {
         clip.xy = vec2(-clip.y, clip.x);

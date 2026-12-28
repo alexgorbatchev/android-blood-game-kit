@@ -14,6 +14,9 @@ check:
 test:
     blood test pkg/game_core/
 
+shaders:
+    bash scripts/compile-shaders.sh
+
 build:
     bash android/package.sh
 

@@ -15,28 +15,45 @@ extern "C" {
 #define SCENE3D_SHAPE_BOX       0u
 #define SCENE3D_SHAPE_SPHERE    1u
 #define SCENE3D_SHAPE_CAPSULE   2u
-#define SCENE3D_FLAG_FLOOR_GRID 0x100u
+#define SCENE3D_FIRST_CUSTOM    3u
+#define SCENE3D_MAX_MESHES      32u
+#define SCENE3D_MAX_TEXTURES    16u
+
+#define SCENE3D_FLAG_FLOOR_GRID  0x100u
+#define SCENE3D_FLAG_CAST_SHADOW 0x200u
+#define SCENE3D_TEX_SHIFT        16u
+#define SCENE3D_TEX_MASK         0xFu
+
 #define SCENE3D_MAX_INSTANCES   512u
 #define SCENE3D_FRAMES          2u
 
+typedef struct Scene3DVertex {
+    float pos[3];
+    float normal[3];
+    float uv[2];
+} Scene3DVertex;
+
+_Static_assert(sizeof(Scene3DVertex) == 32u, "Scene3DVertex must be 32 bytes");
+
 typedef struct Scene3DCamera {
     float view_proj[16];
-    float eye[4];
-    float light_dir[4];
-    float backdrop[4];
+    float eye[4];        // xyz = eye pos, w = shadow toggle (>0.5 enables shadows)
+    float light_dir[4];  // xyz = normalized dir toward key light, w = ambient
+    float backdrop[4];   // linear RGBA clear color
 } Scene3DCamera;
 
 _Static_assert(sizeof(Scene3DCamera) == 112u, "Scene3DCamera must be 112 bytes");
 
 typedef struct Scene3DInstance {
     float pos[3];
-    uint32_t shape;
+    uint32_t shape;      // bits 0..7 mesh slot, bits 8..15 flags, bits 16..19 texture slot
     float quat[4];
     float scale[3];
     uint32_t color_rgba;
+    float material[4];   // x=roughness, y=metallic, z=emissive, w=uv_scale
 } Scene3DInstance;
 
-_Static_assert(sizeof(Scene3DInstance) == 48u, "Scene3DInstance must be 48 bytes");
+_Static_assert(sizeof(Scene3DInstance) == 64u, "Scene3DInstance must be 64 bytes");
 
 typedef struct Scene3DVk Scene3DVk;
 
@@ -48,6 +65,14 @@ typedef struct Scene3DVkFns {
     PFN_vkBindImageMemory BindImageMemory;
     PFN_vkCreateImageView CreateImageView;
     PFN_vkDestroyImageView DestroyImageView;
+    PFN_vkCreateSampler CreateSampler;
+    PFN_vkDestroySampler DestroySampler;
+    PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
+    PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
+    PFN_vkCreateDescriptorPool CreateDescriptorPool;
+    PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
+    PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
+    PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
     PFN_vkCreateRenderPass CreateRenderPass;
     PFN_vkDestroyRenderPass DestroyRenderPass;
     PFN_vkCreateFramebuffer CreateFramebuffer;
@@ -71,10 +96,13 @@ typedef struct Scene3DVkFns {
     PFN_vkCmdSetViewport CmdSetViewport;
     PFN_vkCmdSetScissor CmdSetScissor;
     PFN_vkCmdBindPipeline CmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
     PFN_vkCmdPushConstants CmdPushConstants;
     PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
     PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
     PFN_vkCmdDrawIndexed CmdDrawIndexed;
+    PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 } Scene3DVkFns;
 
 Scene3DVk *scene3d_vk_create(
@@ -101,9 +129,22 @@ void scene3d_vk_record(
     uint32_t img_idx,
     uint32_t rot_bits);
 
-// Blood FFI entrypoints called from the UI thread before presenting each frame.
+// Blood FFI entrypoints (UI thread).
 void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
 void game_render_clear(void);
+uint32_t game_render_upload_mesh(
+    uint32_t slot,
+    const Scene3DVertex *verts,
+    size_t vcount,
+    const uint16_t *indices,
+    size_t icount);
+void game_render_free_mesh(uint32_t slot);
+uint32_t game_render_upload_texture(
+    uint32_t slot,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *rgba,
+    size_t len);
 void game_host_set_content_insets(float top_dp, float bottom_dp);
 float game_host_top_inset_dp(void);
 float game_host_bottom_inset_dp(void);

@@ -2,6 +2,7 @@ namespace pile3d
 
 pub const FLOOR_HALF: f32 = 18.0f32
 pub const MAX_BODIES: u64 = 320u64
+pub const MESH_CYLINDER: u32 = game_render.FIRST_CUSTOM_MESH
 
 @derive(Copy)
 pub struct BodyRec {
@@ -23,6 +24,7 @@ pub enum Msg {
     SetBounce(f32),
     SetZoom(f32),
     ToggleSleep,
+    ToggleShadows,
     DropTen,
     PtrDown { x: f32, y: f32 },
     PtrMove { x: f32, y: f32 },
@@ -48,6 +50,8 @@ pub struct Model {
     pub gravity: f32 = 9.8f32
     pub bounce: f32 = 0.25f32
     pub sleeping: bool = true
+    pub shadows: bool = true
+    pub mesh_uploaded: bool = false
     pub paused: bool = false
     pub menu_open: bool = false
     pub tool: game_core.GameTool = .Grab
@@ -83,7 +87,7 @@ fn spawn_body(
 ) -> BodyRec {
     let step = (dice.unit() * 4.0f32).floor()
     let size = 0.30f32 + step * 0.07f32
-    let kind = k % 3u32
+    let kind = k % 4u32
     let rot = math.Quat.mul(
         math.Quat.from_rotation_x(dice.spread(3.0f32)),
         math.Quat.from_rotation_z(dice.spread(3.0f32)),
@@ -105,14 +109,24 @@ fn spawn_body(
         let id = world.spawn(def)
         return BodyRec { id, shape: game_render.SHAPE_BOX, scale: he, color_slot: k }
     }
-    let rad = size * 0.8f32
-    let hh = size * 0.7f32
-    let def = fletch_physics3d.Body3DDef.capsule(pos, rad, hh, 1.1f32)
+    if kind == 2u32 {
+        let rad = size * 0.8f32
+        let hh = size * 0.7f32
+        let def = fletch_physics3d.Body3DDef.capsule(pos, rad, hh, 1.1f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.6f32
+        let id = world.spawn(def)
+        return BodyRec { id, shape: game_render.SHAPE_CAPSULE, scale: math.Vec3.new(rad, hh, rad), color_slot: k }
+    }
+    let rad = size * 0.82f32
+    let hh = size * 0.72f32
+    let def = fletch_physics3d.Body3DDef.cylinder(pos, rad, hh, 1.15f32)
     def.rot = rot
     def.restitution = bounce
-    def.friction = 0.6f32
+    def.friction = 0.65f32
     let id = world.spawn(def)
-    BodyRec { id, shape: game_render.SHAPE_CAPSULE, scale: math.Vec3.new(rad, hh, rad), color_slot: k }
+    BodyRec { id, shape: MESH_CYLINDER, scale: math.Vec3.new(rad, hh, rad), color_slot: k }
 }
 
 fn is_dynamic_rec(recs: [BodyRec], id: fletch_physics3d.Body3DId) -> bool {
@@ -218,6 +232,11 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
 }
 
 pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
+    if !m.mesh_uploaded {
+        let (cverts, cinds) = game_render.build_cylinder_mesh(20u32)
+        let _ = game_render.Scene3D.upload_mesh(MESH_CYLINDER, cverts.view_of(), cinds.view_of())
+        m.mesh_uploaded = true
+    }
     m.insts.clear()
     m.insts.push(game_render.Scene3DInstance {
         pos: [0.0f32, -0.5f32, 0.0f32],
@@ -225,6 +244,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
         quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
         scale: [FLOOR_HALF, 0.5f32, FLOOR_HALF],
         color_rgba: game_core.rgba_from_rgb(0x3a4455u32),
+        material: [0.85f32, 0.0f32, 0.0f32, 1.0f32],
     })
 
     for rec in m.recs {
@@ -243,18 +263,24 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
                         if m.world.is_body_sleeping(rec.id) { 0x5b6475u32 } else { 0xffb454u32 }
                     }
                 }
+                let mat = if rec.shape == MESH_CYLINDER {
+                    [0.28f32, 0.25f32, 0.0f32, 1.0f32]
+                } else {
+                    game_render.default_material()
+                }
                 m.insts.push(game_render.Scene3DInstance {
                     pos: [pos.x, pos.y, pos.z],
-                    shape: rec.shape,
+                    shape: rec.shape | game_render.FLAG_CAST_SHADOW,
                     quat: [rot.x, rot.y, rot.z, rot.w],
                     scale: [rec.scale.x, rec.scale.y, rec.scale.z],
                     color_rgba: game_core.rgba_from_rgb(rgb),
+                    material: mat,
                 })
             }
         }
     }
 
-    let cam = game_render.build_camera(m.orbit, m.zoom, m.vp_w, m.vp_h)
+    let cam = game_render.build_camera(m.orbit, m.zoom, m.vp_w, m.vp_h, m.shadows)
     game_render.Scene3D.set(cam, m.insts.view_of())
 }
 
@@ -289,6 +315,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             m.world.set_sleep_enabled(m.sleeping)
             if !m.sleeping { m.world.wake_all() }
         }
+        .ToggleShadows => { m.shadows = !m.shadows }
         .DropTen => {
             m.world.wake_all()
             for i in 0u32..10u32 {
@@ -385,6 +412,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                     Msg.SetPaint(game_core.PaintMode.from_index(i))
                 }
                 game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.sleeping, .ToggleSleep)
+                game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
             }
         }
 

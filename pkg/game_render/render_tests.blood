@@ -1,0 +1,14 @@
+namespace game_render
+
+test "cylinder mesh indices are in bounds and normals are unit length" {
+    let (verts, inds) = build_cylinder_mesh(16u32)
+    assert verts.len() > 32u64
+    assert inds.len() > 0u64 && (inds.len() % 3u64) == 0u64
+    for idx in inds {
+        assert idx.to_u64() < verts.len()
+    }
+    for v in verts {
+        let len2 = v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]
+        assert len2 > 0.95f32 && len2 < 1.05f32
+    }
+}

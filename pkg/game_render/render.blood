@@ -3,7 +3,19 @@ namespace game_render
 pub const SHAPE_BOX: u32 = 0u32
 pub const SHAPE_SPHERE: u32 = 1u32
 pub const SHAPE_CAPSULE: u32 = 2u32
+pub const FIRST_CUSTOM_MESH: u32 = 3u32
+
 pub const FLAG_FLOOR_GRID: u32 = 0x100u32
+pub const FLAG_CAST_SHADOW: u32 = 0x200u32
+pub const TEX_SHIFT: u32 = 16u32
+
+@repr(C)
+@derive(Copy)
+pub struct Scene3DVertex {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+}
 
 @repr(C)
 @derive(Copy)
@@ -22,16 +34,28 @@ pub struct Scene3DInstance {
     pub quat: [f32; 4]
     pub scale: [f32; 3]
     pub color_rgba: u32
+    pub material: [f32; 4]
 }
 
 extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
     fn clear() = "game_render_clear"
+    fn upload_mesh(slot: u32, verts: [Scene3DVertex], indices: [u16]) -> u32 = "game_render_upload_mesh"
+    fn free_mesh(slot: u32) = "game_render_free_mesh"
+    fn upload_texture(slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "game_render_upload_texture"
     fn top_inset_dp() -> f32 = "game_host_top_inset_dp"
     fn bottom_inset_dp() -> f32 = "game_host_bottom_inset_dp"
 }
 
-pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32) -> Scene3DCamera {
+pub fn default_material() -> [f32; 4] {
+    [0.38f32, 0.05f32, 0.0f32, 1.0f32]
+}
+
+pub fn shape_with_tex(shape_flags: u32, tex_slot: u32) -> u32 {
+    shape_flags | ((tex_slot & 0xFu32) << TEX_SHIFT)
+}
+
+pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32, shadows: bool) -> Scene3DCamera {
     let (vp, eye) = game_core.build_view_proj(orbit, zoom, vp_w, vp_h, 0.2f32, 160.0f32)
     let m: [f32; 16] = [
         vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w,
@@ -41,9 +65,90 @@ pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32) -> 
     ]
     Scene3DCamera {
         view_proj: m,
-        eye: [eye.x, eye.y, eye.z, 0.0f32],
+        eye: [eye.x, eye.y, eye.z, if shadows { 1.0f32 } else { 0.0f32 }],
         light_dir: [0.46f32, 0.82f32, 0.34f32, 1.05f32],
-        // Linear #10141c backdrop
         backdrop: [0.00518f32, 0.00749f32, 0.01161f32, 1.0f32],
     }
+}
+
+/// Generates a unit cylinder (radius 1, y in [-1, +1]) with CCW outward triangles and flat caps.
+pub fn build_cylinder_mesh(segs: u32) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let n = if segs < 8u32 { 8u32 } else if segs > 48u32 { 48u32 } else { segs }
+    let pi2 = 6.283185307179586f32
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity((n * 4u32 + 4u32).to_u64())
+    let inds: Vec<u16> = Vec.with_capacity((n * 12u32).to_u64())
+
+    // Side barrel (two rings: top y=+1, bottom y=-1)
+    for i in 0u32..=n {
+        let u = i.to_f32() / n.to_f32()
+        let a = pi2 * u
+        let cx = a.cos()
+        let cz = a.sin()
+        verts.push(Scene3DVertex { pos: [cx, 1.0f32, cz], normal: [cx, 0.0f32, cz], uv: [u, 0.0f32] })
+        verts.push(Scene3DVertex { pos: [cx, -1.0f32, cz], normal: [cx, 0.0f32, cz], uv: [u, 1.0f32] })
+    }
+    for i in 0u32..n {
+        let a = (i * 2u32).to_u16()
+        let b = (i * 2u32 + 1u32).to_u16()
+        let c = (i * 2u32 + 3u32).to_u16()
+        let d = (i * 2u32 + 2u32).to_u16()
+        inds.push(a); inds.push(c); inds.push(b)
+        inds.push(a); inds.push(d); inds.push(c)
+    }
+
+    // Top cap (+Y)
+    let top_center = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: [0.0f32, 1.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+    let top_ring = verts.len().to_u16()
+    for i in 0u32..n {
+        let a = pi2 * i.to_f32() / n.to_f32()
+        let cx = a.cos()
+        let cz = a.sin()
+        verts.push(Scene3DVertex { pos: [cx, 1.0f32, cz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.5f32 + 0.5f32 * cx, 0.5f32 + 0.5f32 * cz] })
+    }
+    for i in 0u32..n {
+        let cur = top_ring + i.to_u16()
+        let nxt = top_ring + ((i + 1u32) % n).to_u16()
+        inds.push(top_center); inds.push(nxt); inds.push(cur)
+    }
+
+    // Bottom cap (-Y)
+    let bot_center = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: [0.0f32, -1.0f32, 0.0f32], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+    let bot_ring = verts.len().to_u16()
+    for i in 0u32..n {
+        let a = pi2 * i.to_f32() / n.to_f32()
+        let cx = a.cos()
+        let cz = a.sin()
+        verts.push(Scene3DVertex { pos: [cx, -1.0f32, cz], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.5f32 + 0.5f32 * cx, 0.5f32 + 0.5f32 * cz] })
+    }
+    for i in 0u32..n {
+        let cur = bot_ring + i.to_u16()
+        let nxt = bot_ring + ((i + 1u32) % n).to_u16()
+        inds.push(bot_center); inds.push(cur); inds.push(nxt)
+    }
+
+    (move verts, move inds)
+}
+
+/// Converts a Fletch `Mesh3D` (e.g. loaded from glTF 2.0) into `Scene3DVertex` + `u16` indices.
+pub fn mesh_from_fletch(mesh: view fletch_3d.Mesh3D) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let n = mesh.vertices.len()
+    let cap_v = if n > 65535u64 { 65535u64 } else { n }
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(cap_v)
+    for i in 0u64..cap_v {
+        let v = mesh.vertices[i]
+        verts.push(Scene3DVertex {
+            pos: [v.pos.x, v.pos.y, v.pos.z],
+            normal: [v.normal.x, v.normal.y, v.normal.z],
+            uv: [v.uv.x, v.uv.y],
+        })
+    }
+    let inds: Vec<u16> = Vec.with_capacity(mesh.indices.len())
+    for idx in mesh.indices {
+        if idx.to_u64() < cap_v {
+            inds.push(idx.to_u16())
+        }
+    }
+    (move verts, move inds)
 }
