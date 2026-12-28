@@ -4,12 +4,16 @@
 #import <Metal/Metal.h>
 #import <AudioToolbox/AudioToolbox.h>
 
+#include <libproc.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #define SCENE3D_SHAPE_BOX        0u
 #define SCENE3D_SHAPE_SPHERE     1u
@@ -52,6 +56,31 @@ typedef struct GameHostInput {
     float pinch_scale;
     float pan_x, pan_y;
 } GameHostInput;
+
+typedef struct GameHostTelemetry {
+    uint64_t process_cpu_ns;
+    uint64_t thread_cpu_ns;
+    uint64_t rss_bytes;
+    uint64_t gpu_time_ns;
+    uint32_t threads;
+    uint32_t cpu_cores;
+    uint32_t target_w;
+    uint32_t target_h;
+    float render_ms;
+    float copy_ms;
+    uint32_t gpu_supported;
+    uint32_t is_shared_route;
+    uint32_t msaa_samples;
+    float ui_ms;
+} GameHostTelemetry;
+
+_Static_assert(sizeof(GameHostTelemetry) == 72u, "GameHostTelemetry must be 72 bytes");
+
+static float g_last_render_ms = 0.0f;
+static float g_last_copy_ms = 0.0f;
+static uint32_t g_last_target_w = 0u;
+static uint32_t g_last_target_h = 0u;
+static char g_mac_gpu_label[128] = "";
 
 typedef struct FrameUbo {
     float view_proj[16];
@@ -144,6 +173,49 @@ void game_host_poll_input(GameHostInput *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->pinch_scale = 1.0f;
+}
+
+static uint64_t mac_clock_ns(clockid_t clk) {
+    struct timespec ts = { 0 };
+    if (clock_gettime(clk, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+void game_host_telemetry(GameHostTelemetry *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->process_cpu_ns = mac_clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+    out->thread_cpu_ns = mac_clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    struct proc_taskinfo ti;
+    if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
+        out->rss_bytes = (uint64_t)ti.pti_resident_size;
+        out->threads = (uint32_t)ti.pti_threadnum;
+    }
+    long cores = sysconf(_SC_NPROCESSORS_CONF);
+    out->cpu_cores = cores > 0 ? (uint32_t)cores : 1u;
+    out->target_w = g_last_target_w;
+    out->target_h = g_last_target_h;
+    out->render_ms = g_last_render_ms;
+    out->copy_ms = g_last_copy_ms;
+    out->gpu_supported = 0u;
+    out->is_shared_route = 0u;
+    out->msaa_samples = 1u;
+}
+
+uint32_t game_host_gpu_name(uint8_t *out, size_t len) {
+    if (!out || len == 0u) return 0u;
+    if (!g_mac_gpu_label[0]) {
+        @autoreleasepool {
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (dev && dev.name) {
+                snprintf(g_mac_gpu_label, sizeof(g_mac_gpu_label), "%s  Metal", [dev.name UTF8String]);
+            }
+        }
+    }
+    size_t n = strlen(g_mac_gpu_label);
+    if (n > len) n = len;
+    if (n > 0u) memcpy(out, g_mac_gpu_label, n);
+    return (uint32_t)n;
 }
 
 // --- CoreAudio SPSC stereo float output ---
@@ -814,10 +886,21 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             }
         }
         [enc endEncoding];
+        uint64_t t0 = mac_clock_ns(CLOCK_MONOTONIC);
         [cb commit];
         [cb waitUntilCompleted];
+        uint64_t t1 = mac_clock_ns(CLOCK_MONOTONIC);
 
         [g_color_tex getBytes:out_rgba bytesPerRow:width * 4u fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        uint64_t t2 = mac_clock_ns(CLOCK_MONOTONIC);
+
+        g_last_target_w = width;
+        g_last_target_h = height;
+        g_last_render_ms = t1 >= t0 ? (float)((double)(t1 - t0) / 1000000.0) : 0.0f;
+        g_last_copy_ms = t2 >= t1 ? (float)((double)(t2 - t1) / 1000000.0) : 0.0f;
+        if (!g_mac_gpu_label[0] && g_dev && g_dev.name) {
+            snprintf(g_mac_gpu_label, sizeof(g_mac_gpu_label), "%s  Metal", [g_dev.name UTF8String]);
+        }
         return true;
     }
 }

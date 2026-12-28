@@ -93,6 +93,7 @@ pub struct FixedClock {
     pub fixed_dt: f32 = 0.016666668f32
     pub pace: f32 = 1.0f32
     pub max_steps: u32 = 4u32
+    pub last_dropped: u32 = 0u32
 }
 
 pub fn FixedClock.new(hz: f32, pace: f32) -> FixedClock {
@@ -102,6 +103,7 @@ pub fn FixedClock.new(hz: f32, pace: f32) -> FixedClock {
 
 /// Advances the clock to `now_ns` and returns how many fixed steps should run this frame.
 pub fn FixedClock.advance(mut c: FixedClock, now_ns: u64, paused: bool) -> u32 {
+    c.last_dropped = 0u32
     if c.last_tick_ns == 0u64 || now_ns <= c.last_tick_ns {
         c.last_tick_ns = now_ns
         return 0u32
@@ -120,7 +122,11 @@ pub fn FixedClock.advance(mut c: FixedClock, now_ns: u64, paused: bool) -> u32 {
         c.accum = c.accum - c.fixed_dt
         steps += 1u32
     }
-    if steps >= c.max_steps { c.accum = 0.0f32 }
+    if steps >= c.max_steps {
+        let rem = (c.accum / c.fixed_dt).floor().to_u32()
+        c.last_dropped = rem
+        c.accum = 0.0f32
+    }
     steps
 }
 

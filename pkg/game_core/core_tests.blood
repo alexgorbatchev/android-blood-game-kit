@@ -53,3 +53,38 @@ test "center screen ray aims straight at orbit focus" {
         assert dz < 0.02f32
     }
 }
+
+test "nerd stats computes percentiles, graph bars, and formats decimals" {
+    assert fmt_1(16.66f32) == "16.7"
+    assert fmt_2(0.05f32) == "0.05"
+    assert fmt_2(1.42f32) == "1.42"
+
+    let st = NerdStats.new()
+    let t: u64 = 1_000_000_000u64
+    for i in 0u64..70u64 {
+        let step_ns: u64 = if i % 20u64 == 19u64 { 32_000_000u64 } else { 16_000_000u64 }
+        t += step_ns
+        st.record(StatsSample {
+            now_ns: t,
+            physics_ms: 0.45f32,
+            steps: 1u32,
+            render_ms: 1.2f32,
+            bodies: 80u32,
+            awake: 10u32,
+            contacts: 42u64,
+            process_cpu_ns: i * 4_000_000u64,
+            thread_cpu_ns: i * 2_000_000u64,
+            rss_bytes: 128u64 << 20u64,
+            threads: 16u32,
+            cpu_cores: 8u32,
+        })
+    }
+    assert st.bars.len() >= 1u64
+    assert st.p50_ms >= 15.5f32 && st.p50_ms <= 16.5f32
+    assert st.p99_ms >= 31.0f32
+    assert st.rss_mb == 128u64
+    assert st.threads == 16u32
+    st.restart()
+    assert st.bars.len() == 0u64
+    assert st.dropped_total == 0u64
+}

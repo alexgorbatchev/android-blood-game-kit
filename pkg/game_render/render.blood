@@ -52,6 +52,25 @@ pub struct HostInput {
     pub pan_y: f32 = 0.0f32
 }
 
+@repr(C)
+@derive(Copy)
+pub struct HostTelemetry {
+    pub process_cpu_ns: u64 = 0u64
+    pub thread_cpu_ns: u64 = 0u64
+    pub rss_bytes: u64 = 0u64
+    pub gpu_time_ns: u64 = 0u64
+    pub threads: u32 = 0u32
+    pub cpu_cores: u32 = 1u32
+    pub target_w: u32 = 0u32
+    pub target_h: u32 = 0u32
+    pub render_ms: f32 = 0.0f32
+    pub copy_ms: f32 = 0.0f32
+    pub gpu_supported: u32 = 0u32
+    pub is_shared_route: u32 = 0u32
+    pub msaa_samples: u32 = 1u32
+    pub ui_ms: f32 = 0.0f32
+}
+
 pub const BTN_A: u32 = 1u32
 pub const BTN_B: u32 = 2u32
 pub const BTN_X: u32 = 4u32
@@ -69,6 +88,20 @@ extern service Scene3D {
     fn left_inset_dp() -> f32 = "game_host_left_inset_dp"
     fn right_inset_dp() -> f32 = "game_host_right_inset_dp"
     fn poll_input(mut out: HostInput) = "game_host_poll_input"
+    fn telemetry(mut out: HostTelemetry) = "game_host_telemetry"
+    fn gpu_name(mut out: [u8]) -> u32 = "game_host_gpu_name"
+}
+
+pub fn gpu_chip_name() -> str needs { Scene3D } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n = Scene3D.gpu_name(mut buf).to_u64()
+    if n == 0u64 { return "" }
+    let clamped = if n > 128u64 { 128u64 } else { n }
+    let bytes: Vec<u8> = Vec.with_capacity(clamped)
+    for i in 0u64..clamped {
+        bytes.push(buf[i])
+    }
+    std.text.from_utf8(bytes) ?? ""
 }
 
 pub fn default_material() -> [f32; 4] {

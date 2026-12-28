@@ -13,6 +13,7 @@ fn draw_desktop(s: DesktopState, mut v: ui.View<pile3d.Msg>) {
         pile3d.draw(s.model, mut v)
         v.key(.Space, ui.Mods {}, .TogglePause)
         v.key(.Char { ch: 'r' }, ui.Mods {}, .Reset)
+        v.key(.Char { ch: 's' }, ui.Mods {}, .ToggleStats)
         v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMenu)
         v.key(.Char { ch: '1' }, ui.Mods {}, .SetTool(.Grab))
         v.key(.Char { ch: '2' }, ui.Mods {}, .SetTool(.Spawn))
@@ -67,9 +68,13 @@ pub fn main() -> u8 {
                 state.bg_image = sh.replace_image(state.bg_image, rgba.view_of(), rw.to_u64(), rh.to_u64())
             }
 
+            let ui_t0 = std.perf.now_ns()
             w.invalidate()
             let kind = w.step_host_with(state, mut sh, draw_desktop)
+            let ui_t1 = std.perf.now_ns()
+            let ui_ms = if ui_t1 >= ui_t0 { ((ui_t1 - ui_t0).to_f64() / 1_000_000.0).to_f32() } else { 0.0f32 }
             let _ = sh.present(mut w, kind, true)
+            pile3d.record_stats(mut state.model, now_ns, ui_ms)
         }
         0u8
     }

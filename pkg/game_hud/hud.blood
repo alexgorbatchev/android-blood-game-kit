@@ -71,6 +71,34 @@ pub fn top_bar<Msg>(
     }
 }
 
+pub fn top_bar_with_stats<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    title: str,
+    subtitle: str,
+    paused: bool,
+    stats_open: bool,
+    menu_open: bool,
+    move on_pause: Msg,
+    move on_reset: Msg,
+    move on_stats: Msg,
+    move on_menu: Msg,
+) {
+    v.row("topbar", ui.Box { w: .Fill, gap: 6.0f32, align: .Center, style: st.panel }) { mut v =>
+        v.col("brand", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
+            v.text("title", title, st.title)
+            v.text("stats", subtitle, st.sub)
+        }
+        let pause_lbl = if paused { "Play" } else { "Pause" }
+        ui.kit.button(mut v, "pause", pause_lbl, ui.kit.ButtonStyle { size: .Sm }, .Dark, move on_pause)
+        ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { size: .Sm }, .Dark, move on_reset)
+        let stats_kind = if stats_open { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+        ui.kit.button(mut v, "nerd", "Stats", ui.kit.ButtonStyle { kind: stats_kind, size: .Sm }, .Dark, move on_stats)
+        let menu_kind = if menu_open { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+        ui.kit.button(mut v, "menu", "Menu", ui.kit.ButtonStyle { kind: menu_kind, size: .Sm }, .Dark, move on_menu)
+    }
+}
+
 pub fn slider_row<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     st: Styles,
@@ -146,5 +174,132 @@ pub fn tool_dock<Msg>(
         ui.kit.segments(mut v, "seg_tool", tools, choice, 220.0f32, .Dark, on_pick)
         v.spacer("dock_gap", .Fill, .Fixed { pt: 1.0f32 })
         ui.kit.button(mut v, "action", action_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, move on_action)
+    }
+}
+
+fn bar_rgb(ms: f32) -> u32 {
+    if ms < 18.0f32 { 0x4fd1a5u32 } else if ms < 34.0f32 { 0xffc857u32 } else { 0xff5c5cu32 }
+}
+
+fn stats_row<Msg>(mut v: ui.View<Msg>, key: str, lbl: str, val: str, k_style: ui.StyleId, v_style: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+        v.col("k", ui.Box { w: .Fixed { pt: 54.0f32 } }) { mut v =>
+            v.text("t", lbl, k_style)
+        }
+        v.col("v", ui.Box { w: .Fill }) { mut v =>
+            v.text("t", val, v_style)
+        }
+    }
+}
+
+/// Renders the lab-compatible Nerd Stats telemetry overlay (60-bar frame graph + monospace table).
+pub fn nerd_stats<Msg>(
+    mut v: ui.View<Msg>,
+    s: game_core.NerdStats,
+    chip: str,
+    engine: str,
+    compact: bool,
+) {
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x090e18u32, 0.985f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.14f32)),
+        border_w: 1.0f32,
+        radius: 12.0f32,
+        pad: ui.Insets { left: 8.0f32, top: 8.0f32, right: 8.0f32, bottom: 8.0f32, specified: true },
+    })
+    let k_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xa8b5c8u32, 1.0f32)),
+        font: ui.Font { size_pt: 10.0f32, face: ui.FACE_TABULAR_MONO, line_height: 14.0f32 },
+    })
+    let v_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xe2e8f0u32, 1.0f32)),
+        font: ui.Font { size_pt: 10.0f32, face: ui.FACE_TABULAR_MONO, line_height: 14.0f32 },
+    })
+
+    v.col("nerd_stats", ui.Box { w: .Fixed { pt: 276.0f32 }, gap: 1.0f32, style: card }) { mut v =>
+        // 60-bar frame graph (260x34 pt) with 16.67 ms (60 FPS) horizontal budget line
+        v.col("graph_box", ui.Box { w: .Fixed { pt: 260.0f32 }, h: .Fixed { pt: 34.0f32 } }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0f32, y: 0.0f32, w: 260.0f32, h: 34.0f32 },
+                fill: ui.Color.from_rgb(0x05080fu32, 0.45f32),
+                radius: 4.0f32,
+            })
+            let pitch = 260.0f32 / 60.0f32
+            let bw = pitch * 0.8f32
+            let max_ms = 33.333332f32
+            let count = s.bars.len()
+            let start_slot = if count < 60u64 { 60u64 - count } else { 0u64 }
+            for i in 0u64..count {
+                let bar = s.bars[i]
+                let x = (start_slot + i).to_f32() * pitch
+                let wr = bar.worst / max_ms
+                let wf = if wr < 0.03f32 { 0.03f32 } else if wr > 1.0f32 { 1.0f32 } else { wr }
+                let wh = wf * 34.0f32
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x, y: 34.0f32 - wh, w: bw, h: wh },
+                    fill: ui.Color.from_rgb(bar_rgb(bar.worst), 0.6f32),
+                    radius: 1.0f32,
+                })
+                let mr = bar.median / max_ms
+                let mf = if mr < 0.03f32 { 0.03f32 } else if mr > 1.0f32 { 1.0f32 } else { mr }
+                let mh = mf * 34.0f32
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x, y: 34.0f32 - mh, w: bw, h: mh },
+                    fill: ui.Color.from_rgb(bar_rgb(bar.median), 1.0f32),
+                    radius: 1.0f32,
+                })
+            }
+            // 60 FPS (16.67 ms) midpoint reference line
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0f32, y: 17.0f32, w: 260.0f32, h: 1.0f32 },
+                fill: ui.Color.from_rgb(0xffffffu32, 0.35f32),
+            })
+        }
+        v.spacer("graph_gap", .Fixed { pt: 1.0f32 }, .Fixed { pt: 5.0f32 })
+
+        // Rows 1..8 (always shown, including compact mode when Tweaks menu is open)
+        let fps_s = game_core.fmt_1(s.fps)
+        stats_row(mut v, "ns_fps", "fps", fps_s, k_style, v_style)
+
+        let cpu_i = s.cpu_pct.round().to_u32()
+        stats_row(mut v, "ns_cpu", "cpu", "${cpu_i}%", k_style, v_style)
+
+        let gpu_s = if s.gpu_pct >= 0.0f32 { "${s.gpu_pct.round().to_u32()}%" } else { "n/a" }
+        stats_row(mut v, "ns_gpu", "gpu", gpu_s, k_style, v_style)
+
+        let fms = "p50 ${game_core.fmt_1(s.p50_ms)}  p95 ${game_core.fmt_1(s.p95_ms)}  p99 ${game_core.fmt_1(s.p99_ms)}"
+        stats_row(mut v, "ns_fms", "frame ms", fms, k_style, v_style)
+
+        stats_row(mut v, "ns_work", "work ms", "${game_core.fmt_1(s.work_ms)} a frame", k_style, v_style)
+
+        let phys = "${game_core.fmt_2(s.physics_ms)} ms  (${game_core.fmt_1(s.steps_f)} steps of ${game_core.fmt_1(s.step_size_ms)} ms)"
+        stats_row(mut v, "ns_phys", "physics", phys, k_style, v_style)
+
+        let draw_s = if s.is_shared_route {
+            "vk ${game_core.fmt_2(s.render_ms)}  ui ${game_core.fmt_2(s.ui_ms)}"
+        } else {
+            "mtl ${game_core.fmt_2(s.render_ms)}  copy ${game_core.fmt_2(s.copy_ms)}  ui ${game_core.fmt_2(s.ui_ms)}"
+        }
+        stats_row(mut v, "ns_draw", "draw ms", draw_s, k_style, v_style)
+
+        stats_row(mut v, "ns_bodies", "bodies", "${s.bodies}  awake ${s.awake}", k_style, v_style)
+
+        // Rows 9..17 (shown when Tweaks menu is closed)
+        if !compact {
+            stats_row(mut v, "ns_contacts", "contacts", "${s.contacts}  joints ${s.joints}", k_style, v_style)
+            stats_row(mut v, "ns_solver", "solver", "${s.substeps} substeps  islands ${s.islands}", k_style, v_style)
+            stats_row(mut v, "ns_drop", "dropped", "${s.dropped_total} steps", k_style, v_style)
+            stats_row(mut v, "ns_mem", "memory", "${s.rss_mb} MB", k_style, v_style)
+            stats_row(mut v, "ns_thr", "threads", "${s.threads}", k_style, v_style)
+            stats_row(mut v, "ns_eng", "engine", engine, k_style, v_style)
+            if chip.len() > 0u64 {
+                stats_row(mut v, "ns_chip", "chip", chip, k_style, v_style)
+            }
+            if s.target_w > 0u32 && s.target_h > 0u32 {
+                stats_row(mut v, "ns_tgt", "target", "${s.target_w}×${s.target_h}  MSAA ${s.msaa_samples}×", k_style, v_style)
+            }
+            let route_s = if s.is_shared_route { "shared GPU pass" } else { "CPU readback" }
+            stats_row(mut v, "ns_route", "route", route_s, k_style, v_style)
+        }
     }
 }

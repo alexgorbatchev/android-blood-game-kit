@@ -6,7 +6,12 @@
 #include "scene3d_vk.h"
 
 #include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static GameHostInput g_input = { .pinch_scale = 1.0f };
 static bool g_pinching = false;
@@ -16,6 +21,116 @@ static float g_pinch_prev_mx = 0.0f;
 static float g_pinch_prev_my = 0.0f;
 static float g_inset_left_dp = 0.0f;
 static float g_inset_right_dp = 0.0f;
+
+static char g_gpu_label[128] = "";
+static _Atomic uint64_t g_gpu_time_ns = 0u;
+static _Atomic uint32_t g_gpu_supported = 0u;
+static _Atomic uint32_t g_target_w = 0u;
+static _Atomic uint32_t g_target_h = 0u;
+static _Atomic uint32_t g_is_shared = 1u;
+static _Atomic uint32_t g_msaa = 1u;
+static _Atomic uint32_t g_render_ms_bits = 0u;
+static _Atomic uint32_t g_ui_ms_bits = 0u;
+static _Atomic uint32_t g_copy_ms_bits = 0u;
+
+static uint32_t float_to_bits(float v) {
+    uint32_t b = 0u;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static float bits_to_float(uint32_t b) {
+    float v = 0.0f;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+void game_host_set_gpu_info(const char *name, const char *backend) {
+    if (!name || !name[0]) return;
+    if (backend && backend[0]) {
+        snprintf(g_gpu_label, sizeof(g_gpu_label), "%s  %s", name, backend);
+    } else {
+        snprintf(g_gpu_label, sizeof(g_gpu_label), "%s", name);
+    }
+}
+
+void game_host_set_gpu_supported(bool supported) {
+    atomic_store_explicit(&g_gpu_supported, supported ? 1u : 0u, memory_order_relaxed);
+}
+
+void game_host_add_gpu_time_ns(uint64_t dt_ns) {
+    if (dt_ns > 0u && dt_ns < 2000000000uLL) {
+        atomic_fetch_add_explicit(&g_gpu_time_ns, dt_ns, memory_order_relaxed);
+    }
+}
+
+void game_host_record_render_stats(
+    uint32_t target_w,
+    uint32_t target_h,
+    float render_ms,
+    float ui_ms,
+    float copy_ms,
+    uint32_t is_shared,
+    uint32_t msaa) {
+    atomic_store_explicit(&g_target_w, target_w, memory_order_relaxed);
+    atomic_store_explicit(&g_target_h, target_h, memory_order_relaxed);
+    atomic_store_explicit(&g_render_ms_bits, float_to_bits(render_ms), memory_order_relaxed);
+    atomic_store_explicit(&g_ui_ms_bits, float_to_bits(ui_ms), memory_order_relaxed);
+    atomic_store_explicit(&g_copy_ms_bits, float_to_bits(copy_ms), memory_order_relaxed);
+    atomic_store_explicit(&g_is_shared, is_shared, memory_order_relaxed);
+    atomic_store_explicit(&g_msaa, msaa > 0u ? msaa : 1u, memory_order_relaxed);
+}
+
+static uint64_t clock_ns(clockid_t clk) {
+    struct timespec ts = { 0 };
+    if (clock_gettime(clk, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static void read_proc_status(uint64_t *rss_bytes, uint32_t *threads) {
+    *rss_bytes = 0u;
+    *threads = 0u;
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            unsigned long kb = 0;
+            if (sscanf(line + 6, "%lu", &kb) == 1) *rss_bytes = (uint64_t)kb * 1024uLL;
+        } else if (strncmp(line, "Threads:", 8) == 0) {
+            unsigned int t = 0;
+            if (sscanf(line + 8, "%u", &t) == 1) *threads = t;
+        }
+    }
+    fclose(fp);
+}
+
+void game_host_telemetry(GameHostTelemetry *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->process_cpu_ns = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+    out->thread_cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    read_proc_status(&out->rss_bytes, &out->threads);
+    long cores = sysconf(_SC_NPROCESSORS_CONF);
+    out->cpu_cores = cores > 0 ? (uint32_t)cores : 1u;
+    out->gpu_time_ns = atomic_load_explicit(&g_gpu_time_ns, memory_order_relaxed);
+    out->gpu_supported = atomic_load_explicit(&g_gpu_supported, memory_order_relaxed);
+    out->target_w = atomic_load_explicit(&g_target_w, memory_order_relaxed);
+    out->target_h = atomic_load_explicit(&g_target_h, memory_order_relaxed);
+    out->render_ms = bits_to_float(atomic_load_explicit(&g_render_ms_bits, memory_order_relaxed));
+    out->ui_ms = bits_to_float(atomic_load_explicit(&g_ui_ms_bits, memory_order_relaxed));
+    out->copy_ms = bits_to_float(atomic_load_explicit(&g_copy_ms_bits, memory_order_relaxed));
+    out->is_shared_route = atomic_load_explicit(&g_is_shared, memory_order_relaxed);
+    out->msaa_samples = atomic_load_explicit(&g_msaa, memory_order_relaxed);
+}
+
+uint32_t game_host_gpu_name(uint8_t *out, size_t len) {
+    if (!out || len == 0u) return 0u;
+    size_t n = strlen(g_gpu_label);
+    if (n > len) n = len;
+    if (n > 0u) memcpy(out, g_gpu_label, n);
+    return (uint32_t)n;
+}
 
 static float apply_deadzone(float v, float dz) {
     if (!isfinite(v)) return 0.0f;

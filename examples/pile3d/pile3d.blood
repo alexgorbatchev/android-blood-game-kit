@@ -16,6 +16,7 @@ pub struct BodyRec {
 pub enum Msg {
     TogglePause,
     Reset,
+    ToggleStats,
     ToggleMenu,
     SetTool(game_core.GameTool),
     SetPaint(game_core.PaintMode),
@@ -59,6 +60,7 @@ pub struct Model {
     pub shadows: bool = true
     pub mesh_uploaded: bool = false
     pub paused: bool = false
+    pub show_stats: bool = true
     pub menu_open: bool = false
     pub tool: game_core.GameTool = .Grab
     pub paint: game_core.PaintMode = .Palette
@@ -69,6 +71,10 @@ pub struct Model {
     pub grab_id: fletch_physics3d.Body3DId = fletch_physics3d.Body3DId { id: 0u32, gen: 0u32 }
     pub grab_dist: f32 = 10.0f32
     pub prev_buttons: u32 = 0u32
+    pub stats: game_core.NerdStats
+    pub chip: str = ""
+    pub last_physics_ms: f32 = 0.0f32
+    pub last_steps: u32 = 0u32
 }
 
 pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
@@ -83,6 +89,7 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         mixer: game_audio.SfxMixer.new(),
         audio_buf: move audio_buf,
         safe_area,
+        stats: game_core.NerdStats.new(),
     }
     reset_pile(mut m)
     m
@@ -264,7 +271,9 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) {
 }
 
 pub fn step_physics(mut m: Model, now_ns: u64) {
+    let t0 = std.perf.now_ns()
     let steps = m.clock.advance(now_ns, m.paused)
+    m.last_steps = steps
     for _ in 0u32..steps {
         if m.hold is .Body && m.world.is_alive(m.grab_id) {
             let ray = game_core.screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, m.last_x, m.last_y)
@@ -290,6 +299,50 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
         }
         m.prev_contacts = cc
     }
+    let t1 = std.perf.now_ns()
+    m.last_physics_ms = if t1 >= t0 { ((t1 - t0).to_f64() / 1_000_000.0).to_f32() } else { 0.0f32 }
+}
+
+pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game_render.Scene3D } {
+    if m.chip.len() == 0u64 {
+        m.chip = game_render.gpu_chip_name()
+    }
+    let tel = game_render.HostTelemetry {}
+    game_render.Scene3D.telemetry(mut tel)
+    let awake: u32 = 0u32
+    for rec in m.recs {
+        if !m.world.is_body_sleeping(rec.id) {
+            awake += 1u32
+        }
+    }
+    let ui_ms = if tel.is_shared_route != 0u32 { tel.ui_ms } else { ui_ms_override }
+    m.stats.record(game_core.StatsSample {
+        now_ns,
+        physics_ms: m.last_physics_ms,
+        steps: m.last_steps,
+        step_size_ms: m.clock.fixed_dt * 1000.0f32,
+        dropped: m.clock.last_dropped,
+        render_ms: tel.render_ms,
+        copy_ms: tel.copy_ms,
+        ui_ms,
+        bodies: m.recs.len().to_u32(),
+        awake,
+        contacts: m.world.contact_count(),
+        joints: m.world.joint_count(),
+        substeps: 4u32,
+        islands: m.world.island_count(),
+        process_cpu_ns: tel.process_cpu_ns,
+        thread_cpu_ns: tel.thread_cpu_ns,
+        gpu_time_ns: tel.gpu_time_ns,
+        gpu_supported: tel.gpu_supported != 0u32,
+        rss_bytes: tel.rss_bytes,
+        threads: tel.threads,
+        cpu_cores: tel.cpu_cores,
+        target_w: tel.target_w,
+        target_h: tel.target_h,
+        msaa_samples: tel.msaa_samples,
+        is_shared_route: tel.is_shared_route != 0u32,
+    })
 }
 
 pub fn pump_audio(mut m: Model) needs { game_audio.AudioOut } {
@@ -367,7 +420,9 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Reset => {
             m.orbit.focus = math.Vec3 { x: 0.0f32, y: 2.2f32, z: 0.0f32 }
             reset_pile(mut m)
+            m.stats.restart()
         }
+        .ToggleStats => { m.show_stats = !m.show_stats }
         .ToggleMenu => { m.menu_open = !m.menu_open }
         .SetTool(t) => { m.tool = t; m.hold = .None }
         .SetPaint(p) => { m.paint = p }
@@ -466,14 +521,15 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
 
 pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let st = game_hud.styles(mut v)
-    let fps_i = m.clock.fps_smooth.round().to_u32()
+    let fps_val = if m.stats.seeded { m.stats.fps } else { m.clock.fps_smooth }
+    let fps_i = fps_val.round().to_u32()
     let status = if m.paused { "Paused" } else { "${fps_i} fps" }
     let subtitle = "${m.recs.len()} bodies · ${status}"
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
-        game_hud.top_bar(
-            mut v, st, "3D Pile", subtitle, m.paused, m.menu_open,
-            .TogglePause, .Reset, .ToggleMenu,
+        game_hud.top_bar_with_stats(
+            mut v, st, "3D Pile", subtitle, m.paused, m.show_stats, m.menu_open,
+            .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
         )
 
         if m.menu_open {
@@ -497,6 +553,10 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
                 game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
             }
+        }
+
+        if m.show_stats {
+            game_hud.nerd_stats(mut v, m.stats, m.chip, "fletch_physics3d 0.1", m.menu_open)
         }
 
         v.spacer("viewport", .Fill, .Fill)

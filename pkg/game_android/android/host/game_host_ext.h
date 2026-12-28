@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(__ANDROID__)
@@ -50,8 +51,41 @@ bool game_host_handle_key_ext(const AInputEvent *ev);
 
 void game_host_reset_ext_input(void);
 
+typedef struct GameHostTelemetry {
+    uint64_t process_cpu_ns;
+    uint64_t thread_cpu_ns;
+    uint64_t rss_bytes;
+    uint64_t gpu_time_ns;
+    uint32_t threads;
+    uint32_t cpu_cores;
+    uint32_t target_w;
+    uint32_t target_h;
+    float render_ms;
+    float copy_ms;
+    uint32_t gpu_supported;
+    uint32_t is_shared_route;
+    uint32_t msaa_samples;
+    float ui_ms;
+} GameHostTelemetry;
+
+_Static_assert(sizeof(GameHostTelemetry) == 72u, "GameHostTelemetry must be 72 bytes");
+
+void game_host_set_gpu_info(const char *name, const char *backend);
+void game_host_set_gpu_supported(bool supported);
+void game_host_add_gpu_time_ns(uint64_t dt_ns);
+void game_host_record_render_stats(
+    uint32_t target_w,
+    uint32_t target_h,
+    float render_ms,
+    float ui_ms,
+    float copy_ms,
+    uint32_t is_shared,
+    uint32_t msaa);
+
 // Blood FFI entrypoints
 void game_host_poll_input(GameHostInput *out);
+void game_host_telemetry(GameHostTelemetry *out);
+uint32_t game_host_gpu_name(uint8_t *out, size_t len);
 float game_host_left_inset_dp(void);
 float game_host_right_inset_dp(void);
 

@@ -29,6 +29,7 @@
 #endif
 
 #include "vulkan_android.h"
+#include "game_host_ext.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -133,7 +134,9 @@ typedef struct VkChosenFormat {
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
-    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBindDescriptorSets)
+    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBindDescriptorSets) \
+    X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) \
+    X(CmdWriteTimestamp) X(GetQueryPoolResults)
 
 typedef struct BloodVkDispatch {
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
@@ -158,6 +161,7 @@ typedef struct BloodVkFrame {
     uint64_t generation;
     uint32_t offsets[ANDROID_IMAGE_SLOTS];
     bool acquire_fence_pending;
+    bool ts_written;
 } BloodVkFrame;
 
 enum {
@@ -228,6 +232,10 @@ struct BloodAndroidRenderer {
     VkFramebuffer *framebuffers;
     VkSemaphore *render_finished;
     VkFence *images_in_flight;
+    VkQueryPool ts_pool;
+    float timestamp_period;
+    uint32_t timestamp_valid_bits;
+    float last_scene3d_ms;
     VkRenderPass render_pass;
     VkPipelineLayout pipeline_layout;
     VkDescriptorSetLayout pixel_layout;
@@ -582,6 +590,9 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     int best_score = -1;
     VkPhysicalDevice best_pd = VK_NULL_HANDLE;
     uint32_t best_qf = UINT32_MAX, best_max_dim = 0u, best_max_fb_w = 0u, best_max_fb_h = 0u;
+    uint32_t best_ts_bits = 0u;
+    float best_ts_period = 0.0f;
+    char best_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = "";
     bool best_mutable = false;
     for (uint32_t i = 0u; i < n; i++) {
         VkPhysicalDeviceProperties props;
@@ -605,6 +616,10 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
                 best_max_dim = props.limits.maxImageDimension2D;
                 best_max_fb_w = props.limits.maxFramebufferWidth;
                 best_max_fb_h = props.limits.maxFramebufferHeight;
+                best_ts_bits = qfs[qi].timestampValidBits;
+                best_ts_period = props.limits.timestampPeriod;
+                memcpy(best_name, props.deviceName, sizeof(best_name));
+                best_name[sizeof(best_name) - 1u] = '\0';
                 best_mutable = has_mut;
                 break;
             }
@@ -618,7 +633,10 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     r->max_image_dim_2d = best_max_dim;
     r->max_fb_width = best_max_fb_w;
     r->max_fb_height = best_max_fb_h;
+    r->timestamp_valid_bits = best_ts_bits;
+    r->timestamp_period = best_ts_period;
     r->has_mutable_swapchain = best_mutable;
+    game_host_set_gpu_info(best_name, "Vulkan");
     r->vk.GetPhysicalDeviceMemoryProperties(best_pd, &r->mem_props);
     return true;
 }
@@ -1612,6 +1630,10 @@ static bool vk_record_frame(
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     rc = r->vk.BeginCommandBuffer(f->cmd_buf, &bi);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    if (r->ts_pool != VK_NULL_HANDLE) {
+        r->vk.CmdResetQueryPool(f->cmd_buf, r->ts_pool, frame_idx * 2u, 2u);
+        r->vk.CmdWriteTimestamp(f->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, r->ts_pool, frame_idx * 2u);
+    }
     if (tprep->has_upload) {
         blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);
     }
@@ -1627,7 +1649,13 @@ static bool vk_record_frame(
     for (int pass = refresh ? 0 : 1; pass <= 1; pass++) {
         bool offscreen = pass == 0;
         if (!offscreen && r->scene3d != NULL) {
+            struct timespec s0 = {0}, s1 = {0};
+            bool ok0 = clock_gettime(CLOCK_MONOTONIC, &s0) == 0;
             scene3d_vk_record(r->scene3d, f->cmd_buf, frame_idx, img_idx, vk_transform_rot_bits(r->pre_transform));
+            if (ok0 && clock_gettime(CLOCK_MONOTONIC, &s1) == 0) {
+                int64_t dns = ((int64_t)s1.tv_sec - (int64_t)s0.tv_sec) * 1000000000LL + ((int64_t)s1.tv_nsec - (int64_t)s0.tv_nsec);
+                r->last_scene3d_ms = dns > 0 ? (float)((double)dns / 1000000.0) : 0.0f;
+            }
         }
         VkExtent2D size = offscreen ? range.size : r->extent;
         const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, offscreen || r->translucent ? 0.0f : 1.0f } } };
@@ -1700,6 +1728,9 @@ static bool vk_record_frame(
             r->vk.CmdPipelineBarrier(f->cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &read);
         }
+    }
+    if (r->ts_pool != VK_NULL_HANDLE) {
+        r->vk.CmdWriteTimestamp(f->cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->ts_pool, frame_idx * 2u + 1u);
     }
     rc = r->vk.EndCommandBuffer(f->cmd_buf);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
@@ -1800,6 +1831,11 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             safe_to_destroy = acq_ok && (wait_rc == VK_SUCCESS || wait_rc == VK_ERROR_DEVICE_LOST);
         }
         if (safe_to_destroy) {
+            if (r->ts_pool != VK_NULL_HANDLE && r->vk.DestroyQueryPool != NULL) {
+                r->vk.DestroyQueryPool(r->device, r->ts_pool, NULL);
+                r->ts_pool = VK_NULL_HANDLE;
+            }
+            game_host_set_gpu_supported(false);
             scene3d_vk_destroy(r->scene3d);
             r->scene3d = NULL;
             blood_vk_text_destroy(r->text_pass, true);
@@ -1913,6 +1949,19 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
         r->scene3d = scene3d_vk_create(r->phys_device, r->device, &r->mem_props, &sfns);
         if (r->scene3d == NULL) goto fail;
     }
+    if (r->timestamp_valid_bits > 0u && r->timestamp_period > 0.0f &&
+        r->vk.CreateQueryPool != NULL && r->vk.GetQueryPoolResults != NULL) {
+        const VkQueryPoolCreateInfo qpci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = BLOOD_VK_FRAMES * 2u,
+        };
+        VkQueryPool qp_tmp = VK_NULL_HANDLE;
+        if (r->vk.CreateQueryPool(r->device, &qpci, NULL, &qp_tmp) == VK_SUCCESS) {
+            r->ts_pool = qp_tmp;
+        }
+    }
+    game_host_set_gpu_supported(r->ts_pool != VK_NULL_HANDLE);
     if (!vk_recreate_swapchain(r)) goto fail;
     if (!card_ensure_pipeline(r) && r->device_lost) goto fail;
     JavaVM *vm = vk_copy_jvm();
@@ -2102,6 +2151,18 @@ static uint64_t blood_vk_present(
     }
     VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+    if (f->ts_written && r->ts_pool != VK_NULL_HANDLE) {
+        f->ts_written = false;
+        uint64_t ts[2] = { 0u, 0u };
+        if (r->vk.GetQueryPoolResults(
+                r->device, r->ts_pool, r->frame_index * 2u, 2u,
+                sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            if (ts[1] >= ts[0]) {
+                uint64_t dt_ns = (uint64_t)((double)(ts[1] - ts[0]) * (double)r->timestamp_period);
+                game_host_add_gpu_time_ns(dt_ns);
+            }
+        }
+    }
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -2203,6 +2264,16 @@ static uint64_t blood_vk_present(
         goto drop;
     }
     r->card.content = r->card.pending;
+    if (r->ts_pool != VK_NULL_HANDLE) f->ts_written = true;
+    if (have_t0) {
+        struct timespec t1 = { 0 };
+        if (clock_gettime(CLOCK_MONOTONIC, &t1) == 0) {
+            int64_t dns = ((int64_t)t1.tv_sec - (int64_t)t0.tv_sec) * 1000000000LL + ((int64_t)t1.tv_nsec - (int64_t)t0.tv_nsec);
+            float total_ms = dns > 0 ? (float)((double)dns / 1000000.0) : 0.0f;
+            float ui_ms = total_ms > r->last_scene3d_ms ? (total_ms - r->last_scene3d_ms) : 0.0f;
+            game_host_record_render_stats(r->extent.width, r->extent.height, r->last_scene3d_ms, ui_ms, 0.0f, 1u, 1u);
+        }
+    }
     if (r->text_pass != NULL && !r->text_disabled && tprep.has_upload) blood_vk_text_commit_submit(r->text_pass, true);
     const VkPresentInfoKHR pres_ci = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
