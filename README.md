@@ -57,7 +57,7 @@ just upgrade            # pins to the local kit checkout's HEAD SHA
 just upgrade <40-hex>   # pins to an explicit commit SHA
 ```
 
-For offline or local kit testing without pushing to GitHub first, pass `--local` to `blood-game-kit init` (uses `file://` Git URLs with `BLOOD_PKG_ALLOW_LOCAL=1`). Because Blood's Git fetcher uses HTTPS exclusively (disabling SSH), fetching this private repository from GitHub requires a non-interactive HTTPS Git credential helper (for example `gh auth setup-git`, without a blocking `osxkeychain` helper ahead of it).
+For offline or local kit testing without pushing to GitHub first, pass `--local` to `blood-game-kit init` (uses `file://` Git URLs with `BLOOD_PKG_ALLOW_LOCAL=1`). Otherwise `just setup` fetches the pinned kit commit directly from GitHub over HTTPS with no authentication required.
 
 ## Creating a New Game
 
