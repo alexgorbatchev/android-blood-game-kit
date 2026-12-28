@@ -25,7 +25,7 @@
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0xFu
 #define SCENE3D_MAX_INSTANCES    512u
-#define SHADOW_MAP_DIM           1024u
+#define SHADOW_MAP_DIM           2048u
 
 typedef struct Scene3DVertex {
     float pos[3];
@@ -596,13 +596,22 @@ static void build_builtins(MeshBuilder *mb, MeshRange out[3]) {
     out[2].index_count = mb->i_len - out[2].first_index;
 }
 
-static void build_light_vp(const float light_dir[3], float out[16]) {
+static void build_light_vp(const float light_dir[3], const Scene3DInstance *insts, uint32_t count, float out[16]) {
     float lx = light_dir[0], ly = light_dir[1], lz = light_dir[2];
     float len = sqrtf(lx*lx + ly*ly + lz*lz);
     if (len < 1e-4f) { lx = 0.46f; ly = 0.82f; lz = 0.34f; len = sqrtf(lx*lx+ly*ly+lz*lz); }
     lx /= len; ly /= len; lz /= len;
+    float half = 26.0f;
+    for (uint32_t i = 0u; i < count; i++) {
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        float r = hypotf(insts[i].pos[0], insts[i].pos[2]) +
+            fmaxf(insts[i].scale[0], fmaxf(insts[i].scale[1], insts[i].scale[2])) + 2.0f;
+        if (r > half) half = r;
+    }
+    if (half > 48.0f) half = 48.0f;
     float cx = 0.0f, cy = 1.0f, cz = 0.0f;
-    float ex = cx + lx*26.0f, ey = cy + ly*26.0f, ez = cz + lz*26.0f;
+    float dist = half * 1.75f;
+    float ex = cx + lx*dist, ey = cy + ly*dist, ez = cz + lz*dist;
     float fx = -lx, fy = -ly, fz = -lz;
     float upx = 0.0f, upy = 1.0f, upz = 0.0f;
     if (fabsf(fy) > 0.95f) { upy = 0.0f; upz = 1.0f; }
@@ -614,7 +623,7 @@ static void build_light_vp(const float light_dir[3], float out[16]) {
         sx, ux, -fx, 0, sy, uy, -fy, 0, sz, uz, -fz, 0,
         -(sx*ex+sy*ey+sz*ez), -(ux*ex+uy*ey+uz*ez), (fx*ex+fy*ey+fz*ez), 1
     };
-    float half = 11.0f, zn = 1.0f, zf = 56.0f;
+    float zn = 1.0f, zf = half * 3.6f;
     float p[16] = {
         1.0f/half, 0, 0, 0,
         0, -1.0f/half, 0, 0,
@@ -804,7 +813,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         bool want_shadows = g_cam.eye[3] > 0.5f;
         FrameUbo ubo;
         memcpy(ubo.view_proj, g_cam.view_proj, sizeof(ubo.view_proj));
-        build_light_vp(g_cam.light_dir, ubo.light_vp);
+        build_light_vp(g_cam.light_dir, g_insts, g_inst_count, ubo.light_vp);
         ubo.eye_and_flags[0] = g_cam.eye[0];
         ubo.eye_and_flags[1] = g_cam.eye[1];
         ubo.eye_and_flags[2] = g_cam.eye[2];

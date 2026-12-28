@@ -10,7 +10,7 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `pkg/game_render` | Platform-neutral 3D render/input FFI contract (`Scene3D`, `Scene3DCamera`, `Scene3DInstance`, `Scene3DVertex`, `HostInput`), procedural cylinder mesh builder, and Fletch `Mesh3D` converter. |
 | `pkg/game_audio` | Pure-Blood 16-voice 48 kHz stereo DSP SFX mixer (`thud`, `pop`, `blast`, soft limiter) + `AudioOut` FFI contract. |
 | `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, top bar, sliders, segmented controls, toggle rows, tool dock). |
-| `pkg/game_android` | Zero-Java Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 1024×1024 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pinch-to-zoom, gamepad/joystick polling, and dynamic AAudio (`libaaudio.so`) output. |
+| `pkg/game_android` | Zero-Java Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 2048×2048 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pinch-to-zoom, gamepad/joystick polling, and dynamic AAudio (`libaaudio.so`) output. |
 | `pkg/game_mac` | macOS desktop backend implementing the exact same `Scene3D`/`AudioOut`/`HostInput` FFI contracts via Metal offscreen 3D rendering + CoreAudio `AudioQueue`. |
 | `examples/pile3d` | Reference 3D Pile physics game written in pure Blood (`caps: []`, zero platform code). |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |

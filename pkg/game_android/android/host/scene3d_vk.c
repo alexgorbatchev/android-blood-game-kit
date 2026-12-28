@@ -15,7 +15,7 @@
 
 #include "shaders_scene3d_spv.h"
 
-#define SHADOW_MAP_DIM 1024u
+#define SHADOW_MAP_DIM 2048u
 
 typedef struct FrameUbo {
     float view_proj[16];
@@ -395,15 +395,25 @@ static VkFormat s3d_pick_depth_format(const Scene3DVk *s) {
 }
 
 // Compute directional shadow light_vp (column-major, Vulkan Z in [0, 1], Y-down).
-static void s3d_build_light_vp(const float light_dir[3], float out[16]) {
+static void s3d_build_light_vp(const float light_dir[3], const Scene3DInstance *insts, uint32_t count, float out[16]) {
     float lx = light_dir[0], ly = light_dir[1], lz = light_dir[2];
     float len = sqrtf(lx * lx + ly * ly + lz * lz);
     if (len < 1e-4f) { lx = 0.46f; ly = 0.82f; lz = 0.34f; len = sqrtf(lx * lx + ly * ly + lz * lz); }
     lx /= len; ly /= len; lz /= len;
 
-    // Eye looking at (0, 1.0, 0) from +26 units along light_dir
+    // Cover full arena corners (26m radius), expanding smoothly if casters venture farther.
+    float half = 26.0f;
+    for (uint32_t i = 0u; i < count; i++) {
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        float r = hypotf(insts[i].pos[0], insts[i].pos[2]) +
+            fmaxf(insts[i].scale[0], fmaxf(insts[i].scale[1], insts[i].scale[2])) + 2.0f;
+        if (r > half) half = r;
+    }
+    if (half > 48.0f) half = 48.0f;
+
     float cx = 0.0f, cy = 1.0f, cz = 0.0f;
-    float ex = cx + lx * 26.0f, ey = cy + ly * 26.0f, ez = cz + lz * 26.0f;
+    float dist = half * 1.75f;
+    float ex = cx + lx * dist, ey = cy + ly * dist, ez = cz + lz * dist;
     // Forward f = normalize(center - eye) = -L
     float fx = -lx, fy = -ly, fz = -lz;
     float upx = 0.0f, upy = 1.0f, upz = 0.0f;
@@ -430,9 +440,8 @@ static void s3d_build_light_vp(const float light_dir[3], float out[16]) {
         1.0f,
     };
 
-    // Ortho [-11, 11] x [-11, 11], z in [1, 56] -> Vulkan [0, 1], Y flipped
-    float half = 11.0f;
-    float zn = 1.0f, zf = 56.0f;
+    // Ortho [-half, half] x [-half, half], z in [1, half * 3.6] -> Vulkan [0, 1], Y flipped
+    float zn = 1.0f, zf = half * 3.6f;
     float p[16] = {
         1.0f / half, 0.0f, 0.0f, 0.0f,
         0.0f, -1.0f / half, 0.0f, 0.0f,
@@ -1183,7 +1192,7 @@ void scene3d_vk_record(
 
     bool want_shadows = s->shadow_ready && g_cam.eye[3] > 0.5f;
     float light_vp[16];
-    s3d_build_light_vp(g_cam.light_dir, light_vp);
+    s3d_build_light_vp(g_cam.light_dir, g_insts, g_inst_count, light_vp);
 
     // 1. Directional Shadow Map Pass
     if (s->shadow_ready) {
