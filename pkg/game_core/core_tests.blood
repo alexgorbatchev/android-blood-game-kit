@@ -30,6 +30,17 @@ test "orbit pitch clamps within vertical limits" {
     assert o.pitch >= 0.08f32
 }
 
+test "orbit pan shifts focus and clamps within arena bounds" {
+    let o = Orbit { yaw: 0.0f32, pitch: 0.4f32 }
+    let x0 = o.focus.x
+    o.pan(100.0f32, 0.0f32, 1.0f32)
+    assert o.focus.x < x0
+    o.pan(-100000.0f32, 100000.0f32, 1.0f32)
+    assert o.focus.x <= 14.0f32
+    assert o.focus.y <= 10.0f32
+    assert o.focus.z >= -14.0f32 && o.focus.z <= 14.0f32
+}
+
 test "center screen ray aims straight at orbit focus" {
     let o = Orbit {}
     let ray = screen_ray(o, 1.0f32, 400.0f32, 800.0f32, 200.0f32, 400.0f32)

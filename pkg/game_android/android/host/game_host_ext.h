@@ -34,9 +34,11 @@ typedef struct GameHostInput {
     float r_trigger;
     uint32_t buttons;
     float pinch_scale;
+    float pan_x;
+    float pan_y;
 } GameHostInput;
 
-_Static_assert(sizeof(GameHostInput) == 32u, "GameHostInput must be 32 bytes");
+_Static_assert(sizeof(GameHostInput) == 40u, "GameHostInput must be 40 bytes");
 
 #if defined(__ANDROID__)
 void game_host_query_window_insets(ANativeActivity *activity, float scale);

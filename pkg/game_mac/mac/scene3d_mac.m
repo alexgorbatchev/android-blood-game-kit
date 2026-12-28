@@ -50,6 +50,7 @@ typedef struct GameHostInput {
     float l_trigger, r_trigger;
     uint32_t buttons;
     float pinch_scale;
+    float pan_x, pan_y;
 } GameHostInput;
 
 typedef struct FrameUbo {

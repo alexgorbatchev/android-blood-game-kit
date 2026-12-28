@@ -227,8 +227,14 @@ fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
 }
 
 pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) {
+    if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
+        m.orbit.pan(inp.pan_x, inp.pan_y, m.zoom)
+    }
     if (inp.pinch_scale - 1.0f32).abs() > 0.001f32 {
         m.zoom = game_core.clamp_zoom(m.zoom * inp.pinch_scale)
+    }
+    if inp.left_x.abs() > 0.01f32 || inp.left_y.abs() > 0.01f32 {
+        m.orbit.pan(-inp.left_x * 6.0f32, -inp.left_y * 6.0f32, m.zoom)
     }
     if inp.right_x.abs() > 0.01f32 || inp.right_y.abs() > 0.01f32 {
         m.orbit.turn(inp.right_x * 4.5f32, inp.right_y * 4.5f32)
@@ -358,7 +364,10 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
 pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .TogglePause => { m.paused = !m.paused }
-        .Reset => { reset_pile(mut m) }
+        .Reset => {
+            m.orbit.focus = math.Vec3 { x: 0.0f32, y: 2.2f32, z: 0.0f32 }
+            reset_pile(mut m)
+        }
         .ToggleMenu => { m.menu_open = !m.menu_open }
         .SetTool(t) => { m.tool = t; m.hold = .None }
         .SetPaint(p) => { m.paint = p }
@@ -500,7 +509,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 .Up { .. } => ui.Reply.Send(Msg.PtrUp)
                 .Cancel => ui.Reply.Send(Msg.PtrUp)
                 .Wheel { dy, .. } => {
-                    let f = if dy < 0.0f32 { 1.08f32 } else { 0.92f32 }
+                    let raw = 1.0f32 - dy * 0.0025f32
+                    let f = if raw < 0.85f32 { 0.85f32 } else if raw > 1.15f32 { 1.15f32 } else { raw }
                     ui.Reply.Send(Msg.ZoomDelta(f))
                 }
                 _ => ui.Reply.Pass

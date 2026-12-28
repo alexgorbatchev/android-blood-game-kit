@@ -1525,44 +1525,12 @@ static bool blood_android_track_touch(
     uint64_t wgen = host->window_gen;
     float dx_dp = x_dp - host->origin_x_dp;
     float dy_dp = y_dp - host->origin_y_dp;
-    if (!host->dragging && !host->sliding &&
-        hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        // A sideways drag on a grabbed View.on_drag control belongs to the control;
-        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
-        if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
-            host->sliding = true;
-        } else {
-            host->dragging = true;
-            host->grabbed = false;
-            if (!blood_android_dispatch_pinned(
-                    host,
-                    BLOOD_ANDROID_EV_BLUR,
-                    0u,
-                    blood_android_fixed16_dp(host->origin_x_dp),
-                    blood_android_fixed16_dp(host->origin_y_dp),
-                    now_ns,
-                    NULL,
-                    0,
-                    false)) {
-                return false;
-            }
-            if (blood_android_input_valid(token, queue, qgen) == NULL ||
-                host->active_pointer_id != ptr_id || host->window_gen != wgen) {
-                return false;
-            }
-        }
+    if (!host->sliding && hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
+        // Game host delivers raw pointer drags directly instead of converting
+        // single-finger drags into EV_SCROLL (which broke 3D orbit/pan/grab).
+        host->sliding = true;
     }
-    if (host->dragging) {
-        // EV_SCROLL uses content-motion sign (+b moves content down, matching BloodViewController.m).
-        int32_t dy = blood_android_fixed16_dp(y_dp - host->previous_y_dp);
-        host->previous_y_dp = y_dp;
-        if (dy != 0) {
-            if (!blood_android_dispatch_pinned(
-                    host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
-                return false;
-            }
-        }
-    } else if (emit_move) {
+    if (emit_move) {
         if (blood_android_input_valid(token, queue, qgen) == NULL ||
             host->active_pointer_id != ptr_id || host->window_gen != wgen) {
             return false;
@@ -1965,7 +1933,12 @@ static int blood_android_handle_input_pinned(
         float scale = host->scale > 0.0f ? host->scale : 1.0f;
         if (game_host_handle_motion_ext(ev, scale)) {
             if (host->active_pointer_id >= 0) {
+                int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
+                int32_t oy = blood_android_fixed16_dp(host->origin_y_dp);
+                uint64_t now_ns = blood_android_event_ns(AMotionEvent_getEventTime(ev));
                 blood_android_reset_pointer(host);
+                (void)blood_android_dispatch_pinned(
+                    host, BLOOD_ANDROID_EV_BLUR, 0u, ox, oy, now_ns, NULL, 0, false);
             }
             return 1;
         }

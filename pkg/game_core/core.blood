@@ -140,6 +140,22 @@ pub fn Orbit.turn(mut o: Orbit, dx: f32, dy: f32) {
     o.pitch = if p < 0.08f32 { 0.08f32 } else if p > 1.48f32 { 1.48f32 } else { p }
 }
 
+/// Pans the camera focus along the camera's screen right and up axes.
+pub fn Orbit.pan(mut o: Orbit, dx: f32, dy: f32, zoom: f32) {
+    let step = (o.distance / clamp_zoom(zoom)) * 0.0022f32
+    let turn = math.Quat.mul(
+        math.Quat.from_rotation_y(o.yaw),
+        math.Quat.from_rotation_x(-o.pitch),
+    )
+    let right = turn.mul_vec3(math.Vec3.X)
+    let up = turn.mul_vec3(math.Vec3.Y)
+    let next = o.focus.sub(right.scale(dx * step)).add(up.scale(dy * step))
+    let cx = if next.x < -14.0f32 { -14.0f32 } else if next.x > 14.0f32 { 14.0f32 } else { next.x }
+    let cy = if next.y < 0.5f32 { 0.5f32 } else if next.y > 10.0f32 { 10.0f32 } else { next.y }
+    let cz = if next.z < -14.0f32 { -14.0f32 } else if next.z > 14.0f32 { 14.0f32 } else { next.z }
+    o.focus = math.Vec3 { x: cx, y: cy, z: cz }
+}
+
 pub fn clamp_zoom(z: f32) -> f32 {
     if z < 0.4f32 { 0.4f32 } else if z > 2.5f32 { 2.5f32 } else { z }
 }

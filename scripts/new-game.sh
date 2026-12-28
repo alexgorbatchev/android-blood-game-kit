@@ -177,6 +177,10 @@ pub fn rebuild(mut m: Model) {
 }
 
 pub fn apply_host_input(mut m: Model, hin: game_render.HostInput) {
+    if hin.pan_x.abs() > 0.01f32 || hin.pan_y.abs() > 0.01f32 {
+        m.orbit.pan(hin.pan_x, hin.pan_y, m.zoom)
+        m.dragging = false
+    }
     if (hin.pinch_scale - 1.0f32).abs() > 0.001f32 {
         m.zoom = game_core.clamp_zoom(m.zoom * hin.pinch_scale)
         m.dragging = false
@@ -282,7 +286,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 .Up { .. } => ui.Reply.Send(Msg.PtrUp)
                 .Cancel => ui.Reply.Send(Msg.PtrUp)
                 .Wheel { dy, .. } => {
-                    let f = if dy < 0.0f32 { 1.08f32 } else { 0.92f32 }
+                    let raw = 1.0f32 - dy * 0.0025f32
+                    let f = if raw < 0.85f32 { 0.85f32 } else if raw > 1.15f32 { 1.15f32 } else { raw }
                     ui.Reply.Send(Msg.ZoomDelta(f))
                 }
                 _ => ui.Reply.Pass

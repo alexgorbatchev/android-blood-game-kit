@@ -10,7 +10,10 @@
 
 static GameHostInput g_input = { .pinch_scale = 1.0f };
 static bool g_pinching = false;
+static bool g_pinch_wait_release = false;
 static float g_pinch_prev_span = 0.0f;
+static float g_pinch_prev_mx = 0.0f;
+static float g_pinch_prev_my = 0.0f;
 static float g_inset_left_dp = 0.0f;
 static float g_inset_right_dp = 0.0f;
 
@@ -25,8 +28,13 @@ static float apply_deadzone(float v, float dz) {
 
 void game_host_reset_ext_input(void) {
     g_pinching = false;
+    g_pinch_wait_release = false;
     g_pinch_prev_span = 0.0f;
+    g_pinch_prev_mx = 0.0f;
+    g_pinch_prev_my = 0.0f;
     g_input.pinch_scale = 1.0f;
+    g_input.pan_x = 0.0f;
+    g_input.pan_y = 0.0f;
     g_input.buttons = 0u;
     g_input.left_x = 0.0f;
     g_input.left_y = 0.0f;
@@ -40,6 +48,8 @@ void game_host_poll_input(GameHostInput *out) {
     if (!out) return;
     *out = g_input;
     g_input.pinch_scale = 1.0f;
+    g_input.pan_x = 0.0f;
+    g_input.pan_y = 0.0f;
 }
 
 float game_host_left_inset_dp(void) { return g_inset_left_dp; }
@@ -168,28 +178,59 @@ bool game_host_handle_motion_ext(const AInputEvent *ev, float scale) {
     size_t count = AMotionEvent_getPointerCount(ev);
     float s = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
 
+    if (action == AMOTION_EVENT_ACTION_DOWN) {
+        g_pinching = false;
+        g_pinch_wait_release = false;
+        g_pinch_prev_span = 0.0f;
+        return false;
+    }
+
     if (count >= 2u && (action == AMOTION_EVENT_ACTION_POINTER_DOWN || action == AMOTION_EVENT_ACTION_MOVE)) {
-        float dx = (AMotionEvent_getX(ev, 1) - AMotionEvent_getX(ev, 0)) / s;
-        float dy = (AMotionEvent_getY(ev, 1) - AMotionEvent_getY(ev, 0)) / s;
-        float span = hypotf(dx, dy);
-        if (!g_pinching || g_pinch_prev_span < 10.0f) {
+        float x0 = AMotionEvent_getX(ev, 0) / s;
+        float y0 = AMotionEvent_getY(ev, 0) / s;
+        float x1 = AMotionEvent_getX(ev, 1) / s;
+        float y1 = AMotionEvent_getY(ev, 1) / s;
+        float mx = (x0 + x1) * 0.5f;
+        float my = (y0 + y1) * 0.5f;
+        float span = hypotf(x1 - x0, y1 - y0);
+        if (!g_pinching) {
             g_pinching = true;
+            g_pinch_wait_release = false;
             g_pinch_prev_span = span;
-        } else if (span > 10.0f) {
-            float ratio = span / g_pinch_prev_span;
-            if (ratio < 0.5f) ratio = 0.5f;
-            if (ratio > 2.0f) ratio = 2.0f;
-            g_input.pinch_scale *= ratio;
+            g_pinch_prev_mx = mx;
+            g_pinch_prev_my = my;
+        } else {
+            g_input.pan_x += (mx - g_pinch_prev_mx);
+            g_input.pan_y += (my - g_pinch_prev_my);
+            if (span > 24.0f && g_pinch_prev_span > 24.0f) {
+                float ratio = span / g_pinch_prev_span;
+                if (ratio < 0.5f) ratio = 0.5f;
+                if (ratio > 2.0f) ratio = 2.0f;
+                g_input.pinch_scale *= ratio;
+            }
             g_pinch_prev_span = span;
+            g_pinch_prev_mx = mx;
+            g_pinch_prev_my = my;
         }
         return true;
     }
 
-    if (g_pinching && (action == AMOTION_EVENT_ACTION_POINTER_UP || action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL)) {
-        if (count <= 2u || action != AMOTION_EVENT_ACTION_POINTER_UP) {
+    if ((g_pinching || g_pinch_wait_release) &&
+        (action == AMOTION_EVENT_ACTION_POINTER_UP || action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL)) {
+        if (action == AMOTION_EVENT_ACTION_POINTER_UP && count >= 2u) {
+            // Suppress remaining single-finger drag until full release so lifting one finger never snaps orbit.
             g_pinching = false;
+            g_pinch_wait_release = true;
+            g_pinch_prev_span = 0.0f;
+        } else {
+            g_pinching = false;
+            g_pinch_wait_release = false;
             g_pinch_prev_span = 0.0f;
         }
+        return true;
+    }
+
+    if (g_pinch_wait_release) {
         return true;
     }
 

@@ -48,6 +48,8 @@ pub struct HostInput {
     pub r_trigger: f32 = 0.0f32
     pub buttons: u32 = 0u32
     pub pinch_scale: f32 = 1.0f32
+    pub pan_x: f32 = 0.0f32
+    pub pan_y: f32 = 0.0f32
 }
 
 pub const BTN_A: u32 = 1u32
