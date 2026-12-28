@@ -1,20 +1,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.github.alexgorbatchev.bloodpile3d">
+    package="@APP_PACKAGE@">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true"/>
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true"/>
     <application
-        android:label="3D Pile (Blood)"
+        android:label="@APP_LABEL@"
         android:hasCode="false"
         android:allowBackup="false"
-        android:theme="@style/Pile3D">
+        android:theme="@APP_THEME@">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density">
-            <meta-data android:name="android.app.lib_name" android:value="pile3d"/>
+            <meta-data android:name="android.app.lib_name" android:value="@APP_LIB@"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

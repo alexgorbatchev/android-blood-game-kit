@@ -17,23 +17,33 @@ test:
 shaders:
     bash scripts/compile-shaders.sh
 
-run:
-    blood run pile3d_mac.main --release
+run game="pile3d":
+    blood run {{game}}_mac.main --release
 
-build:
-    bash android/package.sh
+build game="pile3d":
+    bash android/package.sh "{{game}}"
 
-install serial="":
+install game="pile3d" serial="":
     #!/usr/bin/env bash
     set -euo pipefail
-    bash android/package.sh
-    apk="dist/blood-android-pile-3d-arm64-v8a.apk"
+    bash android/package.sh "{{game}}"
+    env_file="examples/{{game}}_android/android.env"
+    if [[ -f "{{game}}" ]]; then
+        env_file="{{game}}"
+    fi
+    # shellcheck source=/dev/null
+    source "$env_file"
+    out_name="${APP_OUT_NAME:-${APP_LIB}}"
+    apk="dist/${out_name}-arm64-v8a.apk"
     args=()
     if [[ -n "{{serial}}" ]]; then
         args=(-s "{{serial}}")
     fi
     adb "${args[@]}" install -r "$apk"
-    adb "${args[@]}" shell am start -W -n io.github.alexgorbatchev.bloodpile3d/android.app.NativeActivity
+    adb "${args[@]}" shell am start -W -n "${APP_PACKAGE}/android.app.NativeActivity"
+
+new-game name label="":
+    bash scripts/new-game.sh "{{name}}" "{{label}}"
 
 clean:
     rm -rf .tmp dist

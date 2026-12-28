@@ -1,0 +1,31 @@
+# android-blood-game-kit
+
+Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and macOS (Metal) 3D GPU games.
+
+## Commands
+
+- `just setup` — fetch Blood package dependencies
+- `just check` — type- and ownership-check all workspace packages
+- `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, and `pkg/game_audio`
+- `just shaders` — recompile `pkg/game_android/android/host/shaders/*.{vert,frag}` into `shaders_scene3d_spv.h` (requires `glslc`)
+- `just run [GAME]` — launch the macOS desktop build (default: `pile3d`)
+- `just build [GAME|ENV]` — cross-compile arm64 `.so` and build/sign `dist/<name>-arm64-v8a.apk`
+- `just install [GAME] [SERIAL]` — build, install, and launch via ADB
+- `just new-game <name> [label]` — scaffold a runnable cross-platform game under `examples/<name>{,_android,_mac}`
+- `just clean` — remove `.tmp/` and `dist/`
+
+## Package Boundaries
+
+- Keep game logic in `examples/<game>/` pure Blood (`caps: []`) with zero C/Objective-C/JNI/platform dependencies.
+- Keep all cross-platform 3D rendering, audio, and host input symbols behind `pkg/game_render` and `pkg/game_audio` (`extern service Scene3D` and `AudioOut`).
+- Any FFI symbol change in `pkg/game_render` or `pkg/game_audio` must be updated in **both** `pkg/game_android` (Vulkan 1.1 + AAudio + JNI) and `pkg/game_mac` (Metal + CoreAudio).
+
+## Rendering & Platform Contracts
+
+- **Clip-space & winding parity:** `game_core.build_view_proj` flips `proj.y_axis.y` for Vulkan Y-down NDC; `pkg/game_mac/mac/scene3d_mac.m` negates `clip.y` in vertex shaders to restore Metal Y-up NDC. Both backends use `COUNTER_CLOCKWISE` front faces and identical `Scene3DCamera` / `Scene3DInstance` layouts.
+- **Shaders:** When editing GLSL under `pkg/game_android/android/host/shaders/`, run `just shaders` and commit the regenerated `shaders_scene3d_spv.h`.
+- **Android safe areas:** `pkg/game_android/android/host/game_host_ext.c` queries real `WindowInsets` and `DisplayCutout` via JNI on window create/resize/focus/content-rect changes. Never hardcode status-bar clearance in games; read `game_android.safe_area()` on Android and `game_hud.SafeArea.desktop()` on macOS.
+- **Android lifecycle:** Pause AAudio on `APP_CMD_PAUSE`/`APP_CMD_LOST_FOCUS`/`APP_CMD_TERM_WINDOW`, resume on `APP_CMD_RESUME`/`APP_CMD_GAINED_FOCUS`, and clear host input state on focus loss or surface destruction.
+- **Blood `0.0.25` syntax rules:** Struct field default values must be closed literals (no arithmetic expressions such as `1.0f32 / 60.0f32`).
+- **Retina vs logical coordinates on macOS:** Render Metal offscreen frames at `sh.pixel_size()` (physical pixels) while sizing the UI layout and `v.image("bg3d", v.vp(), bg_image)` in logical points (`w.slab.v.vp()`).
+- **Verification:** Verify visual or input changes on **both** macOS (`just run`) and Android (`just build` + emulator or device). Vulkan and Metal execute different backends, so one working does not prove the other.
