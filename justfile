@@ -45,5 +45,11 @@ install game="pile3d" serial="":
 new-game name label="":
     bash scripts/new-game.sh "{{name}}" "{{label}}"
 
+install-cli:
+    mkdir -p "$HOME/.local/bin" "$HOME/.local/share/blood-game-kit"
+    ln -sf "$PWD/bin/blood-game-kit" "$HOME/.local/bin/blood-game-kit"
+    ln -sfn "$PWD/android/assets" "$HOME/.local/share/blood-game-kit/assets"
+    @echo "Installed blood-game-kit -> $HOME/.local/bin/blood-game-kit"
+
 clean:
     rm -rf .tmp dist

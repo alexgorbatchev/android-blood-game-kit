@@ -26,8 +26,38 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk`
 - `just install [GAME] [SERIAL]` — build, install via ADB, and launch on a connected arm64 Android device or emulator
-- `just new-game <name> [label]` — scaffold a new cross-platform 3D game under `examples/<name>{,_android,_mac}`
+- `just new-game <name> [label]` — scaffold a new cross-platform 3D game inside this repo under `examples/<name>{,_android,_mac}`
+- `just install-cli` — install the standalone `blood-game-kit` CLI into `~/.local/bin` and link bundled assets into `~/.local/share/blood-game-kit`
 - `just clean` — remove `.tmp/` and `dist/`
+
+## Using the Kit in External Game Repositories
+
+Install the CLI once from this checkout:
+
+```sh
+just install-cli
+```
+
+Then scaffold and build a completely separate game repo pinned to the kit's commit SHA via Blood Git dependencies:
+
+```sh
+blood-game-kit init ~/games/marble-run marble_run "Marble Run"
+cd ~/games/marble-run
+just setup
+just check
+just run
+just build
+just install
+```
+
+To upgrade an external game repo to a newer kit commit:
+
+```sh
+just upgrade            # pins to the local kit checkout's HEAD SHA
+just upgrade <40-hex>   # pins to an explicit commit SHA
+```
+
+For offline or local kit testing without pushing to GitHub first, pass `--local` to `blood-game-kit init` (uses `file://` Git URLs with `BLOOD_PKG_ALLOW_LOCAL=1`). Because Blood's Git fetcher uses HTTPS exclusively (disabling SSH), fetching this private repository from GitHub requires a non-interactive HTTPS Git credential helper (for example `gh auth setup-git`, without a blocking `osxkeychain` helper ahead of it).
 
 ## Creating a New Game
 

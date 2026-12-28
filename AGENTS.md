@@ -12,10 +12,12 @@ Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and m
 - `just build [GAME|ENV]` — cross-compile arm64 `.so` and build/sign `dist/<name>-arm64-v8a.apk`
 - `just install [GAME] [SERIAL]` — build, install, and launch via ADB
 - `just new-game <name> [label]` — scaffold a runnable cross-platform game under `examples/<name>{,_android,_mac}`
+- `just install-cli` — install standalone `blood-game-kit` CLI (`~/.local/bin/blood-game-kit`) and shared assets link for external game repos
 - `just clean` — remove `.tmp/` and `dist/`
 
 ## Package Boundaries
 
+- Keep internal workspace dependencies as bare package names (`Dep { name: "game_core" }`, never relative `.Path`), because Blood `0.0.25` requires external Git dependencies to resolve transitive packages by locked name rather than path.
 - Keep game logic in `examples/<game>/` pure Blood (`caps: []`) with zero C/Objective-C/JNI/platform dependencies.
 - Keep all cross-platform 3D rendering, audio, and host input symbols behind `pkg/game_render` and `pkg/game_audio` (`extern service Scene3D` and `AudioOut`).
 - Any FFI symbol change in `pkg/game_render` or `pkg/game_audio` must be updated in **both** `pkg/game_android` (Vulkan 1.1 + AAudio + JNI) and `pkg/game_mac` (Metal + CoreAudio).
