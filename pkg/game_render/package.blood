@@ -5,8 +5,8 @@ Package {
     test_caps: []
     deps: [
         Dep { name: "math", source: .Blood },
-        Dep { name: "game_core", source: .Path { path: "../game_core" } },
-        Dep { name: "fletch_3d", source: .Path { path: "../../vendor/fletch_3d" } },
+        Dep { name: "game_core" },
+        Dep { name: "fletch_3d" },
     ]
     ffi: Ffi {
         symbols: [

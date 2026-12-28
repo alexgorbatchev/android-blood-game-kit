@@ -4,8 +4,8 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "fletch_core", source: .Path { path: "../fletch_core" } },
-        Dep { name: "fletch_2d", source: .Path { path: "../fletch_2d" } },
+        Dep { name: "fletch_core" },
+        Dep { name: "fletch_2d" },
         Dep { name: "math", source: .Blood },
         Dep { name: "color", source: .Blood },
         Dep { name: "image", source: .Blood },

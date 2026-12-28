@@ -11,6 +11,6 @@ Package {
             allow_callbacks: ["blood_ui_live_relayout_cb"]
         },
         Dep { name: "ui.tokens", source: .Blood },
-        Dep { name: "game_core", source: .Path { path: "../game_core" } },
+        Dep { name: "game_core" },
     ]
 }
