@@ -386,6 +386,7 @@ namespace ${name}_android
 pub struct AppState {
     pub surface: ui.android.Surface<${name}.Msg>
     pub model: ${name}.Model
+    pub fonts_loaded: bool = false
 }
 
 @export("blood_android_open")
@@ -422,6 +423,10 @@ pub fn blood_android_event(
     let claimed = std.hot.try_box_take<AppState>(handle)
     match move claimed {
         .Some(state) => {
+            if !state.fonts_loaded {
+                game_android.register_fonts(handle)
+                state.fonts_loaded = true
+            }
             if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
                 state.model.vp_w = a.to_f32() / 16.0f32
                 state.model.vp_h = b.to_f32() / 16.0f32
@@ -507,6 +512,7 @@ pub fn main() -> u8 {
         let init_h = 860.0f32
         let sh = ui.Window.open(init_w, init_h, "${label}", .Dark, .Standard)
         if !sh.is_open() { return 2u8 }
+        game_mac.register_fonts(mut sh)
         defer sh.close()
         defer game_mac.MacHost.shutdown()
 

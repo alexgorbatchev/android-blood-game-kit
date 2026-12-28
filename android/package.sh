@@ -25,6 +25,7 @@ APP_VERSION_CODE="${APP_VERSION_CODE:-1}"
 APP_OUT_NAME="${APP_OUT_NAME:-${APP_LIB}}"
 APP_THEME="${APP_THEME:-@style/GameKit}"
 APP_RES_DIR="${APP_RES_DIR:-android/res}"
+APP_ASSETS_DIR="${APP_ASSETS_DIR:-android/assets}"
 APP_MANIFEST="${APP_MANIFEST:-}"
 
 latest() {
@@ -75,13 +76,17 @@ PY
 fi
 
 "$tools/aapt2" compile --dir "$APP_RES_DIR" -o "$work/resources.zip"
-"$tools/aapt2" link \
-    -I "$jar" \
-    --manifest "$manifest" \
-    --version-code "$APP_VERSION_CODE" \
-    --version-name "$APP_VERSION" \
-    -o "$work/app.apk" \
-    "$work/resources.zip"
+link_args=(
+    -I "$jar"
+    --manifest "$manifest"
+    --version-code "$APP_VERSION_CODE"
+    --version-name "$APP_VERSION"
+    -o "$work/app.apk"
+)
+if [[ -d "$APP_ASSETS_DIR" ]]; then
+    link_args+=(-A "$APP_ASSETS_DIR")
+fi
+"$tools/aapt2" link "${link_args[@]}" "$work/resources.zip"
 
 (cd "$work" && zip -q -0 -r app.apk lib)
 

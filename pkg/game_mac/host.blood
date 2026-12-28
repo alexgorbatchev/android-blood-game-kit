@@ -4,3 +4,13 @@ extern service MacHost {
     fn render_rgba(width: u32, height: u32, mut out_rgba: [u8]) -> bool = "game_mac_render_rgba"
     fn shutdown() = "game_mac_shutdown"
 }
+
+/// Registers bundled Maple Mono Normal NF Regular & Bold fonts on the macOS window.
+pub fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.font(game_hud.FACE_REGULAR, "android/assets/fonts/MapleMonoNormal-NF-Regular.ttf", 0u8) {
+        let _ = sh.font(game_hud.FACE_REGULAR, "Maple Mono Normal NF", 0u8)
+    }
+    if !sh.font(game_hud.FACE_BOLD, "android/assets/fonts/MapleMonoNormal-NF-Bold.ttf", 0u8) {
+        let _ = sh.font(game_hud.FACE_BOLD, "Maple Mono Normal NF", 7u8)
+    }
+}

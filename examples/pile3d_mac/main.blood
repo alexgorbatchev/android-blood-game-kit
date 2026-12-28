@@ -31,6 +31,7 @@ pub fn main() -> u8 {
         let init_h = 860.0f32
         let sh = ui.Window.open(init_w, init_h, "3D Pile (Blood)", .Dark, .Standard)
         if !sh.is_open() { return 2u8 }
+        game_mac.register_fonts(mut sh)
         defer sh.close()
         defer game_mac.MacHost.shutdown()
 

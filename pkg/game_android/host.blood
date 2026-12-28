@@ -15,3 +15,18 @@ pub fn safe_area() -> game_hud.SafeArea needs { game_render.Scene3D } {
         bottom,
     }
 }
+
+/// Registers bundled Maple Mono Normal NF Regular & Bold fonts on Android before first layout.
+pub fn register_fonts(handle: u64) needs { ui.WindowHost } {
+    let reg = "fonts/MapleMonoNormal-NF-Regular.ttf"
+    let bold = "fonts/MapleMonoNormal-NF-Bold.ttf"
+    let _ = ui.android.font(handle, game_hud.FACE_REGULAR, reg, 0u16, false)
+    let _ = ui.android.font(handle, game_hud.FACE_BOLD, bold, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_REGULAR, reg, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_MEDIUM, reg, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_MONO, reg, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_LIGHT, reg, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_TABULAR_MONO, reg, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_SEMIBOLD, bold, 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_BOLD, bold, 0u16, false)
+}
