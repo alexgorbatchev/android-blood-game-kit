@@ -13,6 +13,11 @@ Package {
         Dep { name: "game_render", allow_ffi: true },
         Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
+        Dep {
+            name: "android_updater_kit"
+            source: .Git { url: "https://github.com/alexgorbatchev/android-updater-kit.git", rev: "95dd1982ffc7bf4a28c6a30eb1dcdfd9901c4088", path: "blood" }
+            allow_ffi: true
+        },
     ]
     ffi: Ffi {
         symbols: [
@@ -28,6 +33,8 @@ Package {
             "game_host_poll_input",
             "game_host_telemetry",
             "game_host_gpu_name",
+            "game_host_vm_ptr",
+            "game_host_activity_ptr",
             "game_audio_start",
             "game_audio_stop",
             "game_audio_push",

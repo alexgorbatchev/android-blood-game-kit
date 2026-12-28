@@ -1,0 +1,33 @@
+namespace game_hud
+
+test "updates dismiss suppresses only the declined version and reports cancel need" {
+    let u = Updates.new()
+    assert !u.should_show_card()
+
+    u.state = android_updater_kit.decode_state(1, 0, 0i64, 1024i64, "0.2.0", "Faster\n• Less memory")
+    assert u.should_show_card()
+    assert !u.dismiss()
+    assert !u.should_show_card()
+
+    // A newer version shows again even after 0.2.0 was dismissed
+    u.state = android_updater_kit.decode_state(1, 0, 0i64, 2048i64, "0.3.0", "Even faster")
+    assert u.should_show_card()
+
+    // Dismissing while downloading requests cancel
+    u.state = android_updater_kit.decode_state(3, 0, 512i64, 2048i64, "0.3.0", "")
+    assert u.dismiss()
+    assert !u.should_show_card()
+
+    // Explicit check clears dismissal
+    u.prepare_check()
+    assert u.should_show_card()
+}
+
+test "update_reason_text returns non-empty human copy for every reason" {
+    let reasons: [android_updater_kit.Reason; 7] = [
+        .Network, .Storage, .Damaged, .Rejected, .Blocked, .Incompatible, .System
+    ]
+    for r in reasons {
+        assert update_reason_text(r).len() > 10u64
+    }
+}

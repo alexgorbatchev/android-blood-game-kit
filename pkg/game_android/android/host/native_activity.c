@@ -2209,6 +2209,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     activity->instance = NULL;
     blood_android_fonts_close(&host->fonts, activity->env);
     host->activity = NULL;
+    game_host_set_activity(NULL, NULL);
     blood_android_slot_release(host->frame_token);
     host->frame_token = 0uLL;
     blood_android_borrow_purge_host(host);
@@ -2489,6 +2490,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     }
 
     host->activity = activity;
+    game_host_set_activity(activity->vm, activity->clazz);
     host->ui_thread = pthread_self();
     host->looper = ALooper_forThread();
     host->choreographer = AChoreographer_getInstance();

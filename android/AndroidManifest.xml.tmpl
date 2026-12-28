@@ -1,14 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="@APP_PACKAGE@">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
-    <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true"/>
+@APP_PERMISSIONS@    <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true"/>
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true"/>
     <application
         android:label="@APP_LABEL@"
-        android:hasCode="false"
+        android:hasCode="@APP_HAS_CODE@"
         android:allowBackup="false"
         android:theme="@APP_THEME@">
-        <activity
+@APP_META_DATA@        <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:launchMode="singleTask"

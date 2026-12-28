@@ -5,6 +5,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 KIT_ROOT=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")
 KIT_GIT_URL="${BLOOD_GAME_KIT_URL:-https://github.com/alexgorbatchev/android-blood-game-kit.git}"
+UPDATER_GIT_URL="${ANDROID_UPDATER_KIT_URL:-https://github.com/alexgorbatchev/android-updater-kit.git}"
+UPDATER_COMMIT="${ANDROID_UPDATER_KIT_REV:-95dd1982ffc7bf4a28c6a30eb1dcdfd9901c4088}"
 
 usage() {
     cat <<'EOF'
@@ -15,13 +17,41 @@ Usage:
       Create a standalone external Blood 3D game project pinned to this kit.
   blood-game-kit build [android.env | game]
       Cross-compile arm64 .so and package/align/sign dist/<app>-arm64-v8a.apk.
+      Compiles android-updater-kit Java classes into classes.dex when APP_MANIFEST_URL is set.
   blood-game-kit install [android.env | game] [serial]
       Build, install via ADB, and launch on a connected Android device/emulator.
+  blood-game-kit release <notes.md> [android.env | game] [--base-url URL] [--key KEY] [--previous APK ...]
+      Build signed APK and write dist/update.json (+ patches/encrypted files) via android-updater-kit.
   blood-game-kit upgrade [rev]
       Update pinned android-blood-game-kit rev in this project and re-lock.
   blood-game-kit version
       Show kit checkout location and current commit SHA.
 EOF
+}
+
+ensure_updater_checkout() {
+    local commit="${UPDATER_COMMIT}"
+    local sibling="${KIT_ROOT}/../android-updater-kit"
+    if [[ -d "$sibling/.git" ]] && [[ "$(git -C "$sibling" rev-parse HEAD 2>/dev/null || true)" == "$commit" ]]; then
+        echo "$sibling"
+        return
+    fi
+    local folder="${PWD}/.cache/android-updater-kit/${commit}"
+    if [[ ! -d "$folder/android/java" ]]; then
+        mkdir -p "$(dirname "$folder")"
+        local staging
+        staging=$(mktemp -d "${folder}.XXXXXX")
+        git -C "$staging" init --quiet
+        git -C "$staging" fetch --quiet --depth 1 "$UPDATER_GIT_URL" "$commit" >&2
+        git -C "$staging" checkout --quiet --detach FETCH_HEAD
+        if [[ ! -d "$folder/android/java" ]]; then
+            rm -rf "$folder"
+            mv "$staging" "$folder"
+        else
+            rm -rf "$staging"
+        fi
+    fi
+    echo "$folder"
 }
 
 resolve_env_file() {
@@ -66,10 +96,14 @@ cmd_build() {
     : "${APP_PACKAGE:?APP_PACKAGE is required in $env_file}"
     : "${APP_LABEL:?APP_LABEL is required in $env_file}"
     APP_VERSION="${APP_VERSION:-0.1.0}"
-    APP_VERSION_CODE="${APP_VERSION_CODE:-1}"
+    if [[ -z "${APP_VERSION_CODE:-}" ]]; then
+        IFS=. read -r _maj _min _pat <<< "$APP_VERSION"
+        APP_VERSION_CODE=$(( _maj * 10000 + _min * 100 + _pat ))
+    fi
     APP_OUT_NAME="${APP_OUT_NAME:-${APP_LIB}}"
     APP_THEME="${APP_THEME:-@style/GameKit}"
     APP_MANIFEST="${APP_MANIFEST:-}"
+    APP_MANIFEST_URL="${APP_MANIFEST_URL:-}"
 
     if [[ -z "${APP_RES_DIR:-}" ]]; then
         if [[ -d "android/res" ]]; then
@@ -116,17 +150,33 @@ cmd_build() {
         manifest="$APP_MANIFEST"
     else
         manifest="$work/AndroidManifest.xml"
-        python3 - "${KIT_ROOT}/android/AndroidManifest.xml.tmpl" "$manifest" "$APP_PACKAGE" "$APP_LABEL" "$APP_LIB" "$APP_THEME" <<'PY'
+        python3 - "${KIT_ROOT}/android/AndroidManifest.xml.tmpl" "$manifest" "$APP_PACKAGE" "$APP_LABEL" "$APP_LIB" "$APP_THEME" "$APP_MANIFEST_URL" <<'PY'
 import pathlib, sys
 from xml.sax.saxutils import escape
 
-tmpl_path, out, pkg, label, lib, theme = sys.argv[1:7]
+tmpl_path, out, pkg, label, lib, theme, manifest_url = sys.argv[1:8]
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
+has_code = "true" if manifest_url else "false"
+permissions = ""
+meta_data = ""
+if manifest_url:
+    permissions = (
+        '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n'
+        '    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"/>\n'
+    )
+    meta_data = (
+        '        <meta-data android:name="io.github.alexgorbatchev.updater.MANIFEST_URL"\n'
+        f'            android:value="{escape(manifest_url, {chr(34): "&quot;"})}"/>\n'
+    )
 rendered = (
     tmpl.replace("@APP_PACKAGE@", escape(pkg, {'"': "&quot;"}))
         .replace("@APP_LABEL@", escape(label, {'"': "&quot;"}))
         .replace("@APP_LIB@", escape(lib, {'"': "&quot;"}))
         .replace("@APP_THEME@", escape(theme, {'"': "&quot;"}))
+        .replace("@APP_HAS_CODE@", has_code)
+        .replace("@APP_PERMISSIONS@", permissions)
+        .replace("@APP_META_DATA@", meta_data)
 )
 pathlib.Path(out).write_text(rendered, encoding="utf-8")
 PY
@@ -145,7 +195,19 @@ PY
     fi
     "$tools/aapt2" link "${link_args[@]}" "$work/resources.zip"
 
-    (cd "$work" && zip -q -0 -r app.apk lib)
+    local pack_items=(lib)
+    if [[ -n "$APP_MANIFEST_URL" ]]; then
+        local updater_dir
+        updater_dir=$(ensure_updater_checkout)
+        mkdir -p "$work/classes"
+        javac -source 11 -target 11 -Xlint:-options -classpath "$jar" -d "$work/classes" \
+            "$updater_dir"/android/java/io/github/alexgorbatchev/updater/*.java
+        find "$work/classes" -name "*.class" -print0 |
+            xargs -0 "$tools/d8" --release --min-api 28 --lib "$jar" --output "$work"
+        pack_items=(classes.dex lib)
+    fi
+
+    (cd "$work" && zip -q -0 -r app.apk "${pack_items[@]}")
 
     apk="dist/${APP_OUT_NAME}-${abi}.apk"
     "$tools/zipalign" -f -P 16 4 "$work/app.apk" "$apk"
@@ -302,7 +364,7 @@ clean:
     rm -rf .tmp dist
 EOF
 
-    local s_core s_render s_audio s_hud s_android s_mac s_fcore s_f2d s_f3d s_phys
+    local s_core s_render s_audio s_hud s_android s_mac s_fcore s_f2d s_f3d s_phys s_updater
     s_core=$(dep_src "pkg/game_core" "$mode" "$rev")
     s_render=$(dep_src "pkg/game_render" "$mode" "$rev")
     s_audio=$(dep_src "pkg/game_audio" "$mode" "$rev")
@@ -313,6 +375,7 @@ EOF
     s_f2d=$(dep_src "vendor/fletch_2d" "$mode" "$rev")
     s_f3d=$(dep_src "vendor/fletch_3d" "$mode" "$rev")
     s_phys=$(dep_src "vendor/fletch_physics3d" "$mode" "$rev")
+    s_updater=".Git { url: \"${UPDATER_GIT_URL}\", rev: \"${UPDATER_COMMIT}\", path: \"blood\" }"
 
     cat > "$dir/app/package.blood" <<EOF
 Package {
@@ -333,6 +396,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep { name: "fletch_core", source: ${s_fcore} },
         Dep { name: "fletch_2d", source: ${s_f2d} },
         Dep { name: "fletch_3d", source: ${s_f3d} },
@@ -694,6 +758,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep {
             name: "ui"
             source: .Blood
@@ -723,6 +788,8 @@ APP_VERSION="0.1.0"
 APP_VERSION_CODE="1"
 APP_OUT_NAME="${out_name}"
 APP_THEME="@style/GameKit"
+# Uncomment to enable in-app updates via android-updater-kit:
+# APP_MANIFEST_URL="https://github.com/OWNER/REPO/releases/latest/download/update.json"
 EOF
 
     cat > "$dir/android/main.blood" <<EOF
@@ -817,6 +884,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep {
             name: "ui"
             source: .Blood
@@ -952,12 +1020,81 @@ PY
     blood pkg fetch
 }
 
+cmd_release() {
+    local notes="${1:-}"
+    if [[ -z "$notes" || ! -f "$notes" ]]; then
+        echo "usage: blood-game-kit release <notes.md> [android.env | game] [--base-url URL] [--key KEY] [--previous APK ...]" >&2
+        exit 1
+    fi
+    shift
+    local target=""
+    if [[ $# -gt 0 && "$1" != --* ]]; then
+        target="$1"
+        shift
+    fi
+    local base_url="" key_file=""
+    local prev_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --base-url) base_url="${2:?--base-url requires a URL}"; shift 2 ;;
+            --key) key_file="${2:?--key requires a file}"; shift 2 ;;
+            --previous) prev_args+=(--previous "${2:?--previous requires an APK}"); shift 2 ;;
+            *) echo "error: unknown release option '$1'" >&2; exit 1 ;;
+        esac
+    done
+
+    cmd_build "$target"
+    local env_file
+    env_file=$(resolve_env_file "$target")
+    # shellcheck source=/dev/null
+    source "$env_file"
+
+    local out_name="${APP_OUT_NAME:-${APP_LIB}}"
+    local apk="dist/${out_name}-arm64-v8a.apk"
+    local version="${APP_VERSION:-0.1.0}"
+
+    if [[ -f "android/release-cert.pem" ]]; then
+        ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+        local tools signer expected
+        tools=$(latest_dir "$ANDROID_HOME/build-tools")
+        signer=$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p')
+        expected=$(openssl x509 -in android/release-cert.pem -outform der | openssl dgst -sha256 -r | cut -d' ' -f1)
+        if [[ "$signer" != "$expected" ]]; then
+            echo "error: $apk signer does not match android/release-cert.pem" >&2
+            exit 1
+        fi
+    fi
+
+    if [[ -z "$base_url" ]]; then
+        if [[ -n "${APP_RELEASE_BASE_URL:-}" ]]; then
+            base_url="${APP_RELEASE_BASE_URL}"
+        elif [[ -n "${APP_MANIFEST_URL:-}" ]]; then
+            base_url="${APP_MANIFEST_URL%/releases/latest/download/*}/releases/download/v${version}"
+        else
+            echo "error: set --base-url or APP_MANIFEST_URL in $env_file" >&2
+            exit 1
+        fi
+    fi
+
+    local updater_dir
+    updater_dir=$(ensure_updater_checkout)
+    local manifest_args=(--notes "$notes" --base-url "$base_url" --output "dist/update.json")
+    if [[ -n "$key_file" ]]; then
+        manifest_args+=(--key "$key_file")
+    fi
+    if [[ ${#prev_args[@]} -gt 0 ]]; then
+        manifest_args+=("${prev_args[@]}")
+    fi
+    bash "$updater_dir/scripts/manifest.sh" "${manifest_args[@]}" "$apk"
+}
+
 sub="${1:-}"
 shift || true
 case "$sub" in
     init)    cmd_init "$@" ;;
     build)   cmd_build "$@" ;;
     install) cmd_install "$@" ;;
+    release) cmd_release "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
     version|--version|-V) cmd_version ;;
     ""|-h|--help|help) usage ;;

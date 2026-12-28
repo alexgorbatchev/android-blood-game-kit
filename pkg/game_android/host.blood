@@ -1,5 +1,18 @@
 namespace game_android
 
+extern service AndroidActivity {
+    fn vm_ptr() -> u64 = "game_host_vm_ptr"
+    fn activity_ptr() -> u64 = "game_host_activity_ptr"
+}
+
+/// Start the Android in-app updater using the running NativeActivity's JavaVM and Activity.
+pub fn start_updater() -> Result<(), android_updater_kit.StartError> needs {
+    AndroidActivity,
+    android_updater_kit.NativeUpdater,
+} {
+    android_updater_kit.start(AndroidActivity.vm_ptr(), AndroidActivity.activity_ptr())
+}
+
 /// Compute safe-area HUD insets from Android WindowInsets + DisplayCutout, with safe minimums.
 pub fn safe_area() -> game_hud.SafeArea needs { game_render.Scene3D } {
     let top_raw = game_render.Scene3D.top_inset_dp() + 10.0f32

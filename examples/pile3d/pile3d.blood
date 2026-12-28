@@ -27,6 +27,9 @@ pub enum Msg {
     ToggleSleep,
     ToggleShadows,
     ToggleSound,
+    UpdateCheck,
+    UpdateInstall,
+    UpdateDismiss,
     DropTen,
     PtrDown { x: f32, y: f32 },
     PtrMove { x: f32, y: f32 },
@@ -75,6 +78,8 @@ pub struct Model {
     pub chip: str = ""
     pub last_physics_ms: f32 = 0.0f32
     pub last_steps: u32 = 0u32
+    pub updates: game_hud.Updates
+    pub app_version: str = "0.1.0"
 }
 
 pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
@@ -90,6 +95,7 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         audio_buf: move audio_buf,
         safe_area,
         stats: game_core.NerdStats.new(),
+        updates: game_hud.Updates.new(),
     }
     reset_pile(mut m)
     m
@@ -414,7 +420,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
     game_render.Scene3D.set(cam, m.insts.view_of())
 }
 
-pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { android_updater_kit.NativeUpdater } {
     match msg {
         .TogglePause => { m.paused = !m.paused }
         .Reset => {
@@ -452,6 +458,19 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ToggleShadows => { m.shadows = !m.shadows }
         .ToggleSound => { m.mixer.muted = !m.mixer.muted }
+        .UpdateCheck => {
+            m.updates.prepare_check()
+            android_updater_kit.check()
+        }
+        .UpdateInstall => {
+            m.updates.prepare_install()
+            android_updater_kit.install()
+        }
+        .UpdateDismiss => {
+            if m.updates.dismiss() {
+                android_updater_kit.cancel()
+            }
+        }
         .DropTen => {
             m.world.wake_all()
             m.mixer.trigger_pop(1.05f32)
@@ -552,6 +571,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.sleeping, .ToggleSleep)
                 game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
                 game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
+                game_hud.update_about_row(mut v, st, m.app_version, m.updates, .UpdateCheck)
             }
         }
 
@@ -576,6 +596,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 _ => ui.Reply.Pass
             }
         }
+
+        game_hud.update_card(mut v, st, m.updates, .UpdateInstall, .UpdateDismiss)
 
         let tools: [str; 3] = ["Grab", "Spawn", "Blast"]
         game_hud.tool_dock(mut v, st, tools, m.tool.to_index(), "+10", { i =>

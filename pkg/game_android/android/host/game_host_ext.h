@@ -82,12 +82,16 @@ void game_host_record_render_stats(
     uint32_t is_shared,
     uint32_t msaa);
 
+void game_host_set_activity(void *vm, void *activity);
+
 // Blood FFI entrypoints
 void game_host_poll_input(GameHostInput *out);
 void game_host_telemetry(GameHostTelemetry *out);
 uint32_t game_host_gpu_name(uint8_t *out, size_t len);
 float game_host_left_inset_dp(void);
 float game_host_right_inset_dp(void);
+uint64_t game_host_vm_ptr(void);
+uint64_t game_host_activity_ptr(void);
 
 #ifdef __cplusplus
 }

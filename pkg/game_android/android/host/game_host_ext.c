@@ -32,6 +32,21 @@ static _Atomic uint32_t g_msaa = 1u;
 static _Atomic uint32_t g_render_ms_bits = 0u;
 static _Atomic uint32_t g_ui_ms_bits = 0u;
 static _Atomic uint32_t g_copy_ms_bits = 0u;
+static _Atomic uintptr_t g_java_vm = 0u;
+static _Atomic uintptr_t g_activity_ref = 0u;
+
+void game_host_set_activity(void *vm, void *activity) {
+    atomic_store_explicit(&g_java_vm, (uintptr_t)vm, memory_order_release);
+    atomic_store_explicit(&g_activity_ref, (uintptr_t)activity, memory_order_release);
+}
+
+uint64_t game_host_vm_ptr(void) {
+    return (uint64_t)atomic_load_explicit(&g_java_vm, memory_order_acquire);
+}
+
+uint64_t game_host_activity_ptr(void) {
+    return (uint64_t)atomic_load_explicit(&g_activity_ref, memory_order_acquire);
+}
 
 static uint32_t float_to_bits(float v) {
     uint32_t b = 0u;

@@ -4,6 +4,7 @@ pub struct AppState {
     pub surface: ui.android.Surface<pile3d.Msg>
     pub model: pile3d.Model
     pub fonts_loaded: bool = false
+    pub updater_init: bool = false
 }
 
 @export("blood_android_open")
@@ -34,7 +35,13 @@ pub fn blood_android_event(
     now_ns: u64,
     reduce_motion: bool,
     _text: [u8],
-) -> u32 needs { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut } {
+) -> u32 needs {
+    ui.WindowHost,
+    game_render.Scene3D,
+    game_audio.AudioOut,
+    game_android.AndroidActivity,
+    android_updater_kit.NativeUpdater,
+} {
     let _ = reduce_motion
     let req: u32 = 0u32
     let claimed = std.hot.try_box_take<AppState>(handle)
@@ -44,6 +51,19 @@ pub fn blood_android_event(
                 game_android.register_fonts(handle)
                 state.fonts_loaded = true
             }
+            if !state.updater_init {
+                state.updater_init = true
+                match game_android.start_updater() {
+                    .Ok(()) => {
+                        state.model.updates.can_check = true
+                        android_updater_kit.check_every(7u64 * 24u64 * 60u64 * 60u64 * 1000u64)
+                    }
+                    .Err(.AlreadyStarted) => {
+                        state.model.updates.can_check = true
+                    }
+                    .Err(_) => {}
+                }
+            }
             if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
                 state.model.vp_w = a.to_f32() / 16.0f32
                 state.model.vp_h = b.to_f32() / 16.0f32
@@ -51,6 +71,9 @@ pub fn blood_android_event(
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route_with(mut state.surface.inner.window, mut state.model, ev, pile3d.draw, pile3d.on)
             if kind == ui.engine.EV_TICK {
+                if android_updater_kit.poll(mut state.model.updates.revision) is .Some(st) {
+                    state.model.updates.state = move st
+                }
                 state.model.safe_area = game_android.safe_area()
                 let hin = game_render.HostInput {}
                 game_render.Scene3D.poll_input(mut hin)

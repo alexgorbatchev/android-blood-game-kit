@@ -404,3 +404,233 @@ pub fn nerd_stats<Msg>(
         }
     }
 }
+
+/// Cross-platform UI state for in-app updates driven by `android_updater_kit`.
+pub struct Updates {
+    pub state: android_updater_kit.State = android_updater_kit.State.Idle
+    pub declined_version: str = ""
+    pub can_check: bool = false
+    pub revision: u64 = 0u64
+}
+
+pub fn Updates.new() -> Updates {
+    Updates {}
+}
+
+pub fn Updates.is_dismissed(u: Updates) -> bool {
+    match u.state.update_version() {
+        .Some(v) => v.len() > 0u64 && v == u.declined_version
+        .None => false
+    }
+}
+
+pub fn Updates.should_show_card(u: Updates) -> bool {
+    u.state.has_update() && !u.is_dismissed()
+}
+
+/// Returns true if dismissing should also cancel an in-progress download/install attempt.
+pub fn Updates.dismiss(mut u: Updates) -> bool {
+    let should_cancel = match u.state {
+        .Available(_) | .Idle | .Checking | .Current | .Unreachable => false
+        _ => true
+    }
+    if u.state.update_version() is .Some(v) {
+        u.declined_version = v
+    }
+    should_cancel
+}
+
+pub fn Updates.prepare_check(mut u: Updates) {
+    u.declined_version = ""
+}
+
+pub fn Updates.prepare_install(mut u: Updates) {
+    u.declined_version = ""
+}
+
+pub fn update_reason_text(reason: android_updater_kit.Reason) -> str {
+    match reason {
+        .Network => "The download stopped. Check your connection."
+        .Storage => "There is not enough free space on this device."
+        .Damaged => "The download arrived damaged."
+        .Rejected => "The download is not a newer version of this app."
+        .Blocked => "This device does not allow the update."
+        .Incompatible => "The new version does not run on this device."
+        .System => "Android refused the update."
+    }
+}
+
+/// Version info, last check status, and "Check for updates" button (shown on Android).
+pub fn update_about_row<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    app_version: str,
+    u: Updates,
+    move on_check: Msg,
+) {
+    let status = match u.state {
+        .Idle => ""
+        .Checking => "Checking…"
+        .Current => "Up to date"
+        .Unreachable => "Could not check. Are you online?"
+        _ => match u.state.update_version() {
+            .Some(ver) => "Version ${ver} is ready"
+            .None => ""
+        }
+    }
+    v.row("row_update_about", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+        v.col("ver_col", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
+            v.text("ver_lbl", "Version ${app_version}", st.label)
+            if status.len() > 0u64 {
+                v.text("ver_status", status, st.sub)
+            }
+        }
+        if u.can_check {
+            hud_button(mut v, st, "btn_check_updates", "Check updates", false, false, move on_check)
+        }
+    }
+}
+
+/// Draws the in-app update card for any active `android_updater_kit.State`
+/// (`Available` with release notes, `Permission`, `Downloading` with progress bar,
+/// `Installing`, `Confirming`, or `Failed`).
+pub fn update_card<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    u: Updates,
+    move on_install: Msg,
+    move on_dismiss: Msg,
+) {
+    if !u.should_show_card() { return }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141923u32, 0.96f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.16f32)),
+        border_w: 1.0f32,
+        radius: 6.0f32,
+        pad: ui.Insets { left: 10.0f32, top: 10.0f32, right: 10.0f32, bottom: 10.0f32, specified: true },
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 13.0f32, face: FACE_BOLD, explicit_face: true },
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
+        font: ui.Font { size_pt: 11.0f32, face: FACE_REGULAR, explicit_face: true, line_height: 15.0f32 },
+    })
+    let bullet_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
+        font: ui.Font { size_pt: 11.0f32, face: FACE_BOLD, explicit_face: true, line_height: 15.0f32 },
+    })
+
+    let title = ""
+    let body_msg = ""
+    let act_lbl = ""
+    let dismiss_lbl = ""
+    let has_progress = false
+    let prog_done: u64 = 0u64
+    let prog_size: u64 = 0u64
+
+    match u.state {
+        .Available(upd) => {
+            title = "Version ${upd.version} is ready"
+            act_lbl = "Update"
+            dismiss_lbl = "Not now"
+        }
+        .Permission(_) => {
+            title = "Allow updates"
+            body_msg = "Android needs permission before this app can update itself. Turn on \"Allow from this source\", then come back."
+            act_lbl = "Open settings"
+            dismiss_lbl = "Not now"
+        }
+        .Downloading { update, done } => {
+            title = "Downloading ${update.version}"
+            body_msg = "You can use other apps meanwhile. Return here to finish."
+            dismiss_lbl = "Cancel"
+            has_progress = true
+            prog_done = done
+            prog_size = update.size
+        }
+        .Installing(upd) => {
+            title = "Installing ${upd.version}"
+            body_msg = "The app closes to finish. Open it again afterwards."
+        }
+        .Confirming(_) => {
+            title = "Confirm the update"
+            body_msg = "Android is asking whether to install it."
+            act_lbl = "Ask again"
+            dismiss_lbl = "Not now"
+        }
+        .Failed { reason, .. } => {
+            title = "Not updated"
+            body_msg = update_reason_text(reason)
+            act_lbl = "Try again"
+            dismiss_lbl = "Not now"
+        }
+        _ => { return }
+    }
+
+    v.col("update_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        v.text("upd_title", title, title_st)
+
+        if u.state is .Available(upd) {
+            if upd.notes is .Some(notes) {
+                v.col("upd_notes", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                    for i in 0u64..notes.items.len() {
+                        match notes.items[i] {
+                            .Paragraph(txt) => {
+                                v.text("note_p_${i}", txt, body_st)
+                            }
+                            .Item(txt) => {
+                                v.row("note_i_${i}", ui.Box { w: .Fill, gap: 6.0f32, align: .Start }) { mut v =>
+                                    v.text("b", "•", bullet_st)
+                                    v.col("t_wrap", ui.Box { w: .Fill }) { mut v =>
+                                        v.text("t", txt, body_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if body_msg.len() > 0u64 {
+            v.text("upd_body", body_msg, body_st)
+        }
+
+        if has_progress {
+            let denom = if prog_size > 0u64 { prog_size } else { 1u64 }
+            let raw_share = prog_done.to_f64() / denom.to_f64()
+            let share = if raw_share < 0.0 { 0.0f32 } else if raw_share > 1.0 { 1.0f32 } else { raw_share.to_f32() }
+            v.col("upd_prog_bar", ui.Box { w: .Fill, h: .Fixed { pt: 6.0f32 } }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0f32, y: 0.0f32, w: 320.0f32, h: 6.0f32 },
+                    fill: ui.Color.from_rgb(0xffffffu32, 0.14f32),
+                    radius: 3.0f32,
+                })
+                let fill_w = share * 320.0f32
+                if fill_w > 0.5f32 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: 0.0f32, y: 0.0f32, w: fill_w, h: 6.0f32 },
+                        fill: ui.Color.from_rgb(0xdc2626u32, 1.0f32),
+                        radius: 3.0f32,
+                    })
+                }
+            }
+            let done_mb = (prog_done.to_f64() / 1_000_000.0).to_f32()
+            let size_mb = (prog_size.to_f64() / 1_000_000.0).to_f32()
+            v.text("upd_prog_txt", "${game_core.fmt_1(done_mb)} of ${game_core.fmt_1(size_mb)} MB", st.sub)
+        }
+
+        if act_lbl.len() > 0u64 || dismiss_lbl.len() > 0u64 {
+            v.row("upd_actions", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                v.spacer("upd_gap", .Fill, .Fixed { pt: 1.0f32 })
+                if dismiss_lbl.len() > 0u64 {
+                    hud_button(mut v, st, "upd_dismiss", dismiss_lbl, false, false, move on_dismiss)
+                }
+                if act_lbl.len() > 0u64 {
+                    hud_button(mut v, st, "upd_accept", act_lbl, true, false, move on_install)
+                }
+            }
+        }
+    }
+}

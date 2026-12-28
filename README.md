@@ -9,8 +9,8 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `pkg/game_core` | Pure-Blood (`caps: []`) fixed-timestep clock, deterministic RNG, orbit camera, Vulkan view-projection builder, screen-ray picking, palette/heat colors. |
 | `pkg/game_render` | Platform-neutral 3D render/input FFI contract (`Scene3D`, `Scene3DCamera`, `Scene3DInstance`, `Scene3DVertex`, `HostInput`), procedural cylinder mesh builder, and Fletch `Mesh3D` converter. |
 | `pkg/game_audio` | Pure-Blood 16-voice 48 kHz stereo DSP SFX mixer (`thud`, `pop`, `blast`, soft limiter) + `AudioOut` FFI contract. |
-| `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, top bar, sliders, segmented controls, toggle rows, tool dock). |
-| `pkg/game_android` | Zero-Java Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 2048×2048 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pinch-to-zoom, gamepad/joystick polling, and dynamic AAudio (`libaaudio.so`) output. |
+| `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, top bar, sliders, segmented controls, toggle rows, tool dock, Nerd Stats overlay, and `android-updater-kit` update card). |
+| `pkg/game_android` | Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 2048×2048 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pan/pinch, gamepad/joystick polling, dynamic AAudio (`libaaudio.so`) output, and `android-updater-kit` Activity bridge. |
 | `pkg/game_mac` | macOS desktop backend implementing the exact same `Scene3D`/`AudioOut`/`HostInput` FFI contracts via Metal offscreen 3D rendering + CoreAudio `AudioQueue`. |
 | `examples/pile3d` | Reference 3D Pile physics game written in pure Blood (`caps: []`, zero platform code). |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |
@@ -24,8 +24,9 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 - `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`)
 - `just shaders` — recompile GLSL 3D & shadow shaders into `pkg/game_android/android/host/shaders_scene3d_spv.h` via `glslc`
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
-- `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk`
+- `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk` (compiles `android-updater-kit` Java classes into `classes.dex` when `APP_MANIFEST_URL` is set)
 - `just install [GAME] [SERIAL]` — build, install via ADB, and launch on a connected arm64 Android device or emulator
+- `blood-game-kit release <notes.md> [ENV|GAME]` — build signed APK and generate `dist/update.json` (+ patches/encrypted assets) via `android-updater-kit`
 - `just new-game <name> [label]` — scaffold a new cross-platform 3D game inside this repo under `examples/<name>{,_android,_mac}`
 - `just install-cli` — install the standalone `blood-game-kit` CLI into `~/.local/bin` and link bundled assets into `~/.local/share/blood-game-kit`
 - `just clean` — remove `.tmp/` and `dist/`
@@ -80,7 +81,12 @@ APP_VERSION="0.1.0"
 APP_VERSION_CODE="1"
 APP_OUT_NAME="marble-run"
 APP_THEME="@style/GameKit"
+APP_MANIFEST_URL="https://github.com/OWNER/REPO/releases/latest/download/update.json"
 ```
+
+## In-App Updates
+
+Set `APP_MANIFEST_URL` in `android.env` to enable self-updates via [`android-updater-kit`](https://github.com/alexgorbatchev/android-updater-kit). `blood-game-kit build` compiles the pinned updater Java classes into `classes.dex`, sets `android:hasCode="true"`, adds the required permissions and `MANIFEST_URL` meta-data, and packs `classes.dex` uncompressed alongside the native libraries. Call `game_android.start_updater()` on startup, poll `android_updater_kit.poll(...)` on tick, and render `game_hud.update_about_row` / `game_hud.update_card`.
 
 ## Release Signing
 

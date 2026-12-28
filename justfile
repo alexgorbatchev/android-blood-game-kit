@@ -12,7 +12,7 @@ check:
     blood check
 
 test:
-    blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/
+    blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/ pkg/game_hud/
 
 shaders:
     bash scripts/compile-shaders.sh
@@ -22,6 +22,9 @@ run game="pile3d":
 
 build game="pile3d":
     bash android/package.sh "{{game}}"
+
+release notes game="pile3d":
+    bin/blood-game-kit release "{{notes}}" "{{game}}"
 
 install game="pile3d" serial="":
     #!/usr/bin/env bash

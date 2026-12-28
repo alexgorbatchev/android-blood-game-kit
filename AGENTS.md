@@ -9,8 +9,9 @@ Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and m
 - `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, and `pkg/game_audio`
 - `just shaders` — recompile `pkg/game_android/android/host/shaders/*.{vert,frag}` into `shaders_scene3d_spv.h` (requires `glslc`)
 - `just run [GAME]` — launch the macOS desktop build (default: `pile3d`)
-- `just build [GAME|ENV]` — cross-compile arm64 `.so` and build/sign `dist/<name>-arm64-v8a.apk`
+- `just build [GAME|ENV]` — cross-compile arm64 `.so` and build/sign `dist/<name>-arm64-v8a.apk` (compiles pinned `android-updater-kit` Java into `classes.dex` when `APP_MANIFEST_URL` is set)
 - `just install [GAME] [SERIAL]` — build, install, and launch via ADB
+- `blood-game-kit release <notes.md> [ENV|GAME]` — build signed APK and write `dist/update.json` via `android-updater-kit`
 - `just new-game <name> [label]` — scaffold a runnable cross-platform game under `examples/<name>{,_android,_mac}`
 - `just install-cli` — install standalone `blood-game-kit` CLI (`~/.local/bin/blood-game-kit`) and shared assets link for external game repos
 - `just clean` — remove `.tmp/` and `dist/`
@@ -30,4 +31,5 @@ Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and m
 - **Android lifecycle:** Pause AAudio on `APP_CMD_PAUSE`/`APP_CMD_LOST_FOCUS`/`APP_CMD_TERM_WINDOW`, resume on `APP_CMD_RESUME`/`APP_CMD_GAINED_FOCUS`, and clear host input state on focus loss or surface destruction.
 - **Blood `0.0.25` syntax rules:** Struct field default values must be closed literals (no arithmetic expressions such as `1.0f32 / 60.0f32`).
 - **Retina vs logical coordinates on macOS:** Render Metal offscreen frames at `sh.pixel_size()` (physical pixels) while sizing the UI layout and `v.image("bg3d", v.vp(), bg_image)` in logical points (`w.slab.v.vp()`).
+- **In-app updates:** Every Android self-update integration uses `android-updater-kit` pinned by full commit SHA (Blood package in `blood/` + Java classes compiled into `classes.dex` by `bin/blood-game-kit` when `APP_MANIFEST_URL` is configured). Never reimplement update checking, downloading, decryption, patching, or installation.
 - **Verification:** Verify visual or input changes on **both** macOS (`just run`) and Android (`just build` + emulator or device). Vulkan and Metal execute different backends, so one working does not prove the other.
