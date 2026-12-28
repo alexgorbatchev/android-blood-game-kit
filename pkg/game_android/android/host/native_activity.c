@@ -38,6 +38,7 @@
 #include "image_store.h"
 #include "font_assets.h"
 #include "scene3d_vk.h"
+#include "game_host_ext.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -1960,9 +1961,17 @@ static int blood_android_handle_input_pinned(
     const AInputEvent *ev) {
     int32_t type = AInputEvent_getType(ev);
     if (type == AINPUT_EVENT_TYPE_MOTION) {
+        float scale = host->scale > 0.0f ? host->scale : 1.0f;
+        if (game_host_handle_motion_ext(ev, scale)) {
+            if (host->active_pointer_id >= 0) {
+                blood_android_reset_pointer(host);
+            }
+            return 1;
+        }
         return blood_android_handle_motion(host, token, queue, qgen, ev);
     }
     if (type == AINPUT_EVENT_TYPE_KEY) {
+        if (game_host_handle_key_ext(ev)) return 1;
         return blood_android_handle_key(host, ev);
     }
     return 0;
@@ -2278,6 +2287,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         blood_android_bump_keyboard_show_seq(host);
         host->keyboard_shown_in_tap = false;
         blood_android_reset_pointer(host);
+        game_host_reset_ext_input();
         if (host->event_in_flight || host->configure_in_flight || host->draining_retired) {
             host->blur_pending = true;
         } else {
@@ -2299,6 +2309,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         (void)blood_android_dispatch_pinned(
             host, BLOOD_ANDROID_EV_FOCUS, 0u, 0, 0, blood_android_mono_ns(), NULL, 0, false);
         (void)blood_android_sync_keyboard(host);
+        game_host_query_window_insets(activity, host->scale);
     }
     (void)blood_android_unpin(host);
 }
@@ -2327,6 +2338,7 @@ static void blood_android_on_native_window_created(ANativeActivity *activity, AN
         blood_android_reset_surface_keyboard(host);
         ANativeWindow_release(old_win);
     }
+    game_host_query_window_insets(activity, host->scale);
     (void)blood_android_unpin(host);
 }
 
@@ -2335,6 +2347,7 @@ static void blood_android_on_native_window_resized(ANativeActivity *activity, AN
     if (host == NULL || host->destroyed || host->window != window) return;
     blood_android_pin(host);
     blood_android_configure_window_pinned(host, false);
+    game_host_query_window_insets(activity, host->scale);
     (void)blood_android_unpin(host);
 }
 
@@ -2361,6 +2374,7 @@ static void blood_android_on_native_window_destroyed(ANativeActivity *activity, 
     host->retry = false;
     blood_android_reset_surface_keyboard(host);
     blood_android_reset_pointer(host);
+    game_host_reset_ext_input();
     blood_android_retire_renderer(host);
     if (old_win != NULL) {
         ANativeWindow_release(old_win);
@@ -2432,6 +2446,7 @@ static void blood_android_on_content_rect_changed(ANativeActivity *activity, con
         ? (float)(host->height_px - (uint32_t)rect->bottom)
         : 0.0f;
     game_host_set_content_insets(top_dp, bottom_px / s);
+    game_host_query_window_insets(activity, s);
 }
 
 static void blood_android_on_configuration_changed(ANativeActivity *activity) {

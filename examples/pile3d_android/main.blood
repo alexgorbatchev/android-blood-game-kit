@@ -46,6 +46,9 @@ pub fn blood_android_event(
             ui.android.route_with(mut state.surface.inner.window, mut state.model, ev, pile3d.draw, pile3d.on)
             if kind == ui.engine.EV_TICK {
                 state.model.safe_area = game_android.safe_area()
+                let hin = game_render.HostInput {}
+                game_render.Scene3D.poll_input(mut hin)
+                pile3d.apply_host_input(mut state.model, hin)
                 pile3d.step_physics(mut state.model, now_ns)
                 pile3d.upload_scene(mut state.model)
                 state.surface.inner.window.invalidate()

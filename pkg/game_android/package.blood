@@ -22,6 +22,9 @@ Package {
             "game_render_upload_texture",
             "game_host_top_inset_dp",
             "game_host_bottom_inset_dp",
+            "game_host_left_inset_dp",
+            "game_host_right_inset_dp",
+            "game_host_poll_input",
         ]
         common: Link {
             c_sources: [
@@ -31,6 +34,7 @@ Package {
                 "android/host/text_android.c",
                 "android/host/text_atlas_android.c",
                 "android/host/scene3d_vk.c",
+                "android/host/game_host_ext.c",
                 "android/host/bootstrap_android.c",
             ]
             include_dirs: ["android"]
