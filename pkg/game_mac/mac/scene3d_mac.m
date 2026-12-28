@@ -911,3 +911,44 @@ void game_mac_shutdown(void) {
     g_depth_tex = nil;
     g_rt_w = 0u; g_rt_h = 0u;
 }
+
+uint32_t game_mac_find_font(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {
+    if (!name || name_len == 0u || name_len >= 128u || !out || out_len == 0u) return 0u;
+    char fname[128];
+    memcpy(fname, name, name_len);
+    fname[name_len] = '\0';
+
+    const char *kit_root = getenv("BLOOD_GAME_KIT_ROOT");
+    const char *home = getenv("HOME");
+    char cand[1024];
+
+    const char *prefixes[5] = {
+        "assets/fonts",
+        "android/assets/fonts",
+        NULL,
+        NULL,
+        NULL,
+    };
+    char p2[512], p3[512], p4[512];
+    if (kit_root && kit_root[0]) {
+        snprintf(p2, sizeof(p2), "%s/android/assets/fonts", kit_root);
+        prefixes[2] = p2;
+    }
+    if (home && home[0]) {
+        snprintf(p3, sizeof(p3), "%s/.local/share/blood-game-kit/assets/fonts", home);
+        prefixes[3] = p3;
+        snprintf(p4, sizeof(p4), "%s/Library/Fonts", home);
+        prefixes[4] = p4;
+    }
+
+    for (int i = 0; i < 5; i++) {
+        if (!prefixes[i]) continue;
+        int n = snprintf(cand, sizeof(cand), "%s/%s", prefixes[i], fname);
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, R_OK) == 0) {
+            size_t copy = (size_t)n < out_len ? (size_t)n : out_len;
+            memcpy(out, cand, copy);
+            return (uint32_t)copy;
+        }
+    }
+    return 0u;
+}

@@ -9,9 +9,9 @@ Package {
             allow_callbacks: ["blood_ui_live_relayout_cb"]
         },
         Dep { name: "ui.tokens", source: .Blood },
-        Dep { name: "game_render", allow_ffi: true },
-        Dep { name: "game_audio", allow_ffi: true },
-        Dep { name: "game_hud" },
+        Dep { name: "game_render", source: .Path { path: "../game_render" }, allow_ffi: true },
+        Dep { name: "game_audio", source: .Path { path: "../game_audio" }, allow_ffi: true },
+        Dep { name: "game_hud", source: .Path { path: "../game_hud" } },
     ]
     ffi: Ffi {
         symbols: [
@@ -33,6 +33,7 @@ Package {
             "game_audio_queued_frames",
             "game_mac_render_rgba",
             "game_mac_shutdown",
+            "game_mac_find_font",
         ]
         macos: Link {
             c_sources: ["mac/scene3d_mac.m"]

@@ -3,14 +3,32 @@ namespace game_mac
 extern service MacHost {
     fn render_rgba(width: u32, height: u32, mut out_rgba: [u8]) -> bool = "game_mac_render_rgba"
     fn shutdown() = "game_mac_shutdown"
+    fn find_font(name: [u8], mut out: [u8]) -> u32 = "game_mac_find_font"
+}
+
+fn resolve_font_path(filename: str) -> str needs { MacHost } {
+    let nb = std.bytes.of_str(filename)
+    let buf: [u8; 512] = [0u8; 512]
+    let n = MacHost.find_font(nb.view_of(), mut buf).to_u64()
+    if n == 0u64 { return "" }
+    let clamped = if n > 512u64 { 512u64 } else { n }
+    let bytes: Vec<u8> = Vec.with_capacity(clamped)
+    for i in 0u64..clamped {
+        bytes.push(buf[i])
+    }
+    std.text.from_utf8(bytes) ?? ""
 }
 
 /// Registers bundled Maple Mono Normal NF Regular & Bold fonts on the macOS window.
-pub fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    if !sh.font(game_hud.FACE_REGULAR, "android/assets/fonts/MapleMonoNormal-NF-Regular.ttf", 0u8) {
+pub fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost, MacHost } {
+    let reg = resolve_font_path("MapleMonoNormal-NF-Regular.ttf")
+    let reg_ok = if reg.len() > 0u64 { sh.font(game_hud.FACE_REGULAR, reg, 0u8) } else { false }
+    if !reg_ok {
         let _ = sh.font(game_hud.FACE_REGULAR, "Maple Mono Normal NF", 0u8)
     }
-    if !sh.font(game_hud.FACE_BOLD, "android/assets/fonts/MapleMonoNormal-NF-Bold.ttf", 0u8) {
+    let bold = resolve_font_path("MapleMonoNormal-NF-Bold.ttf")
+    let bold_ok = if bold.len() > 0u64 { sh.font(game_hud.FACE_BOLD, bold, 0u8) } else { false }
+    if !bold_ok {
         let _ = sh.font(game_hud.FACE_BOLD, "Maple Mono Normal NF", 7u8)
     }
 }

@@ -10,9 +10,9 @@ Package {
         },
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
-        Dep { name: "game_render", allow_ffi: true },
-        Dep { name: "game_audio", allow_ffi: true },
-        Dep { name: "game_hud" },
+        Dep { name: "game_render", source: .Path { path: "../game_render" }, allow_ffi: true },
+        Dep { name: "game_audio", source: .Path { path: "../game_audio" }, allow_ffi: true },
+        Dep { name: "game_hud", source: .Path { path: "../game_hud" } },
     ]
     ffi: Ffi {
         symbols: [
