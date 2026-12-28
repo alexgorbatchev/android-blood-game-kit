@@ -1,0 +1,20 @@
+Package {
+    name: "pile3d"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "game_core" },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_hud" },
+        Dep { name: "fletch_physics3d" },
+    ]
+}

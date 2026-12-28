@@ -1,0 +1,242 @@
+namespace game_core
+
+pub const DEFAULT_FOV_Y: f32 = 0.85f32
+
+@derive(Copy, Eq)
+pub enum GameTool {
+    Grab,
+    Spawn,
+    Blast,
+}
+
+@derive(Copy, Eq)
+pub enum PaintMode {
+    Palette,
+    Speed,
+    Sleep,
+}
+
+@derive(Copy, Eq)
+pub enum HoldMode {
+    None,
+    Orbit,
+    Body,
+    Pour,
+}
+
+pub fn GameTool.to_index(t: GameTool) -> u64 {
+    match t {
+        .Grab => 0u64
+        .Spawn => 1u64
+        .Blast => 2u64
+    }
+}
+
+pub fn GameTool.from_index(i: u64) -> GameTool {
+    match i {
+        0u64 => .Grab
+        1u64 => .Spawn
+        _ => .Blast
+    }
+}
+
+pub fn PaintMode.to_index(p: PaintMode) -> u64 {
+    match p {
+        .Palette => 0u64
+        .Speed => 1u64
+        .Sleep => 2u64
+    }
+}
+
+pub fn PaintMode.from_index(i: u64) -> PaintMode {
+    match i {
+        0u64 => .Palette
+        1u64 => .Speed
+        _ => .Sleep
+    }
+}
+
+/// Repeatable xorshift32 RNG for deterministic scene setup.
+@derive(Copy, Eq)
+pub struct Dice {
+    pub state: u32 = 0x9E37_79B9u32
+}
+
+pub fn Dice.seeded(seed: u32) -> Dice {
+    Dice { state: if seed == 0u32 { 0x9E37_79B9u32 } else { seed } }
+}
+
+pub fn Dice.next_u32(mut d: Dice) -> u32 {
+    let x = d.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    d.state = x
+    x
+}
+
+pub fn Dice.unit(mut d: Dice) -> f32 {
+    let v = d.next_u32() >> 8u32
+    v.to_f32() / 16777216.0f32
+}
+
+pub fn Dice.spread(mut d: Dice, reach: f32) -> f32 {
+    (d.unit() * 2.0f32 - 1.0f32) * reach
+}
+
+/// Fixed-timestep simulation clock with frame-delta clamping and smoothed FPS.
+@derive(Copy)
+pub struct FixedClock {
+    pub last_tick_ns: u64 = 0u64
+    pub accum: f32 = 0.0f32
+    pub fps_smooth: f32 = 60.0f32
+    pub fixed_dt: f32 = 0.016666668f32
+    pub pace: f32 = 1.0f32
+    pub max_steps: u32 = 4u32
+}
+
+pub fn FixedClock.new(hz: f32, pace: f32) -> FixedClock {
+    let dt = if hz > 1.0f32 { 1.0f32 / hz } else { 1.0f32 / 60.0f32 }
+    FixedClock { fixed_dt: dt, pace }
+}
+
+/// Advances the clock to `now_ns` and returns how many fixed steps should run this frame.
+pub fn FixedClock.advance(mut c: FixedClock, now_ns: u64, paused: bool) -> u32 {
+    if c.last_tick_ns == 0u64 || now_ns <= c.last_tick_ns {
+        c.last_tick_ns = now_ns
+        return 0u32
+    }
+    let dt_raw = ((now_ns - c.last_tick_ns).to_f64() / 1_000_000_000.0).to_f32()
+    c.last_tick_ns = now_ns
+    if dt_raw > 0.001f32 && dt_raw < 0.25f32 {
+        let inst_fps = 1.0f32 / dt_raw
+        c.fps_smooth = c.fps_smooth * 0.9f32 + inst_fps * 0.1f32
+    }
+    if paused { return 0u32 }
+    let dt_clamped = if dt_raw > 0.05f32 { 0.05f32 } else { dt_raw }
+    c.accum = c.accum + dt_clamped * c.pace
+    let steps: u32 = 0u32
+    while c.accum >= c.fixed_dt && steps < c.max_steps {
+        c.accum = c.accum - c.fixed_dt
+        steps += 1u32
+    }
+    if steps >= c.max_steps { c.accum = 0.0f32 }
+    steps
+}
+
+/// Spherical orbit camera centered on a world focus point.
+@derive(Copy)
+pub struct Orbit {
+    pub yaw: f32 = 0.6f32
+    pub pitch: f32 = 0.42f32
+    pub distance: f32 = 19.0f32
+    pub focus: math.Vec3 = math.Vec3 { x: 0.0f32, y: 2.2f32, z: 0.0f32 }
+    pub fov_y: f32 = DEFAULT_FOV_Y
+}
+
+pub fn Orbit.turn(mut o: Orbit, dx: f32, dy: f32) {
+    o.yaw = o.yaw - dx * 0.008f32
+    let p = o.pitch + dy * 0.006f32
+    o.pitch = if p < 0.08f32 { 0.08f32 } else if p > 1.48f32 { 1.48f32 } else { p }
+}
+
+pub fn clamp_zoom(z: f32) -> f32 {
+    if z < 0.4f32 { 0.4f32 } else if z > 2.5f32 { 2.5f32 } else { z }
+}
+
+@derive(Copy)
+pub struct Ray {
+    pub origin: math.Vec3
+    pub dir: math.Vec3
+}
+
+pub fn camera_eye_and_basis(
+    orbit: Orbit,
+    zoom: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> (math.Vec3, math.Vec3, math.Quat) {
+    let w = if vp_w > 1.0f32 { vp_w } else { 400.0f32 }
+    let h = if vp_h > 1.0f32 { vp_h } else { 800.0f32 }
+    let aspect = w / h
+    let inv_aspect = 1.0f32 / (if aspect > 0.25f32 { aspect } else { 0.25f32 })
+    let aspect_scale = if inv_aspect < 0.8f32 { 0.8f32 } else if inv_aspect > 1.35f32 { 1.35f32 } else { inv_aspect }
+    let z = clamp_zoom(zoom)
+    let back = (orbit.distance / z) * aspect_scale
+    let turn = math.Quat.mul(
+        math.Quat.from_rotation_y(orbit.yaw),
+        math.Quat.from_rotation_x(-orbit.pitch),
+    )
+    let eye = orbit.focus.add(turn.mul_vec3(math.Vec3.new(0.0f32, 0.0f32, back)))
+    (eye, orbit.focus, turn)
+}
+
+/// Column-major 4x4 Vulkan clip-space (Y-down, Z in [0, 1]) view-projection matrix.
+pub fn build_view_proj(
+    orbit: Orbit,
+    zoom: f32,
+    vp_w: f32,
+    vp_h: f32,
+    z_near: f32,
+    z_far: f32,
+) -> (math.Mat4, math.Vec3) {
+    let w = if vp_w > 1.0f32 { vp_w } else { 400.0f32 }
+    let h = if vp_h > 1.0f32 { vp_h } else { 800.0f32 }
+    let aspect = w / h
+    let (eye, focus, _turn) = camera_eye_and_basis(orbit, zoom, w, h)
+    let view = math.Mat4.look_at_rh(eye, focus, math.Vec3.Y)
+    let proj = math.Mat4.perspective_rh_zo(orbit.fov_y, aspect, z_near, z_far)
+    proj.y_axis.y = -proj.y_axis.y
+    (math.Mat4.mul(proj, view), eye)
+}
+
+pub fn screen_ray(orbit: Orbit, zoom: f32, vp_w: f32, vp_h: f32, x: f32, y: f32) -> Ray {
+    let w = if vp_w > 1.0f32 { vp_w } else { 400.0f32 }
+    let h = if vp_h > 1.0f32 { vp_h } else { 800.0f32 }
+    let aspect = w / h
+    let (eye, _focus, turn) = camera_eye_and_basis(orbit, zoom, w, h)
+    let tan_half = (orbit.fov_y * 0.5f32).tan()
+    let nx = (x / w) * 2.0f32 - 1.0f32
+    let ny = 1.0f32 - (y / h) * 2.0f32
+    let local_dir = math.Vec3.new(nx * aspect * tan_half, ny * tan_half, -1.0f32).normalize_or_zero()
+    let world_dir = turn.mul_vec3(local_dir).normalize_or_zero()
+    Ray { origin: eye, dir: world_dir }
+}
+
+pub fn ray_plane_y(ray: Ray, y: f32) -> Option<math.Vec3> {
+    if ray.dir.y.abs() < 1e-4f32 { return .None }
+    let t = (y - ray.origin.y) / ray.dir.y
+    if t < 0.1f32 || t > 120.0f32 { return .None }
+    .Some(ray.origin.add(ray.dir.scale(t)))
+}
+
+pub fn palette_rgb(slot: u32) -> u32 {
+    match slot % 6u32 {
+        0u32 => 0x5b9dffu32
+        1u32 => 0xff7a6bu32
+        2u32 => 0xffc857u32
+        3u32 => 0x4fd1a5u32
+        4u32 => 0xb98cffu32
+        _ => 0x5fd4f0u32
+    }
+}
+
+pub fn heat_rgb(speed: f32) -> u32 {
+    let t = speed / 12.0f32
+    let clamped = if t < 0.0f32 { 0.0f32 } else if t > 0.999f32 { 0.999f32 } else { t }
+    let idx = (clamped * 8.0f32).to_u32()
+    match idx {
+        0u32 => 0x2b4a9bu32
+        1u32 => 0x2f74c0u32
+        2u32 => 0x2fa4b8u32
+        3u32 => 0x43c08au32
+        4u32 => 0x9fcf4fu32
+        5u32 => 0xf2c13du32
+        6u32 => 0xf5883au32
+        _ => 0xef4844u32
+    }
+}
+
+pub fn rgba_from_rgb(rgb: u32) -> u32 {
+    (rgb << 8u32) | 0xFFu32
+}

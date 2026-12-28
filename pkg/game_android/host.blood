@@ -1,0 +1,10 @@
+namespace game_android
+
+/// Compute safe-area HUD insets from the Android host, enforcing safe mobile floors.
+pub fn safe_area() -> game_hud.SafeArea needs { game_render.Scene3D } {
+    let top_raw = game_render.Scene3D.top_inset_dp() + 10.0f32
+    let top = if top_raw > 82.0f32 { top_raw } else { 82.0f32 }
+    let bot_raw = game_render.Scene3D.bottom_inset_dp() + 12.0f32
+    let bottom = if bot_raw > 52.0f32 { bot_raw } else { 52.0f32 }
+    game_hud.SafeArea { left: 12.0f32, top, right: 12.0f32, bottom }
+}

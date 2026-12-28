@@ -76,7 +76,7 @@ static Scene3DCamera g_cam = {
 static Scene3DInstance g_insts[SCENE3D_MAX_INSTANCES];
 static uint32_t g_inst_count = 0u;
 
-void pile3d_scene_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count) {
+void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count) {
     if (cam != NULL) {
         g_cam = *cam;
     }
@@ -89,23 +89,23 @@ void pile3d_scene_set(const Scene3DCamera *cam, const Scene3DInstance *insts, si
     g_inst_count = (uint32_t)count;
 }
 
-void pile3d_scene_clear(void) {
+void game_render_clear(void) {
     g_inst_count = 0u;
 }
 
 static float g_inset_top_dp = 0.0f;
 static float g_inset_bottom_dp = 0.0f;
 
-void pile3d_set_content_insets(float top_dp, float bottom_dp) {
+void game_host_set_content_insets(float top_dp, float bottom_dp) {
     g_inset_top_dp = (isfinite(top_dp) && top_dp > 0.0f) ? top_dp : 0.0f;
     g_inset_bottom_dp = (isfinite(bottom_dp) && bottom_dp > 0.0f) ? bottom_dp : 0.0f;
 }
 
-float pile3d_top_inset_dp(void) {
+float game_host_top_inset_dp(void) {
     return g_inset_top_dp;
 }
 
-float pile3d_bottom_inset_dp(void) {
+float game_host_bottom_inset_dp(void) {
     return g_inset_bottom_dp;
 }
 

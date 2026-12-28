@@ -1,0 +1,26 @@
+Package {
+    name: "pile3d_android"
+    version: "0.1.0"
+    entry: "pile3d_android.main"
+    deps: [
+        Dep { name: "pile3d" },
+        Dep { name: "game_android", allow_ffi: true },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_android_open",
+            "blood_android_close",
+            "blood_android_event",
+            "blood_android_snapshot",
+        ]
+    }
+}

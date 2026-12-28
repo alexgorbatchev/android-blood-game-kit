@@ -102,11 +102,11 @@ void scene3d_vk_record(
     uint32_t rot_bits);
 
 // Blood FFI entrypoints called from the UI thread before presenting each frame.
-void pile3d_scene_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
-void pile3d_scene_clear(void);
-void pile3d_set_content_insets(float top_dp, float bottom_dp);
-float pile3d_top_inset_dp(void);
-float pile3d_bottom_inset_dp(void);
+void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
+void game_render_clear(void);
+void game_host_set_content_insets(float top_dp, float bottom_dp);
+float game_host_top_inset_dp(void);
+float game_host_bottom_inset_dp(void);
 
 #ifdef __cplusplus
 }

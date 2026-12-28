@@ -1,0 +1,44 @@
+namespace game_core
+
+test "dice is deterministic and in unit range" {
+    let a = Dice.seeded(0x9E37_79B9u32)
+    let b = Dice.seeded(0x9E37_79B9u32)
+    for _ in 0u32..32u32 {
+        let va = a.unit()
+        let vb = b.unit()
+        assert va == vb
+        assert va >= 0.0f32 && va < 1.0f32
+    }
+}
+
+test "fixed clock steps deterministically and pauses cleanly" {
+    let c = FixedClock.new(60.0f32, 1.0f32)
+    assert c.advance(1_000_000_000u64, false) == 0u32
+    // 40 ms at 60 Hz => 2 full 16.67 ms steps (~6.67 ms remainder)
+    assert c.advance(1_040_000_000u64, false) == 2u32
+    // Next 12 ms + 6.67 ms remainder => 1 more step
+    assert c.advance(1_052_000_000u64, false) == 1u32
+    // Paused emits zero steps
+    assert c.advance(1_100_000_000u64, true) == 0u32
+}
+
+test "orbit pitch clamps within vertical limits" {
+    let o = Orbit {}
+    o.turn(0.0f32, 10000.0f32)
+    assert o.pitch <= 1.48f32
+    o.turn(0.0f32, -10000.0f32)
+    assert o.pitch >= 0.08f32
+}
+
+test "center screen ray aims straight at orbit focus" {
+    let o = Orbit {}
+    let ray = screen_ray(o, 1.0f32, 400.0f32, 800.0f32, 200.0f32, 400.0f32)
+    let hit = ray_plane_y(ray, o.focus.y)
+    assert hit.is_some()
+    if hit is .Some(p) {
+        let dx = (p.x - o.focus.x).abs()
+        let dz = (p.z - o.focus.z).abs()
+        assert dx < 0.02f32
+        assert dz < 0.02f32
+    }
+}

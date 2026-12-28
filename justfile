@@ -11,6 +11,9 @@ setup:
 check:
     blood check
 
+test:
+    blood test pkg/game_core/
+
 build:
     bash android/package.sh
 

@@ -1,0 +1,18 @@
+Package {
+    name: "game_render"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "game_core" },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "game_render_set",
+            "game_render_clear",
+            "game_host_top_inset_dp",
+            "game_host_bottom_inset_dp",
+        ]
+    }
+}

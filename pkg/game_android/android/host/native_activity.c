@@ -2431,7 +2431,7 @@ static void blood_android_on_content_rect_changed(ANativeActivity *activity, con
     float bottom_px = (host->height_px > 0u && rect->bottom > 0 && (uint32_t)rect->bottom < host->height_px)
         ? (float)(host->height_px - (uint32_t)rect->bottom)
         : 0.0f;
-    pile3d_set_content_insets(top_dp, bottom_px / s);
+    game_host_set_content_insets(top_dp, bottom_px / s);
 }
 
 static void blood_android_on_configuration_changed(ANativeActivity *activity) {

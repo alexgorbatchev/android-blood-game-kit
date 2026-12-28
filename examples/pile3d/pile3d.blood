@@ -1,0 +1,413 @@
+namespace pile3d
+
+pub const FLOOR_HALF: f32 = 18.0f32
+pub const MAX_BODIES: u64 = 320u64
+
+@derive(Copy)
+pub struct BodyRec {
+    pub id: fletch_physics3d.Body3DId
+    pub shape: u32
+    pub scale: math.Vec3
+    pub color_slot: u32
+}
+
+@derive(Copy)
+pub enum Msg {
+    TogglePause,
+    Reset,
+    ToggleMenu,
+    SetTool(game_core.GameTool),
+    SetPaint(game_core.PaintMode),
+    SetBodies(f32),
+    SetGravity(f32),
+    SetBounce(f32),
+    SetZoom(f32),
+    ToggleSleep,
+    DropTen,
+    PtrDown { x: f32, y: f32 },
+    PtrMove { x: f32, y: f32 },
+    PtrUp,
+    ZoomDelta(f32),
+}
+
+pub struct Model {
+    pub world: fletch_physics3d.PhysicsWorld3D
+    pub recs: Vec<BodyRec>
+    pub insts: Vec<game_render.Scene3DInstance>
+    pub dice: game_core.Dice = game_core.Dice {}
+    pub clock: game_core.FixedClock = game_core.FixedClock { fixed_dt: 0.016666668f32, pace: 1.4f32 }
+    pub spawn_seq: u32 = 1000u32
+
+    pub orbit: game_core.Orbit = game_core.Orbit {}
+    pub zoom: f32 = 1.0f32
+    pub vp_w: f32 = 412.0f32
+    pub vp_h: f32 = 892.0f32
+    pub safe_area: game_hud.SafeArea = game_hud.SafeArea {}
+
+    pub target_bodies: u32 = 80u32
+    pub gravity: f32 = 9.8f32
+    pub bounce: f32 = 0.25f32
+    pub sleeping: bool = true
+    pub paused: bool = false
+    pub menu_open: bool = false
+    pub tool: game_core.GameTool = .Grab
+    pub paint: game_core.PaintMode = .Palette
+
+    pub hold: game_core.HoldMode = .None
+    pub last_x: f32 = 0.0f32
+    pub last_y: f32 = 0.0f32
+    pub grab_id: fletch_physics3d.Body3DId = fletch_physics3d.Body3DId { id: 0u32, gen: 0u32 }
+    pub grab_dist: f32 = 10.0f32
+}
+
+pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
+    let world = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), MAX_BODIES, 4096u64)
+    let recs: Vec<BodyRec> = Vec.with_capacity(MAX_BODIES)
+    let insts: Vec<game_render.Scene3DInstance> = Vec.with_capacity(MAX_BODIES + 8u64)
+    let m = Model {
+        world: move world,
+        recs: move recs,
+        insts: move insts,
+        safe_area,
+    }
+    reset_pile(mut m)
+    m
+}
+
+fn spawn_body(
+    mut world: fletch_physics3d.PhysicsWorld3D,
+    mut dice: game_core.Dice,
+    k: u32,
+    pos: math.Vec3,
+    bounce: f32,
+) -> BodyRec {
+    let step = (dice.unit() * 4.0f32).floor()
+    let size = 0.30f32 + step * 0.07f32
+    let kind = k % 3u32
+    let rot = math.Quat.mul(
+        math.Quat.from_rotation_x(dice.spread(3.0f32)),
+        math.Quat.from_rotation_z(dice.spread(3.0f32)),
+    )
+    if kind == 0u32 {
+        let def = fletch_physics3d.Body3DDef.sphere(pos, size, 1.0f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.6f32
+        let id = world.spawn(def)
+        return BodyRec { id, shape: game_render.SHAPE_SPHERE, scale: math.Vec3.new(size, size, size), color_slot: k }
+    }
+    if kind == 1u32 {
+        let he = math.Vec3.new(size, size * 0.8f32, size * 0.9f32)
+        let def = fletch_physics3d.Body3DDef.box_dyn(pos, he, 1.2f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.65f32
+        let id = world.spawn(def)
+        return BodyRec { id, shape: game_render.SHAPE_BOX, scale: he, color_slot: k }
+    }
+    let rad = size * 0.8f32
+    let hh = size * 0.7f32
+    let def = fletch_physics3d.Body3DDef.capsule(pos, rad, hh, 1.1f32)
+    def.rot = rot
+    def.restitution = bounce
+    def.friction = 0.6f32
+    let id = world.spawn(def)
+    BodyRec { id, shape: game_render.SHAPE_CAPSULE, scale: math.Vec3.new(rad, hh, rad), color_slot: k }
+}
+
+fn is_dynamic_rec(recs: [BodyRec], id: fletch_physics3d.Body3DId) -> bool {
+    for r in recs {
+        if r.id == id { return true }
+    }
+    false
+}
+
+pub fn reset_pile(mut m: Model) {
+    m.hold = .None
+    m.world.clear()
+    m.recs.clear()
+    m.world.set_gravity(math.Vec3.new(0.0f32, -m.gravity, 0.0f32))
+    m.world.set_sleep_enabled(m.sleeping)
+    m.world.set_tgs_solver_enabled(true)
+
+    let floor_def = fletch_physics3d.Body3DDef.static_box(
+        math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        math.Vec3.new(FLOOR_HALF, 0.5f32, FLOOR_HALF),
+    )
+    floor_def.restitution = m.bounce
+    floor_def.friction = 0.75f32
+    let _ = m.world.spawn(floor_def)
+
+    m.dice.state = 0x9E37_79B9u32
+    let n = if m.target_bodies.to_u64() > MAX_BODIES - 16u64 {
+        (MAX_BODIES - 16u64).to_u32()
+    } else {
+        m.target_bodies
+    }
+    for k in 0u32..n {
+        let angle = k.to_f32() * 2.4f32
+        let radius = 0.6f32 + m.dice.unit() * 2.4f32
+        let px = angle.cos() * radius
+        let pz = angle.sin() * radius
+        let py = 2.0f32 + k.to_f32() * 0.16f32
+        let rec = spawn_body(mut m.world, mut m.dice, k, math.Vec3.new(px, py, pz), m.bounce)
+        m.recs.push(rec)
+    }
+    m.spawn_seq = n + 1u32
+}
+
+fn spawn_at_screen(mut m: Model, sx: f32, sy: f32) {
+    if m.recs.len() >= MAX_BODIES - 4u64 { return }
+    let ray = game_core.screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, sx, sy)
+    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let pt = if hit.hit {
+        hit.point.add(math.Vec3.new(0.0f32, 1.4f32, 0.0f32))
+    } else {
+        match game_core.ray_plane_y(ray, 3.0f32) {
+            .Some(p) => p
+            .None => math.Vec3.new(0.0f32, 5.0f32, 0.0f32)
+        }
+    }
+    let rec = spawn_body(mut m.world, mut m.dice, m.spawn_seq, pt, m.bounce)
+    m.spawn_seq += 1u32
+    m.recs.push(rec)
+}
+
+fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
+    let ray = game_core.screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, sx, sy)
+    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let center = if hit.hit {
+        hit.point
+    } else {
+        match game_core.ray_plane_y(ray, 0.5f32) {
+            .Some(p) => p
+            .None => math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        }
+    }
+    let radius = 9.0f32
+    m.world.wake_all()
+    for r in m.recs {
+        if m.world.position(r.id) is .Some(pos) {
+            let delta = pos.sub(center)
+            let dist = delta.length()
+            if dist < radius {
+                let falloff = 1.0f32 - (dist / radius)
+                let dir = if dist > 0.05f32 { delta.scale(1.0f32 / dist) } else { math.Vec3.Y }
+                let imp = dir.scale(16.0f32 * falloff).add(math.Vec3.new(0.0f32, 9.5f32 * falloff, 0.0f32))
+                m.world.apply_impulse(r.id, imp)
+            }
+        }
+    }
+}
+
+pub fn step_physics(mut m: Model, now_ns: u64) {
+    let steps = m.clock.advance(now_ns, m.paused)
+    for _ in 0u32..steps {
+        if m.hold is .Body && m.world.is_alive(m.grab_id) {
+            let ray = game_core.screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, m.last_x, m.last_y)
+            let target = ray.origin.add(ray.dir.scale(m.grab_dist))
+            let ty = if target.y < 0.45f32 { 0.45f32 } else { target.y }
+            if m.world.position(m.grab_id) is .Some(pos) {
+                let err = math.Vec3.new(target.x, ty, target.z).sub(pos)
+                m.world.wake_body(m.grab_id)
+                m.world.set_velocity(m.grab_id, err.scale(14.0f32))
+            }
+        }
+        let _ = m.world.step(m.clock.fixed_dt, 4u32)
+    }
+}
+
+pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
+    m.insts.clear()
+    m.insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -0.5f32, 0.0f32],
+        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [FLOOR_HALF, 0.5f32, FLOOR_HALF],
+        color_rgba: game_core.rgba_from_rgb(0x3a4455u32),
+    })
+
+    for rec in m.recs {
+        if m.world.position(rec.id) is .Some(pos) {
+            if m.world.rotation(rec.id) is .Some(rot) {
+                let rgb = match m.paint {
+                    .Palette => game_core.palette_rgb(rec.color_slot)
+                    .Speed => {
+                        let spd = match m.world.velocity(rec.id) {
+                            .Some(v) => v.length()
+                            .None => 0.0f32
+                        }
+                        game_core.heat_rgb(spd)
+                    }
+                    .Sleep => {
+                        if m.world.is_body_sleeping(rec.id) { 0x5b6475u32 } else { 0xffb454u32 }
+                    }
+                }
+                m.insts.push(game_render.Scene3DInstance {
+                    pos: [pos.x, pos.y, pos.z],
+                    shape: rec.shape,
+                    quat: [rot.x, rot.y, rot.z, rot.w],
+                    scale: [rec.scale.x, rec.scale.y, rec.scale.z],
+                    color_rgba: game_core.rgba_from_rgb(rgb),
+                })
+            }
+        }
+    }
+
+    let cam = game_render.build_camera(m.orbit, m.zoom, m.vp_w, m.vp_h)
+    game_render.Scene3D.set(cam, m.insts.view_of())
+}
+
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .TogglePause => { m.paused = !m.paused }
+        .Reset => { reset_pile(mut m) }
+        .ToggleMenu => { m.menu_open = !m.menu_open }
+        .SetTool(t) => { m.tool = t; m.hold = .None }
+        .SetPaint(p) => { m.paint = p }
+        .SetBodies(val) => {
+            let next = val.round().to_u32()
+            let clamped = if next < 20u32 { 20u32 } else if next > 200u32 { 200u32 } else { next }
+            if clamped != m.target_bodies {
+                m.target_bodies = clamped
+                reset_pile(mut m)
+            }
+        }
+        .SetGravity(g) => {
+            m.gravity = g
+            m.world.set_gravity(math.Vec3.new(0.0f32, -g, 0.0f32))
+            m.world.wake_all()
+        }
+        .SetBounce(b) => {
+            m.bounce = b
+            reset_pile(mut m)
+        }
+        .SetZoom(z) => { m.zoom = game_core.clamp_zoom(z) }
+        .ZoomDelta(factor) => { m.zoom = game_core.clamp_zoom(m.zoom * factor) }
+        .ToggleSleep => {
+            m.sleeping = !m.sleeping
+            m.world.set_sleep_enabled(m.sleeping)
+            if !m.sleeping { m.world.wake_all() }
+        }
+        .DropTen => {
+            m.world.wake_all()
+            for i in 0u32..10u32 {
+                if m.recs.len() >= MAX_BODIES - 4u64 { break }
+                let px = m.dice.spread(2.2f32)
+                let pz = m.dice.spread(2.2f32)
+                let py = 6.5f32 + i.to_f32() * 0.45f32
+                let rec = spawn_body(mut m.world, mut m.dice, m.spawn_seq, math.Vec3.new(px, py, pz), m.bounce)
+                m.spawn_seq += 1u32
+                m.recs.push(rec)
+            }
+        }
+        .PtrDown { x, y } => {
+            m.last_x = x
+            m.last_y = y
+            match m.tool {
+                .Grab => {
+                    let ray = game_core.screen_ray(m.orbit, m.zoom, m.vp_w, m.vp_h, x, y)
+                    let hit = m.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+                    if hit.hit && is_dynamic_rec(m.recs.view_of(), hit.body) {
+                        m.hold = .Body
+                        m.grab_id = hit.body
+                        m.grab_dist = hit.distance
+                        m.world.wake_body(hit.body)
+                    } else {
+                        m.hold = .Orbit
+                    }
+                }
+                .Spawn => {
+                    spawn_at_screen(mut m, x, y)
+                    m.hold = .Pour
+                }
+                .Blast => {
+                    blast_at_screen(mut m, x, y)
+                    m.hold = .Orbit
+                }
+            }
+        }
+        .PtrMove { x, y } => {
+            let dx = x - m.last_x
+            let dy = y - m.last_y
+            match m.hold {
+                .Orbit => {
+                    m.orbit.turn(dx, dy)
+                    m.last_x = x
+                    m.last_y = y
+                }
+                .Body => {
+                    m.last_x = x
+                    m.last_y = y
+                }
+                .Pour => {
+                    if dx * dx + dy * dy > 625.0f32 {
+                        spawn_at_screen(mut m, x, y)
+                        m.last_x = x
+                        m.last_y = y
+                    }
+                }
+                .None => {}
+            }
+        }
+        .PtrUp => { m.hold = .None }
+    }
+    move cmds
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let st = game_hud.styles(mut v)
+    let fps_i = m.clock.fps_smooth.round().to_u32()
+    let status = if m.paused { "Paused" } else { "${fps_i} fps" }
+    let subtitle = "${m.recs.len()} bodies · ${status}"
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
+        game_hud.top_bar(
+            mut v, st, "3D Pile", subtitle, m.paused, m.menu_open,
+            .TogglePause, .Reset, .ToggleMenu,
+        )
+
+        if m.menu_open {
+            v.col("tweaks", ui.Box { w: .Fill, gap: 10.0f32, style: st.panel }) { mut v =>
+                game_hud.slider_row(mut v, st, "row_bodies", "Bodies: ${m.target_bodies}",
+                    m.target_bodies.to_f32(), 20.0f32, 200.0f32, 10.0f32) { val => Msg.SetBodies(val) }
+                let g10 = (m.gravity * 10.0f32).round().to_u32()
+                game_hud.slider_row(mut v, st, "row_grav", "Gravity: ${g10 / 10u32}.${g10 % 10u32}",
+                    m.gravity, 0.0f32, 25.0f32, 0.5f32) { val => Msg.SetGravity(val) }
+                let b_pct = (m.bounce * 100.0f32).round().to_u32()
+                game_hud.slider_row(mut v, st, "row_bounce", "Bounce: ${b_pct}%",
+                    m.bounce, 0.0f32, 0.95f32, 0.05f32) { val => Msg.SetBounce(val) }
+                let z_pct = (m.zoom * 100.0f32).round().to_u32()
+                game_hud.slider_row(mut v, st, "row_zoom", "Zoom: ${z_pct}%",
+                    m.zoom, 0.5f32, 2.0f32, 0.05f32) { val => Msg.SetZoom(val) }
+                let paints: [str; 3] = ["Palette", "Speed", "Sleep"]
+                game_hud.segment_row(mut v, st, "row_paint", "Paint", paints, m.paint.to_index()) { i =>
+                    Msg.SetPaint(game_core.PaintMode.from_index(i))
+                }
+                game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.sleeping, .ToggleSleep)
+            }
+        }
+
+        v.spacer("viewport", .Fill, .Fill)
+        v.on_input { move ev =>
+            let sx = ev.rect.x + ev.x
+            let sy = ev.rect.y + ev.y
+            match ev.kind {
+                .Down { .. } => ui.Reply.Send(Msg.PtrDown { x: sx, y: sy })
+                .Move => ui.Reply.Send(Msg.PtrMove { x: sx, y: sy })
+                .Up { .. } => ui.Reply.Send(Msg.PtrUp)
+                .Cancel => ui.Reply.Send(Msg.PtrUp)
+                .Wheel { dy, .. } => {
+                    let f = if dy < 0.0f32 { 1.08f32 } else { 0.92f32 }
+                    ui.Reply.Send(Msg.ZoomDelta(f))
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+
+        let tools: [str; 3] = ["Grab", "Spawn", "Blast"]
+        game_hud.tool_dock(mut v, st, tools, m.tool.to_index(), "+10", { i =>
+            Msg.SetTool(game_core.GameTool.from_index(i))
+        }, .DropTen)
+    }
+}

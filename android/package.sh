@@ -27,7 +27,7 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/lib/$abi"
 
-blood build pile3d.main --release --emit cdylib --target android-arm64 -o "$work/libpile3d.so"
+blood build pile3d_android.main --release --emit cdylib --target android-arm64 -o "$work/libpile3d.so"
 "$llvm/llvm-strip" -o "$work/lib/$abi/libpile3d.so" "$work/libpile3d.so"
 
 "$tools/aapt2" compile --dir android/res -o "$work/resources.zip"

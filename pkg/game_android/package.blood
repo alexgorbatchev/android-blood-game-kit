@@ -1,8 +1,7 @@
 Package {
-    name: "pile3d"
-    entry: "pile3d.main"
+    name: "game_android"
+    version: "0.1.0"
     deps: [
-        Dep { name: "math", source: .Blood },
         Dep {
             name: "ui"
             source: .Blood
@@ -11,18 +10,15 @@ Package {
         },
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
-        Dep { name: "fletch_physics3d" },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_hud" },
     ]
     ffi: Ffi {
         symbols: [
-            "blood_android_open",
-            "blood_android_close",
-            "blood_android_event",
-            "blood_android_snapshot",
-            "pile3d_scene_set",
-            "pile3d_scene_clear",
-            "pile3d_top_inset_dp",
-            "pile3d_bottom_inset_dp",
+            "game_render_set",
+            "game_render_clear",
+            "game_host_top_inset_dp",
+            "game_host_bottom_inset_dp",
         ]
         common: Link {
             c_sources: [
