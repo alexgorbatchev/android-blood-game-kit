@@ -1,0 +1,158 @@
+namespace game_core
+
+test "ease_eval clamps inputs and hits exact endpoints for all curves" {
+    let curves = [
+        Ease.Linear,
+        Ease.QuadIn,
+        Ease.QuadOut,
+        Ease.QuadInOut,
+        Ease.CubicOut,
+        Ease.BackOut,
+        Ease.BounceOut,
+        Ease.ElasticOut,
+    ]
+    for e in curves {
+        assert ease_eval(e, -1.5f32) == 0.0f32
+        assert ease_eval(e, 0.0f32) == 0.0f32
+        assert ease_eval(e, 1.0f32) == 1.0f32
+        assert ease_eval(e, 2.5f32) == 1.0f32
+    }
+}
+
+test "ease_eval matches characteristic curve shapes and overshoots" {
+    // Linear is identity.
+    assert (ease_eval(.Linear, 0.25f32) - 0.25f32).abs() < 1e-6f32
+    assert (ease_eval(.Linear, 0.75f32) - 0.75f32).abs() < 1e-6f32
+
+    // QuadIn starts slow (below linear), QuadOut starts fast (above linear).
+    assert (ease_eval(.QuadIn, 0.5f32) - 0.25f32).abs() < 1e-6f32
+    assert (ease_eval(.QuadOut, 0.5f32) - 0.75f32).abs() < 1e-6f32
+
+    // QuadInOut is symmetric around 0.5.
+    assert (ease_eval(.QuadInOut, 0.5f32) - 0.5f32).abs() < 1e-6f32
+    assert (ease_eval(.QuadInOut, 0.25f32) + ease_eval(.QuadInOut, 0.75f32) - 1.0f32).abs() < 1e-6f32
+
+    // CubicOut at 0.5 is 1 - 0.125 = 0.875.
+    assert (ease_eval(.CubicOut, 0.5f32) - 0.875f32).abs() < 1e-6f32
+
+    // BackOut overshoots above 1.0 before settling at 1.0.
+    assert ease_eval(.BackOut, 0.6f32) > 1.05f32
+
+    // BounceOut stays in [0, 1] and rebounds after first impact at 1/2.75.
+    let b_impact = ease_eval(.BounceOut, 1.0f32 / 2.75f32)
+    let b_mid = ease_eval(.BounceOut, 1.5f32 / 2.75f32)
+    assert (b_impact - 1.0f32).abs() < 1e-4f32
+    assert (b_mid - 0.75f32).abs() < 1e-5f32
+
+    // ElasticOut overshoots above 1.0 early and oscillates toward 1.0.
+    assert ease_eval(.ElasticOut, 0.15f32) > 1.2f32
+    assert (ease_eval(.ElasticOut, 0.9f32) - 1.0f32).abs() < 0.01f32
+}
+
+test "tween one-shot advances, completes, and resets cleanly" {
+    let tw = Tween.new(10.0f32, 30.0f32, 0.5f32, .Linear)
+    assert tw.active
+    assert !tw.is_done()
+    assert (tw.value() - 10.0f32).abs() < 1e-5f32
+
+    // Non-positive dt does not advance elapsed time.
+    let v0 = tw.step(0.0f32)
+    assert (v0 - 10.0f32).abs() < 1e-5f32
+    let vneg = tw.step(-0.1f32)
+    assert (vneg - 10.0f32).abs() < 1e-5f32
+
+    // Halfway through linear tween => 20.0.
+    let v_mid = tw.step(0.25f32)
+    assert (v_mid - 20.0f32).abs() < 1e-4f32
+    assert !tw.is_done()
+
+    // Stepping past duration finishes at exact target.
+    let v_end = tw.step(0.5f32)
+    assert (v_end - 30.0f32).abs() < 1e-5f32
+    assert tw.is_done()
+    assert !tw.active
+
+    // Further steps while done hold at target.
+    assert (tw.step(0.2f32) - 30.0f32).abs() < 1e-5f32
+
+    // Reset restarts cleanly from `from`.
+    tw.reset()
+    assert tw.active
+    assert !tw.is_done()
+    assert (tw.value() - 10.0f32).abs() < 1e-5f32
+    assert (tw.step(0.1f32) - 14.0f32).abs() < 1e-4f32
+
+    // Descending tween and zero-duration tween behave cleanly.
+    let desc = Tween.new(50.0f32, 10.0f32, 0.4f32, .Linear)
+    assert (desc.step(0.2f32) - 30.0f32).abs() < 1e-4f32
+    assert (desc.step(0.2f32) - 10.0f32).abs() < 1e-4f32
+    assert desc.is_done()
+
+    let instant = Tween.new(0.0f32, 5.0f32, 0.0f32, .CubicOut)
+    assert (instant.step(0.016f32) - 5.0f32).abs() < 1e-5f32
+    assert instant.is_done()
+}
+
+test "tween supports yoyo one-shot, looping, and yoyo looping" {
+    // Yoyo one-shot: goes 0 -> 100 over 0.4s, then 100 -> 0 over next 0.4s, then stops.
+    let yoyo = Tween.new(0.0f32, 100.0f32, 0.4f32, .Linear)
+    yoyo.yoyo = true
+    assert (yoyo.step(0.2f32) - 50.0f32).abs() < 1e-4f32
+    assert (yoyo.step(0.2f32) - 100.0f32).abs() < 1e-4f32
+    assert !yoyo.is_done()
+    assert (yoyo.step(0.2f32) - 50.0f32).abs() < 1e-4f32
+    assert (yoyo.step(0.25f32) - 0.0f32).abs() < 1e-4f32
+    assert yoyo.is_done()
+
+    // Forward looping wraps cleanly and never marks done.
+    let lp = Tween.new(0.0f32, 10.0f32, 1.0f32, .Linear)
+    lp.looping = true
+    assert (lp.step(1.25f32) - 2.5f32).abs() < 1e-4f32
+    assert !lp.is_done()
+    assert (lp.step(1.0f32) - 2.5f32).abs() < 1e-4f32
+
+    // Yoyo + looping cycles smoothly across multiple periods.
+    let ylp = Tween.new(0.0f32, 10.0f32, 1.0f32, .Linear)
+    ylp.yoyo = true
+    ylp.looping = true
+    assert (ylp.step(1.5f32) - 5.0f32).abs() < 1e-4f32
+    assert (ylp.step(1.0f32) - 5.0f32).abs() < 1e-4f32
+    assert !ylp.is_done()
+}
+
+test "spring converges critically damped without overshoot and stays stable for any dt" {
+    let s = SpringF32.new(0.0f32, 10.0f32)
+    s.set_target(100.0f32)
+
+    // Step in small increments: monotonic approach with zero overshoot.
+    let prev = s.value
+    for _ in 0u32..120u32 {
+        let cur = s.step(0.016666668f32)
+        assert cur >= prev - 1e-4f32
+        assert cur <= 100.001f32
+        prev = cur
+    }
+    assert (s.value - 100.0f32).abs() < 0.01f32
+
+    // Exact analytical property: 10 steps of 0.05s matches 1 step of 0.5s.
+    let a = SpringF32.new(0.0f32, 8.0f32)
+    let b = SpringF32.new(0.0f32, 8.0f32)
+    a.set_target(50.0f32)
+    b.set_target(50.0f32)
+    for _ in 0u32..10u32 {
+        let _ = a.step(0.05f32)
+    }
+    let _ = b.step(0.5f32)
+    assert (a.value - b.value).abs() < 1e-3f32
+    assert (a.velocity - b.velocity).abs() < 1e-3f32
+
+    // Huge dt and non-positive dt never produce NaN or explode.
+    let huge = SpringF32.new(-25.0f32, 12.0f32)
+    huge.set_target(42.0f32)
+    assert (huge.step(0.0f32) - -25.0f32).abs() < 1e-5f32
+    assert (huge.step(-5.0f32) - -25.0f32).abs() < 1e-5f32
+    let settled = huge.step(1_000_000.0f32)
+    assert settled.is_finite()
+    assert (settled - 42.0f32).abs() < 1e-5f32
+    assert huge.velocity == 0.0f32
+}

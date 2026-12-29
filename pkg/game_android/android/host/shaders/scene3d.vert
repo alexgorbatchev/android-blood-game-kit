@@ -5,6 +5,8 @@ layout(set = 0, binding = 0) uniform FrameUbo {
     mat4 light_vp;
     vec4 eye_and_flags;   // xyz = eye pos, w = uintBitsToFloat(flags: bits 0..1 rot, bit 2 encoded, bit 3 shadows_enabled)
     vec4 light_dir_amb;   // xyz = normalized key light dir, w = ambient strength
+    vec4 point_pos_radius[4];
+    vec4 point_col_int[4];
 } ubo;
 
 // Per-vertex (binding 0)
@@ -17,10 +19,11 @@ layout(location = 3) in vec4 in_inst_pos_shape;  // xyz = pos, w = uintBitsToFlo
 layout(location = 4) in vec4 in_inst_quat;       // xyzw unit quaternion
 layout(location = 5) in vec4 in_inst_scale_col;  // xyz = scale, w = uintBitsToFloat(rgba8)
 layout(location = 6) in vec4 in_inst_mat;        // x=roughness, y=metallic, z=emissive, w=uv_scale
+layout(location = 7) in vec4 in_inst_uv_rect;    // x=u0, y=v0, z=du, w=dv
 
 layout(location = 0) out vec3 v_world_pos;
 layout(location = 1) out vec3 v_world_normal;
-layout(location = 2) out vec3 v_base_color;
+layout(location = 2) out vec4 v_base_color;
 layout(location = 3) out vec2 v_uv;
 layout(location = 4) out vec4 v_mat;
 layout(location = 5) out vec4 v_light_clip;
@@ -62,7 +65,11 @@ void main() {
     v_world_pos = world_pos;
     v_world_normal = world_nrm;
     float uv_scale = in_inst_mat.w > 0.0 ? in_inst_mat.w : 1.0;
-    v_uv = in_uv * uv_scale;
+    if (in_inst_uv_rect.z > 0.0 && in_inst_uv_rect.w > 0.0) {
+        v_uv = in_inst_uv_rect.xy + in_uv * in_inst_uv_rect.zw;
+    } else {
+        v_uv = in_uv * uv_scale;
+    }
     v_mat = in_inst_mat;
 
     uint rgba = floatBitsToUint(in_inst_scale_col.w);
@@ -71,7 +78,8 @@ void main() {
         float((rgba >> 16u) & 0xFFu),
         float((rgba >> 8u) & 0xFFu)
     ) / 255.0;
-    v_base_color = srgb_to_linear(srgb);
+    float alpha = float(rgba & 0xFFu) / 255.0;
+    v_base_color = vec4(srgb_to_linear(srgb), alpha);
 
     uint pc_flags = floatBitsToUint(ubo.eye_and_flags.w);
     v_flags = (pc_flags & 0xFFu) | (shape_flags & 0xFFFFFF00u);

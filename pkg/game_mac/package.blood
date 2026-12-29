@@ -20,6 +20,7 @@ Package {
             "game_render_upload_mesh",
             "game_render_free_mesh",
             "game_render_upload_texture",
+            "game_render_set_lights",
             "game_host_top_inset_dp",
             "game_host_bottom_inset_dp",
             "game_host_left_inset_dp",
@@ -47,6 +48,13 @@ Package {
             "game_host_set_back_intercept",
             "game_host_poll_back_pressed",
             "game_host_has_audio_focus",
+            "game_host_poll_touches",
+            "game_host_poll_lifecycle",
+            "game_host_crash_log_size",
+            "game_host_crash_log_read",
+            "game_host_crash_log_write",
+            "game_host_crash_log_clear",
+            "game_host_set_sim_tilt",
         ]
         macos: Link {
             c_sources: [

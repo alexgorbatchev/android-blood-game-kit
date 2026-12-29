@@ -1,0 +1,521 @@
+namespace game_core
+
+/// 2D uniform grid tilemap with solid collision resolution and DDA raycasting.
+pub struct TileMap {
+    pub width: u32
+    pub height: u32
+    pub tile_size: f32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub tiles: Vec<u8>
+}
+
+pub fn TileMap.new(w: u32, h: u32, tile_size: f32, origin_x: f32, origin_y: f32) -> TileMap {
+    let ts = if tile_size > 1e-4f32 { tile_size } else { 1.0f32 }
+    let total = w.to_u64() * h.to_u64()
+    let tiles: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        tiles.push(0u8)
+    }
+    TileMap {
+        width: w,
+        height: h,
+        tile_size: ts,
+        origin_x,
+        origin_y,
+        tiles,
+    }
+}
+
+priv fn tilemap_size(m: TileMap) -> f32 {
+    if m.tile_size > 1e-4f32 { m.tile_size } else { 1.0f32 }
+}
+
+pub fn TileMap.set(mut m: TileMap, tx: u32, ty: u32, val: u8) {
+    if tx >= m.width || ty >= m.height { return }
+    let idx = ty.to_u64() * m.width.to_u64() + tx.to_u64()
+    if idx < m.tiles.len() {
+        m.tiles[idx] = val
+    }
+}
+
+pub fn TileMap.get(m: TileMap, tx: u32, ty: u32) -> u8 {
+    if tx >= m.width || ty >= m.height { return 0u8 }
+    let idx = ty.to_u64() * m.width.to_u64() + tx.to_u64()
+    if idx < m.tiles.len() { m.tiles[idx] } else { 0u8 }
+}
+
+pub fn TileMap.is_solid(m: TileMap, tx: i32, ty: i32) -> bool {
+    if tx < 0i32 || ty < 0i32 { return false }
+    m.get(tx.to_u32(), ty.to_u32()) != 0u8
+}
+
+priv fn tilemap_is_solid_i64(m: TileMap, tx: i64, ty: i64) -> bool {
+    if tx < 0i64 || ty < 0i64 { return false }
+    if tx >= m.width.to_i64() || ty >= m.height.to_i64() { return false }
+    m.get(tx.to_u32(), ty.to_u32()) != 0u8
+}
+
+pub fn TileMap.world_to_tile(m: TileMap, wx: f32, wy: f32) -> (i32, i32) {
+    let ts = tilemap_size(m)
+    let tx = ((wx - m.origin_x) / ts).floor().to_i32()
+    let ty = ((wy - m.origin_y) / ts).floor().to_i32()
+    (tx, ty)
+}
+
+pub fn TileMap.tile_center(m: TileMap, tx: u32, ty: u32) -> math.Vec2 {
+    let ts = tilemap_size(m)
+    let cx = m.origin_x + (tx.to_f32() + 0.5f32) * ts
+    let cy = m.origin_y + (ty.to_f32() + 0.5f32) * ts
+    math.Vec2.new(cx, cy)
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Pushes a circle cleanly out of overlapping solid tiles.
+/// Resolves deepest overlaps first to avoid ghost-edge snagging along seams.
+pub fn TileMap.resolve_circle(m: TileMap, pos: math.Vec2, radius: f32) -> (math.Vec2, bool) {
+    if m.width == 0u32 || m.height == 0u32 || radius <= 0.0f32 {
+        return (pos, false)
+    }
+    let ts = tilemap_size(m)
+    let w_i64 = m.width.to_i64()
+    let h_i64 = m.height.to_i64()
+    let cur = pos
+    let hit = false
+    let r_sq = radius * radius
+
+    for _ in 0u32..8u32 {
+        let min_tx_f = ((cur.x - radius - m.origin_x) / ts).floor()
+        let max_tx_f = ((cur.x + radius - m.origin_x) / ts).floor()
+        let min_ty_f = ((cur.y - radius - m.origin_y) / ts).floor()
+        let max_ty_f = ((cur.y + radius - m.origin_y) / ts).floor()
+
+        if max_tx_f < 0.0f32 || max_ty_f < 0.0f32 { break }
+        if min_tx_f >= m.width.to_f32() || min_ty_f >= m.height.to_f32() { break }
+
+        let min_tx = clamp_i64(min_tx_f.to_i64(), 0i64, w_i64 - 1i64)
+        let max_tx = clamp_i64(max_tx_f.to_i64(), 0i64, w_i64 - 1i64)
+        let min_ty = clamp_i64(min_ty_f.to_i64(), 0i64, h_i64 - 1i64)
+        let max_ty = clamp_i64(max_ty_f.to_i64(), 0i64, h_i64 - 1i64)
+
+        let best_pen = 0.0f32
+        let best_nx = 0.0f32
+        let best_ny = 0.0f32
+
+        let ty = min_ty
+        while ty <= max_ty {
+            let tx = min_tx
+            while tx <= max_tx {
+                if tilemap_is_solid_i64(m, tx, ty) {
+                    let min_x = m.origin_x + tx.to_f32() * ts
+                    let max_x = min_x + ts
+                    let min_y = m.origin_y + ty.to_f32() * ts
+                    let max_y = min_y + ts
+
+                    let cx = clamp_f32(cur.x, min_x, max_x)
+                    let cy = clamp_f32(cur.y, min_y, max_y)
+                    let dx = cur.x - cx
+                    let dy = cur.y - cy
+                    let dist_sq = dx * dx + dy * dy
+
+                    if dist_sq < r_sq {
+                        let pen = 0.0f32
+                        let nx = 0.0f32
+                        let ny = 0.0f32
+                        if dist_sq > 1e-12f32 {
+                            let dist = math.Vec2.new(dx, dy).length()
+                            pen = radius - dist
+                            nx = dx / dist
+                            ny = dy / dist
+                        } else {
+                            // Circle center is inside the solid tile; push out via nearest open face.
+                            let d_left = cur.x - min_x
+                            let d_right = max_x - cur.x
+                            let d_down = cur.y - min_y
+                            let d_up = max_y - cur.y
+
+                            let open_left = !tilemap_is_solid_i64(m, tx - 1i64, ty)
+                            let open_right = !tilemap_is_solid_i64(m, tx + 1i64, ty)
+                            let open_down = !tilemap_is_solid_i64(m, tx, ty - 1i64)
+                            let open_up = !tilemap_is_solid_i64(m, tx, ty + 1i64)
+                            let any_open = open_left || open_right || open_down || open_up
+
+                            let min_d = 1e30f32
+                            if (!any_open || open_left) && d_left < min_d {
+                                min_d = d_left
+                                nx = -1.0f32
+                                ny = 0.0f32
+                            }
+                            if (!any_open || open_right) && d_right < min_d {
+                                min_d = d_right
+                                nx = 1.0f32
+                                ny = 0.0f32
+                            }
+                            if (!any_open || open_down) && d_down < min_d {
+                                min_d = d_down
+                                nx = 0.0f32
+                                ny = -1.0f32
+                            }
+                            if (!any_open || open_up) && d_up < min_d {
+                                min_d = d_up
+                                nx = 0.0f32
+                                ny = 1.0f32
+                            }
+                            pen = radius + min_d
+                        }
+
+                        if pen > best_pen {
+                            best_pen = pen
+                            best_nx = nx
+                            best_ny = ny
+                        }
+                    }
+                }
+                tx += 1i64
+            }
+            ty += 1i64
+        }
+
+        if best_pen <= 1e-6f32 { break }
+        cur = math.Vec2.new(cur.x + best_nx * best_pen, cur.y + best_ny * best_pen)
+        hit = true
+    }
+
+    (cur, hit)
+}
+
+/// Amanatides & Woo 2D grid DDA raycast returning the first solid tile hit point.
+pub fn TileMap.raycast(m: TileMap, origin: math.Vec2, dir: math.Vec2, max_dist: f32) -> Option<math.Vec2> {
+    if m.width == 0u32 || m.height == 0u32 || max_dist.is_nan() || max_dist < 0.0f32 {
+        return .None
+    }
+    let ts = tilemap_size(m)
+    let len = dir.length()
+    if len <= 1e-7f32 {
+        let (tx, ty) = m.world_to_tile(origin.x, origin.y)
+        return if m.is_solid(tx, ty) { .Some(origin) } else { .None }
+    }
+    let nd = dir.scale(1.0f32 / len)
+    let ox = (origin.x - m.origin_x) / ts
+    let oy = (origin.y - m.origin_y) / ts
+    let max_t = max_dist / ts
+    let w_f = m.width.to_f32()
+    let h_f = m.height.to_f32()
+    let w_i64 = m.width.to_i64()
+    let h_i64 = m.height.to_i64()
+
+    // Intersect ray with tilemap AABB [0, w_f] x [0, h_f] in tile units.
+    let tx0 = -1e30f32
+    let tx1 = 1e30f32
+    if nd.x.abs() < 1e-8f32 {
+        if ox < 0.0f32 || ox >= w_f { return .None }
+    } else {
+        let a = (0.0f32 - ox) / nd.x
+        let b = (w_f - ox) / nd.x
+        tx0 = if a < b { a } else { b }
+        tx1 = if a < b { b } else { a }
+    }
+
+    let ty0 = -1e30f32
+    let ty1 = 1e30f32
+    if nd.y.abs() < 1e-8f32 {
+        if oy < 0.0f32 || oy >= h_f { return .None }
+    } else {
+        let a = (0.0f32 - oy) / nd.y
+        let b = (h_f - oy) / nd.y
+        ty0 = if a < b { a } else { b }
+        ty1 = if a < b { b } else { a }
+    }
+
+    let enter_ab = if tx0 > ty0 { tx0 } else { ty0 }
+    let t_min = if enter_ab > 0.0f32 { enter_ab } else { 0.0f32 }
+    let exit_ab = if tx1 < ty1 { tx1 } else { ty1 }
+    let t_max = if exit_ab < max_t { exit_ab } else { max_t }
+    if t_min > t_max { return .None }
+
+    let px = ox + nd.x * t_min
+    let py = oy + nd.y * t_min
+
+    let cx = if t_min > 0.0f32 {
+        let raw_x = if nd.x < 0.0f32 && (px - px.floor()).abs() < 1e-5f32 {
+            px.floor().to_i64() - 1i64
+        } else {
+            px.floor().to_i64()
+        }
+        clamp_i64(raw_x, 0i64, w_i64 - 1i64)
+    } else {
+        clamp_i64(px.floor().to_i64(), 0i64, w_i64 - 1i64)
+    }
+
+    let cy = if t_min > 0.0f32 {
+        let raw_y = if nd.y < 0.0f32 && (py - py.floor()).abs() < 1e-5f32 {
+            py.floor().to_i64() - 1i64
+        } else {
+            py.floor().to_i64()
+        }
+        clamp_i64(raw_y, 0i64, h_i64 - 1i64)
+    } else {
+        clamp_i64(py.floor().to_i64(), 0i64, h_i64 - 1i64)
+    }
+
+    if tilemap_is_solid_i64(m, cx, cy) {
+        return .Some(origin.add(nd.scale(t_min * ts)))
+    }
+
+    let step_x: i64 = if nd.x > 1e-8f32 { 1i64 } else if nd.x < -1e-8f32 { -1i64 } else { 0i64 }
+    let step_y: i64 = if nd.y > 1e-8f32 { 1i64 } else if nd.y < -1e-8f32 { -1i64 } else { 0i64 }
+    let t_delta_x = if step_x != 0i64 { (1.0f32 / nd.x).abs() } else { 1e30f32 }
+    let t_delta_y = if step_y != 0i64 { (1.0f32 / nd.y).abs() } else { 1e30f32 }
+
+    let t_max_x = if step_x > 0i64 {
+        t_min + ((cx + 1i64).to_f32() - px) / nd.x
+    } else if step_x < 0i64 {
+        t_min + (cx.to_f32() - px) / nd.x
+    } else {
+        1e30f32
+    }
+
+    let t_max_y = if step_y > 0i64 {
+        t_min + ((cy + 1i64).to_f32() - py) / nd.y
+    } else if step_y < 0i64 {
+        t_min + (cy.to_f32() - py) / nd.y
+    } else {
+        1e30f32
+    }
+
+    let max_steps = m.width.to_u64() + m.height.to_u64() + 4u64
+    for _ in 0u64..max_steps {
+        let t_hit = 0.0f32
+        if t_max_x < t_max_y {
+            if t_max_x > t_max { return .None }
+            t_hit = t_max_x
+            cx += step_x
+            t_max_x = t_max_x + t_delta_x
+        } else {
+            if t_max_y > t_max { return .None }
+            t_hit = t_max_y
+            cy += step_y
+            t_max_y = t_max_y + t_delta_y
+        }
+        if cx < 0i64 || cy < 0i64 || cx >= w_i64 || cy >= h_i64 {
+            return .None
+        }
+        if tilemap_is_solid_i64(m, cx, cy) {
+            return .Some(origin.add(nd.scale(t_hit * ts)))
+        }
+    }
+    .None
+}
+
+/// 2D circle rigid body with restitution, exponential drag, and mass.
+/// A body with `mass <= 0.0` acts as a static (immovable) collider.
+@derive(Copy)
+pub struct Body2D {
+    pub pos: math.Vec2 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    pub vel: math.Vec2 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    pub radius: f32 = 0.5f32
+    pub restitution: f32 = 0.4f32
+    pub drag: f32 = 2.0f32
+    pub mass: f32 = 1.0f32
+    pub solid: bool = true
+    pub active: bool = true
+}
+
+/// Lightweight 2D circle physics world with optional axis-aligned bounds and tilemap collisions.
+pub struct World2D {
+    pub bodies: Vec<Body2D>
+    pub gravity: math.Vec2
+    pub bounds_min: math.Vec2
+    pub bounds_max: math.Vec2
+    pub has_bounds: bool
+}
+
+pub fn World2D.new(gravity: math.Vec2) -> World2D {
+    World2D {
+        bodies: Vec.new(),
+        gravity,
+        bounds_min: math.Vec2.ZERO,
+        bounds_max: math.Vec2.ZERO,
+        has_bounds: false,
+    }
+}
+
+pub fn World2D.set_bounds(mut w: World2D, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+    let x0 = if min_x <= max_x { min_x } else { max_x }
+    let x1 = if min_x <= max_x { max_x } else { min_x }
+    let y0 = if min_y <= max_y { min_y } else { max_y }
+    let y1 = if min_y <= max_y { max_y } else { min_y }
+    w.bounds_min = math.Vec2.new(x0, y0)
+    w.bounds_max = math.Vec2.new(x1, y1)
+    w.has_bounds = true
+}
+
+pub fn World2D.spawn(mut w: World2D, body: Body2D) -> u64 {
+    let idx = w.bodies.len()
+    w.bodies.push(body)
+    idx
+}
+
+pub fn World2D.apply_impulse(mut w: World2D, idx: u64, imp: math.Vec2) {
+    if idx >= w.bodies.len() { return }
+    let b = w.bodies[idx]
+    if !b.active || b.mass <= 0.0f32 { return }
+    b.vel = b.vel.add(imp.scale(1.0f32 / b.mass))
+    w.bodies[idx] = b
+}
+
+priv fn world2d_integrate(mut w: World2D, dt: f32) {
+    let n = w.bodies.len()
+    for i in 0u64..n {
+        let b = w.bodies[i]
+        if !b.active || b.mass <= 0.0f32 { continue }
+        let v_grav = b.vel.add(w.gravity.scale(dt))
+        let v_next = if b.drag > 0.0f32 {
+            v_grav.scale((-b.drag * dt).exp())
+        } else {
+            v_grav
+        }
+        b.vel = v_next
+        b.pos = b.pos.add(v_next.scale(dt))
+        w.bodies[i] = b
+    }
+}
+
+priv fn world2d_resolve_circles(mut w: World2D) {
+    let n = w.bodies.len()
+    if n < 2u64 { return }
+    for i in 0u64..n {
+        let j = i + 1u64
+        while j < n {
+            let a = w.bodies[i]
+            let b = w.bodies[j]
+            if a.active && b.active && a.solid && b.solid {
+                let inv_a = if a.mass > 0.0f32 { 1.0f32 / a.mass } else { 0.0f32 }
+                let inv_b = if b.mass > 0.0f32 { 1.0f32 / b.mass } else { 0.0f32 }
+                let inv_sum = inv_a + inv_b
+                if inv_sum > 0.0f32 {
+                    let ra = if a.radius > 0.0f32 { a.radius } else { 0.0f32 }
+                    let rb = if b.radius > 0.0f32 { b.radius } else { 0.0f32 }
+                    let min_dist = ra + rb
+                    let delta = b.pos.sub(a.pos)
+                    let dist_sq = delta.length_sq()
+                    if dist_sq < min_dist * min_dist {
+                        let normal = math.Vec2.X
+                        let pen = min_dist
+                        if dist_sq > 1e-12f32 {
+                            let dist = delta.length()
+                            normal = delta.scale(1.0f32 / dist)
+                            pen = min_dist - dist
+                        }
+
+                        let corr = normal.scale(pen / inv_sum)
+                        a.pos = a.pos.sub(corr.scale(inv_a))
+                        b.pos = b.pos.add(corr.scale(inv_b))
+
+                        let rv = b.vel.sub(a.vel)
+                        let vel_n = rv.dot(normal)
+                        if vel_n < 0.0f32 {
+                            let ea = clamp_f32(a.restitution, 0.0f32, 1.0f32)
+                            let eb = clamp_f32(b.restitution, 0.0f32, 1.0f32)
+                            let e = (ea + eb) * 0.5f32
+                            let j_imp = -(1.0f32 + e) * vel_n / inv_sum
+                            let imp = normal.scale(j_imp)
+                            a.vel = a.vel.sub(imp.scale(inv_a))
+                            b.vel = b.vel.add(imp.scale(inv_b))
+                        }
+
+                        w.bodies[i] = a
+                        w.bodies[j] = b
+                    }
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn world2d_resolve_bounds(mut w: World2D) {
+    if !w.has_bounds { return }
+    let n = w.bodies.len()
+    for i in 0u64..n {
+        let b = w.bodies[i]
+        if !b.active || !b.solid || b.mass <= 0.0f32 { continue }
+        let r = if b.radius > 0.0f32 { b.radius } else { 0.0f32 }
+        let e = clamp_f32(b.restitution, 0.0f32, 1.0f32)
+
+        let min_x = w.bounds_min.x + r
+        let max_x = w.bounds_max.x - r
+        if min_x > max_x {
+            b.pos.x = (w.bounds_min.x + w.bounds_max.x) * 0.5f32
+            b.vel.x = 0.0f32
+        } else if b.pos.x < min_x {
+            b.pos.x = min_x
+            if b.vel.x < 0.0f32 { b.vel.x = -b.vel.x * e }
+        } else if b.pos.x > max_x {
+            b.pos.x = max_x
+            if b.vel.x > 0.0f32 { b.vel.x = -b.vel.x * e }
+        }
+
+        let min_y = w.bounds_min.y + r
+        let max_y = w.bounds_max.y - r
+        if min_y > max_y {
+            b.pos.y = (w.bounds_min.y + w.bounds_max.y) * 0.5f32
+            b.vel.y = 0.0f32
+        } else if b.pos.y < min_y {
+            b.pos.y = min_y
+            if b.vel.y < 0.0f32 { b.vel.y = -b.vel.y * e }
+        } else if b.pos.y > max_y {
+            b.pos.y = max_y
+            if b.vel.y > 0.0f32 { b.vel.y = -b.vel.y * e }
+        }
+
+        w.bodies[i] = b
+    }
+}
+
+priv fn world2d_resolve_tiles(mut w: World2D, tiles: TileMap) {
+    let n = w.bodies.len()
+    for i in 0u64..n {
+        let b = w.bodies[i]
+        if !b.active || !b.solid || b.mass <= 0.0f32 { continue }
+        let old_pos = b.pos
+        let (new_pos, hit) = tiles.resolve_circle(old_pos, b.radius)
+        if hit {
+            let push = new_pos.sub(old_pos)
+            b.pos = new_pos
+            if push.length_sq() > 1e-12f32 {
+                let normal = push.normalize_or_zero()
+                let vn = b.vel.dot(normal)
+                if vn < 0.0f32 {
+                    let e = clamp_f32(b.restitution, 0.0f32, 1.0f32)
+                    b.vel = b.vel.sub(normal.scale((1.0f32 + e) * vn))
+                }
+            }
+            w.bodies[i] = b
+        }
+    }
+}
+
+/// Integrates bodies and resolves circle-circle and world-bounds collisions.
+pub fn World2D.step(mut w: World2D, dt: f32) {
+    if dt.is_nan() || dt <= 0.0f32 { return }
+    world2d_integrate(mut w, dt)
+    world2d_resolve_circles(mut w)
+    world2d_resolve_bounds(mut w)
+}
+
+/// Integrates bodies and resolves circle-circle, tilemap, and world-bounds collisions.
+pub fn World2D.step_with_tiles(mut w: World2D, dt: f32, tiles: TileMap) {
+    if dt.is_nan() || dt <= 0.0f32 { return }
+    world2d_integrate(mut w, dt)
+    world2d_resolve_circles(mut w)
+    world2d_resolve_tiles(mut w, tiles)
+    world2d_resolve_bounds(mut w)
+}

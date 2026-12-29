@@ -1,0 +1,102 @@
+namespace game_hud
+
+pub const COMPACT_MAX_WIDTH: f32 = 600.0f32
+pub const MEDIUM_MAX_WIDTH: f32 = 840.0f32
+pub const HUD_PANEL_CAP_MEDIUM: f32 = 560.0f32
+pub const HUD_PANEL_CAP_EXPANDED: f32 = 640.0f32
+pub const MODAL_CARD_WIDTH_COMPACT: f32 = 280.0f32
+pub const MODAL_CARD_WIDTH_WIDE: f32 = 340.0f32
+pub const MODAL_CARD_MARGIN_X: f32 = 16.0f32
+
+@derive(Copy, Eq)
+pub enum ViewportClass {
+    Compact,
+    Medium,
+    Expanded,
+}
+
+priv fn non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0f32 { v } else { 0.0f32 }
+}
+
+/// Classifies a logical viewport width (dp/pt) into foldable/adaptive breakpoints:
+/// `< 600` => `Compact` (phones, Pixel Fold cover ~412dp),
+/// `600..840` => `Medium` (small tablets, half-folded / split-screen),
+/// `>= 840` => `Expanded` (unfolded Fold ~1006dp, large tablets, desktop).
+pub fn viewport_class(vp_w: f32) -> ViewportClass {
+    if !vp_w.is_finite() || vp_w < COMPACT_MAX_WIDTH {
+        .Compact
+    } else if vp_w < MEDIUM_MAX_WIDTH {
+        .Medium
+    } else {
+        .Expanded
+    }
+}
+
+/// Returns `true` when the viewport has positive finite dimensions and is wider than tall.
+pub fn is_landscape(vp_w: f32, vp_h: f32) -> bool {
+    if !vp_w.is_finite() || !vp_h.is_finite() || vp_w <= 0.0f32 || vp_h <= 0.0f32 {
+        return false
+    }
+    vp_w > vp_h
+}
+
+/// Maximum outer width for top/bottom HUD panels.
+/// Uses full safe-area inner width on `Compact`, capped at 560pt on `Medium`
+/// and 640pt on `Expanded` so HUD bars do not stretch across unfolded displays.
+pub fn hud_panel_max_width(vp_w: f32, safe: SafeArea) -> f32 {
+    let w = non_neg_finite(vp_w)
+    let left = non_neg_finite(safe.left)
+    let right = non_neg_finite(safe.right)
+    let avail = w - left - right
+    let inner = if avail > 0.0f32 { avail } else { 0.0f32 }
+    match viewport_class(w) {
+        .Compact => inner
+        .Medium => if inner < HUD_PANEL_CAP_MEDIUM { inner } else { HUD_PANEL_CAP_MEDIUM }
+        .Expanded => if inner < HUD_PANEL_CAP_EXPANDED { inner } else { HUD_PANEL_CAP_EXPANDED }
+    }
+}
+
+/// Target width for centered modal dialog cards (`Title`, `Pause`, `GameOver`):
+/// 280pt on `Compact` and 340pt on `Medium`/`Expanded`, clamped with horizontal margin
+/// so narrow viewports never clip the card.
+pub fn modal_card_width(vp_w: f32) -> f32 {
+    let w = non_neg_finite(vp_w)
+    let avail = w - MODAL_CARD_MARGIN_X * 2.0f32
+    if avail <= 0.0f32 {
+        return 0.0f32
+    }
+    let target = match viewport_class(w) {
+        .Compact => MODAL_CARD_WIDTH_COMPACT
+        .Medium | .Expanded => MODAL_CARD_WIDTH_WIDE
+    }
+    if avail < target { avail } else { target }
+}
+
+/// Computes the number of grid columns that fit within `vp_w` at `min_col_w` each,
+/// clamped to `[1, max_cols]` (or `0` when `max_cols == 0`).
+pub fn responsive_columns(vp_w: f32, min_col_w: f32, max_cols: u32) -> u32 {
+    if max_cols == 0u32 {
+        return 0u32
+    }
+    if !vp_w.is_finite() || vp_w <= 0.0f32 || !min_col_w.is_finite() || min_col_w <= 0.0f32 {
+        return 1u32
+    }
+    let raw = (vp_w / min_col_w).floor()
+    if !raw.is_finite() || raw < 1.0f32 {
+        return 1u32
+    }
+    if raw >= max_cols.to_f32() {
+        return max_cols
+    }
+    let cols = raw.to_u32()
+    if cols < 1u32 { 1u32 } else if cols > max_cols { max_cols } else { cols }
+}
+
+/// Usable content width inside a capped HUD panel after subtracting left and right `panel_pad_x`.
+pub fn hud_inner_width(vp_w: f32, safe: SafeArea, panel_pad_x: f32) -> f32 {
+    let outer = hud_panel_max_width(vp_w, safe)
+    let pad = non_neg_finite(panel_pad_x)
+    let inner = outer - pad * 2.0f32
+    if inner > 0.0f32 { inner } else { 0.0f32 }
+}

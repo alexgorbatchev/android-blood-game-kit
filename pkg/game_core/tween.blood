@@ -1,0 +1,217 @@
+namespace game_core
+
+const ELASTIC_C4: f32 = 2.0943951023931953f32
+const BACK_C1: f32 = 1.70158f32
+const BACK_C3: f32 = 2.70158f32
+
+/// Easing curves for procedural animation and UI transitions.
+@derive(Copy, Eq)
+pub enum Ease {
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicOut,
+    BackOut,
+    BounceOut,
+    ElasticOut,
+}
+
+/// Evaluates an easing curve at normalized time `t` (clamped to `[0, 1]`).
+/// Guarantees exact `0.0` at `t <= 0` and exact `1.0` at `t >= 1` for all curves.
+pub fn ease_eval(ease: Ease, t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0f32 { return 0.0f32 }
+    if t >= 1.0f32 { return 1.0f32 }
+    match ease {
+        .Linear => t
+        .QuadIn => t * t
+        .QuadOut => {
+            let u = 1.0f32 - t
+            1.0f32 - u * u
+        }
+        .QuadInOut => {
+            if t < 0.5f32 {
+                2.0f32 * t * t
+            } else {
+                let u = -2.0f32 * t + 2.0f32
+                1.0f32 - (u * u) * 0.5f32
+            }
+        }
+        .CubicOut => {
+            let u = 1.0f32 - t
+            1.0f32 - u * u * u
+        }
+        .BackOut => {
+            let u = t - 1.0f32
+            1.0f32 + BACK_C3 * u * u * u + BACK_C1 * u * u
+        }
+        .BounceOut => {
+            let n1 = 7.5625f32
+            let d1 = 2.75f32
+            if t < 1.0f32 / d1 {
+                n1 * t * t
+            } else if t < 2.0f32 / d1 {
+                let u = t - 1.5f32 / d1
+                n1 * u * u + 0.75f32
+            } else if t < 2.5f32 / d1 {
+                let u = t - 2.25f32 / d1
+                n1 * u * u + 0.9375f32
+            } else {
+                let u = t - 2.625f32 / d1
+                n1 * u * u + 0.984375f32
+            }
+        }
+        .ElasticOut => {
+            (-10.0f32 * t).exp2() * ((t * 10.0f32 - 0.75f32) * ELASTIC_C4).sin() + 1.0f32
+        }
+    }
+}
+
+/// Scalar tween interpolating between `from` and `to` with optional yoyo and looping.
+@derive(Copy)
+pub struct Tween {
+    pub from: f32 = 0.0f32
+    pub to: f32 = 1.0f32
+    pub duration: f32 = 0.3f32
+    pub elapsed: f32 = 0.0f32
+    pub ease: Ease = .CubicOut
+    pub active: bool = false
+    pub yoyo: bool = false
+    pub looping: bool = false
+}
+
+pub fn Tween.new(from: f32, to: f32, duration: f32, ease: Ease) -> Tween {
+    let dur = if duration > 0.0f32 { duration } else { 0.0f32 }
+    Tween {
+        from,
+        to,
+        duration: dur,
+        elapsed: 0.0f32,
+        ease,
+        active: true,
+        yoyo: false,
+        looping: false,
+    }
+}
+
+priv fn tween_cycle(tw: Tween) -> f32 {
+    if tw.duration <= 0.0f32 {
+        0.0f32
+    } else if tw.yoyo {
+        tw.duration * 2.0f32
+    } else {
+        tw.duration
+    }
+}
+
+/// Evaluates the tween's current interpolated value without advancing time.
+pub fn Tween.value(tw: Tween) -> f32 {
+    if tw.duration <= 0.0f32 {
+        return if tw.yoyo && !tw.active { tw.from } else { tw.to }
+    }
+    let e = if tw.elapsed < 0.0f32 { 0.0f32 } else { tw.elapsed }
+    let t = if tw.yoyo {
+        let cycle = tw.duration * 2.0f32
+        let phase = if tw.looping {
+            e.rem_euclid(cycle)
+        } else if e >= cycle {
+            cycle
+        } else {
+            e
+        }
+        if phase <= tw.duration {
+            phase / tw.duration
+        } else {
+            2.0f32 - phase / tw.duration
+        }
+    } else {
+        let phase = if tw.looping {
+            e.rem_euclid(tw.duration)
+        } else if e >= tw.duration {
+            tw.duration
+        } else {
+            e
+        }
+        phase / tw.duration
+    }
+    let k = ease_eval(tw.ease, t)
+    tw.from + (tw.to - tw.from) * k
+}
+
+/// Advances the tween by `dt` seconds and returns the updated value.
+pub fn Tween.step(mut tw: Tween, dt: f32) -> f32 {
+    if !tw.active || dt.is_nan() || dt <= 0.0f32 {
+        return tw.value()
+    }
+    let cycle = tween_cycle(tw)
+    if cycle <= 0.0f32 {
+        if !tw.looping {
+            tw.active = false
+        }
+        return tw.value()
+    }
+    let next = tw.elapsed + dt
+    if tw.looping {
+        tw.elapsed = next.rem_euclid(cycle)
+    } else if next >= cycle {
+        tw.elapsed = cycle
+        tw.active = false
+    } else {
+        tw.elapsed = next
+    }
+    tw.value()
+}
+
+/// Returns true when a non-looping tween has finished its full duration (or yoyo cycle).
+pub fn Tween.is_done(tw: Tween) -> bool {
+    if tw.looping || tw.active { return false }
+    tw.elapsed >= tween_cycle(tw)
+}
+
+/// Resets elapsed time to zero and marks the tween active again.
+pub fn Tween.reset(mut tw: Tween) {
+    tw.elapsed = 0.0f32
+    tw.active = true
+}
+
+/// Critically-damped scalar spring using an exact analytical step for any `dt`.
+@derive(Copy)
+pub struct SpringF32 {
+    pub value: f32 = 0.0f32
+    pub velocity: f32 = 0.0f32
+    pub target: f32 = 0.0f32
+    pub stiffness: f32 = 12.0f32
+}
+
+pub fn SpringF32.new(initial: f32, stiffness: f32) -> SpringF32 {
+    let k = if stiffness > 0.01f32 { stiffness } else { 0.01f32 }
+    SpringF32 {
+        value: initial,
+        velocity: 0.0f32,
+        target: initial,
+        stiffness: k,
+    }
+}
+
+pub fn SpringF32.set_target(mut s: SpringF32, target: f32) {
+    s.target = target
+}
+
+/// Advances the spring by `dt` seconds via exact critically-damped integration.
+/// Unconditionally stable for arbitrarily large or small `dt`.
+pub fn SpringF32.step(mut s: SpringF32, dt: f32) -> f32 {
+    if dt.is_nan() || dt <= 0.0f32 { return s.value }
+    let omega = if s.stiffness > 0.01f32 { s.stiffness } else { 0.01f32 }
+    let omega_dt = omega * dt
+    if !omega_dt.is_finite() || omega_dt >= 40.0f32 {
+        s.value = s.target
+        s.velocity = 0.0f32
+        return s.value
+    }
+    let diff = s.value - s.target
+    let e = (-omega_dt).exp()
+    let temp = (s.velocity + omega * diff) * dt
+    s.velocity = (s.velocity - omega * temp) * e
+    s.value = s.target + (diff + temp) * e
+    s.value
+}

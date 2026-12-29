@@ -1,0 +1,139 @@
+namespace game_platform
+
+test "SaveStore encode_bytes and decode_bytes round-trip all value types and escaping" {
+    let s = SaveStore.new()
+    s.set_i64("score", 987_654i64)
+    s.set_u32("level", 12u32)
+    s.set_f32("gravity", -9.81f32)
+    s.set_bool("paused", true)
+    s.set_str("tricky=k\\1", "a=b\nc\\d\re")
+    s.set_str("utf8", "Fold 折りたたみ 🎮")
+
+    let bytes = s.encode_bytes()
+    assert bytes.len() > 0u64
+
+    // Byte encoding matches text encoding exactly
+    let text_bytes = std.bytes.of_str(s.encode())
+    assert bytes.len() == text_bytes.len()
+    for i in 0u64..bytes.len() {
+        assert bytes[i] == text_bytes[i]
+    }
+
+    let decoded = SaveStore.decode_bytes(bytes.view_of())
+    assert decoded.entries.len() == s.entries.len()
+    assert decoded.get_i64("score") is .Some(987_654i64)
+    assert decoded.get_u32("level") is .Some(12u32)
+    assert decoded.get_bool("paused") is .Some(true)
+    assert decoded.get_str("tricky=k\\1") is .Some("a=b\nc\\d\re")
+    assert decoded.get_str("utf8") is .Some("Fold 折りたたみ 🎮")
+    if decoded.get_f32("gravity") is .Some(g) {
+        assert (g + 9.81f32).abs() < 0.001f32
+    } else {
+        assert false
+    }
+}
+
+test "SaveStore decode_bytes handles empty, corrupt binary, and mixed valid/invalid UTF-8 lines" {
+    let empty: Vec<u8> = []
+    let d_empty = SaveStore.decode_bytes(empty.view_of())
+    assert d_empty.entries.len() == 0u64
+
+    // Pure invalid UTF-8 / binary garbage produces an empty store without panicking
+    let garbage: [u8; 6] = [0xFFu8, 0xFEu8, 0x80u8, 0x00u8, 0xC0u8, 0xAFu8]
+    let d_garbage = SaveStore.decode_bytes(garbage)
+    assert d_garbage.entries.len() == 0u64
+
+    // Mixed valid lines and a corrupt non-UTF-8 line preserves the valid entries
+    let mixed: Vec<u8> = []
+    let head = std.bytes.of_str("alpha=1\n")
+    for i in 0u64..head.len() { mixed.push(head[i]) }
+    // Corrupt line with invalid UTF-8 byte sequence
+    mixed.push('b'); mixed.push('a'); mixed.push('d'); mixed.push('='); mixed.push(0xFFu8); mixed.push(0xFEu8); mixed.push('\n')
+    let tail = std.bytes.of_str("beta=two\n")
+    for i in 0u64..tail.len() { mixed.push(tail[i]) }
+
+    let d_mixed = SaveStore.decode_bytes(mixed.view_of())
+    assert d_mixed.entries.len() == 2u64
+    assert d_mixed.get_i64("alpha") is .Some(1i64)
+    assert d_mixed.get_str("beta") is .Some("two")
+    assert d_mixed.get_str("bad") is .None
+}
+
+test "SaveStore write_snapshot writes exact and larger buffers and round-trips cleanly" {
+    let s = SaveStore.new()
+    s.set_i64("best_score", 4200i64)
+    s.set_u32("scene", 3u32)
+    s.set_bool("muted", false)
+    s.set_str("profile", "fold_user")
+
+    let expected = s.encode_bytes()
+    let needed = expected.len()
+    assert needed > 0u64
+
+    // Exact-sized buffer succeeds
+    let exact: Vec<u8> = Vec.filled(needed, 0xAAu8)
+    let wrote_exact = s.write_snapshot(mut exact.view_of_mut())
+    assert wrote_exact == needed
+    for i in 0u64..needed {
+        assert exact[i] == expected[i]
+    }
+    let from_exact = SaveStore.decode_bytes(exact.view_of())
+    assert from_exact.get_i64("best_score") is .Some(4200i64)
+    assert from_exact.get_u32("scene") is .Some(3u32)
+    assert from_exact.get_bool("muted") is .Some(false)
+    assert from_exact.get_str("profile") is .Some("fold_user")
+
+    // Larger buffer writes only the snapshot prefix and leaves trailing sentinel bytes intact
+    let large: Vec<u8> = Vec.filled(needed + 16u64, 0x5Au8)
+    let wrote_large = s.write_snapshot(mut large.view_of_mut())
+    assert wrote_large == needed
+    for i in 0u64..needed {
+        assert large[i] == expected[i]
+    }
+    for i in needed..(needed + 16u64) {
+        assert large[i] == 0x5Au8
+    }
+
+    // Decoding the written prefix recovers the full store
+    let prefix: Vec<u8> = Vec.with_capacity(wrote_large)
+    for i in 0u64..wrote_large {
+        prefix.push(large[i])
+    }
+    let from_large = SaveStore.decode_bytes(prefix.view_of())
+    assert from_large.entries.len() == s.entries.len()
+    assert from_large.get_i64("best_score") is .Some(4200i64)
+    assert from_large.get_str("profile") is .Some("fold_user")
+}
+
+test "SaveStore write_snapshot returns 0 on empty store, empty buffer, or undersized buffer without overflowing" {
+    let s = SaveStore.new()
+    s.set_i64("score", 99i64)
+    s.set_str("mode", "arcade")
+    let needed = s.encode_bytes().len()
+    assert needed > 1u64
+
+    // Empty output buffer -> returns 0
+    let empty_buf: Vec<u8> = []
+    assert s.write_snapshot(mut empty_buf.view_of_mut()) == 0u64
+
+    // Undersized buffer (1 byte short) -> returns 0 and leaves sentinel bytes untouched
+    let small: Vec<u8> = Vec.filled(needed - 1u64, 0xCCu8)
+    assert s.write_snapshot(mut small.view_of_mut()) == 0u64
+    for i in 0u64..small.len() {
+        assert small[i] == 0xCCu8
+    }
+
+    // Tiny 1-byte buffer -> returns 0 and leaves buffer untouched
+    let tiny: Vec<u8> = [0xEEu8]
+    assert s.write_snapshot(mut tiny.view_of_mut()) == 0u64
+    assert tiny[0] == 0xEEu8
+
+    // Empty store into non-empty buffer -> returns 0 and leaves buffer untouched
+    let empty_store = SaveStore.new()
+    assert empty_store.encode_bytes().len() == 0u64
+    let buf: Vec<u8> = Vec.filled(32u64, 0x77u8)
+    assert empty_store.write_snapshot(mut buf.view_of_mut()) == 0u64
+    for i in 0u64..buf.len() {
+        assert buf[i] == 0x77u8
+    }
+}

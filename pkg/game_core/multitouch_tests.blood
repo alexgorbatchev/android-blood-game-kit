@@ -1,0 +1,241 @@
+namespace game_core
+
+test "virtual stick tracks floating touch, applies deadzone, clamps radius, and resets on lift" {
+    let stick = VirtualStick.new(50.0f32, true)
+    stick.set_zone(220.0f32, 100.0f32, 800.0f32)
+    stick.set_home(90.0f32, 680.0f32)
+    assert stick.anchor_x == 90.0f32
+    assert stick.anchor_y == 680.0f32
+    assert !stick.active
+
+    // Touches outside zone (right, top, bottom) or inactive are ignored
+    let ignored_touches: [TouchSample; 4] = [
+        TouchSample { id: 7i32, x: 300.0f32, y: 650.0f32, active: true },
+        TouchSample { id: 8i32, x: 100.0f32, y: 50.0f32, active: true },
+        TouchSample { id: 9i32, x: 100.0f32, y: 850.0f32, active: true },
+        TouchSample { id: 10i32, x: 100.0f32, y: 500.0f32, active: false },
+    ]
+    stick.update(ignored_touches)
+    assert !stick.active
+    assert stick.pointer_id == -1i32
+    assert stick.axis_x == 0.0f32 && stick.axis_y == 0.0f32
+
+    // Floating touch-down inside zone snaps anchor to touch point with zero axis
+    let down_touch: [TouchSample; 1] = [
+        TouchSample { id: 3i32, x: 120.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(down_touch)
+    assert stick.active
+    assert stick.pointer_id == 3i32
+    assert stick.anchor_x == 120.0f32
+    assert stick.anchor_y == 600.0f32
+    assert stick.axis_x == 0.0f32 && stick.axis_y == 0.0f32
+
+    // Small movement inside deadzone (0.12 * 50 = 6.0 pt) produces zero axis
+    let tiny_move: [TouchSample; 1] = [
+        TouchSample { id: 3i32, x: 125.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(tiny_move)
+    assert stick.active
+    assert stick.knob_x == 125.0f32
+    assert stick.axis_x == 0.0f32 && stick.axis_y == 0.0f32
+
+    // Partial deflection past deadzone ramps smoothly between 0 and 1
+    let mid_move: [TouchSample; 1] = [
+        TouchSample { id: 3i32, x: 148.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(mid_move)
+    // norm = 28/50 = 0.56, rescaled = (0.56 - 0.12) / 0.88 = 0.5
+    assert (stick.axis_x - 0.5f32).abs() < 1e-3f32
+    assert stick.axis_y.abs() < 1e-4f32
+
+    // Drag well beyond radius (even past zone_max_x) clamps knob to radius and saturates axis
+    let far_move: [TouchSample; 1] = [
+        TouchSample { id: 3i32, x: 320.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(far_move)
+    assert stick.active
+    assert stick.pointer_id == 3i32
+    assert (stick.knob_x - 170.0f32).abs() < 1e-4f32
+    assert (stick.knob_y - 600.0f32).abs() < 1e-4f32
+    assert (stick.axis_x - 1.0f32).abs() < 1e-4f32
+    assert stick.axis_y.abs() < 1e-4f32
+
+    // Diagonal far drag stays unit-length in [-1, 1]
+    let diag_move: [TouchSample; 1] = [
+        TouchSample { id: 3i32, x: 20.0f32, y: 500.0f32, active: true },
+    ]
+    stick.update(diag_move)
+    let mag = (stick.axis_x * stick.axis_x + stick.axis_y * stick.axis_y).pow(0.5f32)
+    assert (mag - 1.0f32).abs() < 1e-3f32
+    assert stick.axis_x < -0.69f32 && stick.axis_x > -0.72f32
+    assert stick.axis_y < -0.69f32 && stick.axis_y > -0.72f32
+
+    // Lift resets cleanly back to home position
+    let empty: [TouchSample; 0] = []
+    stick.update(empty)
+    assert !stick.active
+    assert stick.pointer_id == -1i32
+    assert stick.axis_x == 0.0f32 && stick.axis_y == 0.0f32
+    assert stick.anchor_x == 90.0f32 && stick.anchor_y == 680.0f32
+    assert stick.knob_x == 90.0f32 && stick.knob_y == 680.0f32
+}
+
+test "fixed virtual stick keeps anchor stationary and ignores competing pointers" {
+    let stick = VirtualStick.new(50.0f32, false)
+    stick.set_zone(220.0f32, 100.0f32, 800.0f32)
+    stick.set_home(100.0f32, 650.0f32)
+
+    let down: [TouchSample; 1] = [
+        TouchSample { id: 0i32, x: 100.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(down)
+    assert stick.active
+    assert stick.pointer_id == 0i32
+    assert stick.anchor_x == 100.0f32
+    assert stick.anchor_y == 650.0f32
+    assert stick.axis_x.abs() < 1e-4f32
+    assert (stick.axis_y - -1.0f32).abs() < 1e-4f32
+
+    // A second finger entering the stick zone cannot hijack pointer 0
+    let two_in_zone: [TouchSample; 2] = [
+        TouchSample { id: 4i32, x: 150.0f32, y: 650.0f32, active: true },
+        TouchSample { id: 0i32, x: 100.0f32, y: 600.0f32, active: true },
+    ]
+    stick.update(two_in_zone)
+    assert stick.pointer_id == 0i32
+    assert (stick.axis_y - -1.0f32).abs() < 1e-4f32
+
+    // Explicit reset clears active state and returns knob to anchor
+    stick.reset()
+    assert !stick.active
+    assert stick.pointer_id == -1i32
+    assert stick.axis_x == 0.0f32 && stick.axis_y == 0.0f32
+    assert stick.knob_x == 100.0f32 && stick.knob_y == 650.0f32
+}
+
+test "simultaneous stick drag plus button A and button B press and release stay isolated" {
+    let stick = VirtualStick.new(56.0f32, true)
+    stick.set_zone(220.0f32, 120.0f32, 820.0f32)
+    stick.set_home(96.0f32, 690.0f32)
+
+    let pad = ActionPad.new_two(0.0f32, 0.0f32, 0.0f32, 0.0f32, 34.0f32)
+    pad.layout_bottom_right(420.0f32, 840.0f32, 20.0f32, 40.0f32)
+    let ax = pad.buttons[0u64].x
+    let ay = pad.buttons[0u64].y
+    let bx = pad.buttons[1u64].x
+    let by = pad.buttons[1u64].y
+    assert ax > bx
+    assert ax <= 400.0f32
+    assert ay <= 800.0f32
+
+    // Frame 1: pointer 0 grabs stick, pointer 1 presses A
+    let f1: [TouchSample; 2] = [
+        TouchSample { id: 0i32, x: 100.0f32, y: 680.0f32, active: true },
+        TouchSample { id: 1i32, x: ax, y: ay, active: true },
+    ]
+    stick.update(f1)
+    pad.update(f1, stick.pointer_id)
+    assert stick.active && stick.pointer_id == 0i32
+    assert pad.is_pressed(0u64) && pad.just_pressed(0u64)
+    assert !pad.is_pressed(1u64) && !pad.just_pressed(1u64)
+
+    // Frame 2: pointer 0 drags stick right, pointer 1 holds A, pointer 2 presses B
+    let f2: [TouchSample; 3] = [
+        TouchSample { id: 0i32, x: 156.0f32, y: 680.0f32, active: true },
+        TouchSample { id: 1i32, x: ax + 4.0f32, y: ay - 3.0f32, active: true },
+        TouchSample { id: 2i32, x: bx, y: by, active: true },
+    ]
+    stick.update(f2)
+    pad.update(f2, stick.pointer_id)
+    assert stick.active && (stick.axis_x - 1.0f32).abs() < 1e-4f32
+    assert pad.is_pressed(0u64) && !pad.just_pressed(0u64)
+    assert !pad.buttons[0u64].just_released
+    assert pad.is_pressed(1u64) && pad.just_pressed(1u64)
+    assert pad.buttons[0u64].pointer_id == 1i32
+    assert pad.buttons[1u64].pointer_id == 2i32
+
+    // Frame 3: pointer 1 releases A while stick (0) and B (2) stay held
+    let f3: [TouchSample; 2] = [
+        TouchSample { id: 0i32, x: 156.0f32, y: 680.0f32, active: true },
+        TouchSample { id: 2i32, x: bx, y: by, active: true },
+    ]
+    stick.update(f3)
+    pad.update(f3, stick.pointer_id)
+    assert stick.active && stick.pointer_id == 0i32
+    assert !pad.is_pressed(0u64) && !pad.just_pressed(0u64)
+    assert pad.buttons[0u64].just_released
+    assert pad.buttons[0u64].pointer_id == -1i32
+    assert pad.is_pressed(1u64) && !pad.just_pressed(1u64)
+    assert !pad.buttons[1u64].just_released
+
+    // Frame 4: A just_released clears on next frame, B releases
+    let f4: [TouchSample; 1] = [
+        TouchSample { id: 0i32, x: 156.0f32, y: 680.0f32, active: true },
+    ]
+    stick.update(f4)
+    pad.update(f4, stick.pointer_id)
+    assert !pad.buttons[0u64].just_released
+    assert !pad.is_pressed(1u64) && pad.buttons[1u64].just_released
+    assert stick.active
+}
+
+test "action pad skips reserved stick pointer and prevents duplicate pointer claims" {
+    let stick = VirtualStick.new(56.0f32, true)
+    stick.set_zone(220.0f32, 100.0f32, 820.0f32)
+    let pad = ActionPad.new_two(340.0f32, 720.0f32, 250.0f32, 690.0f32, 34.0f32)
+
+    // Pointer 5 captures the stick on the left
+    let f1: [TouchSample; 1] = [
+        TouchSample { id: 5i32, x: 100.0f32, y: 700.0f32, active: true },
+    ]
+    stick.update(f1)
+    pad.update(f1, stick.pointer_id)
+    assert stick.pointer_id == 5i32
+
+    // Pointer 5 drags all the way across button A — button A must ignore reserved_id
+    let f2: [TouchSample; 1] = [
+        TouchSample { id: 5i32, x: 340.0f32, y: 720.0f32, active: true },
+    ]
+    stick.update(f2)
+    pad.update(f2, stick.pointer_id)
+    assert stick.pointer_id == 5i32
+    assert !pad.is_pressed(0u64)
+    assert !pad.just_pressed(0u64)
+    assert pad.buttons[0u64].pointer_id == -1i32
+    assert !pad.is_pressed(99u64)
+    assert !pad.just_pressed(99u64)
+
+    // Overlapping buttons still cannot claim the same pointer ID
+    let overlap_pad = ActionPad.new_two(300.0f32, 700.0f32, 305.0f32, 700.0f32, 34.0f32)
+    let single: [TouchSample; 1] = [
+        TouchSample { id: 9i32, x: 302.0f32, y: 700.0f32, active: true },
+    ]
+    overlap_pad.update(single, -1i32)
+    assert overlap_pad.is_pressed(0u64) && overlap_pad.buttons[0u64].pointer_id == 9i32
+    assert !overlap_pad.is_pressed(1u64) && overlap_pad.buttons[1u64].pointer_id == -1i32
+}
+
+test "action pad layout_bottom_right separates buttons cleanly within viewport" {
+    let pad = ActionPad.new_two(0.0f32, 0.0f32, 0.0f32, 0.0f32, 34.0f32)
+    pad.count = 4u32
+    pad.layout_bottom_right(412.0f32, 915.0f32, 20.0f32, 48.0f32)
+
+    for i in 0u64..4u64 {
+        let b = pad.buttons[i]
+        assert b.x - b.radius >= 0.0f32
+        assert b.x + b.radius <= 412.0f32 - 20.0f32 + 0.01f32
+        assert b.y - b.radius >= 0.0f32
+        assert b.y + b.radius <= 915.0f32 - 48.0f32 + 0.01f32
+    }
+
+    // No pair of buttons overlaps
+    for i in 0u64..4u64 {
+        for j in (i + 1u64)..4u64 {
+            let dx = pad.buttons[i].x - pad.buttons[j].x
+            let dy = pad.buttons[i].y - pad.buttons[j].y
+            let dist = (dx * dx + dy * dy).pow(0.5f32)
+            assert dist > pad.buttons[i].radius + pad.buttons[j].radius
+        }
+    }
+}

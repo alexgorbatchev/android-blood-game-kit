@@ -1,0 +1,109 @@
+namespace game_platform
+
+priv fn sim_tilt_sensor(tx: f32, ty: f32, enabled: bool) -> SensorState {
+    if !enabled {
+        return SensorState {}
+    }
+    let clamped = clamp_sim_tilt(tx, ty)
+    let rem = 1.0f32 - clamped.0 * clamped.0 - clamped.1 * clamped.1
+    let z_unit = if rem > 0.0f32 { rem.sqrt() } else { 0.0f32 }
+    SensorState {
+        accel_x: clamped.0 * GRAVITY_MPS2,
+        accel_y: clamped.1 * GRAVITY_MPS2,
+        accel_z: z_unit * GRAVITY_MPS2,
+        has_accel: 1u32,
+    }
+}
+
+priv fn _verify_platform_v2_wrapper_signatures() needs { PlatformHost } {
+    let _touches: Vec<TouchPoint> = poll_touches()
+    let _ev: LifecycleEvent = poll_lifecycle()
+    let _prev: Option<str> = read_crash_log()
+    let _wrote: bool = write_crash_log("diag=ok\n")
+    let _cleared: bool = clear_crash_log()
+    set_sim_tilt(0.0f32, 0.0f32)
+}
+
+test "TouchPoint defaults, MAX_TOUCH_POINTS, and count clamping match frozen C ABI" {
+    assert MAX_TOUCH_POINTS == 8u64
+    let tp = TouchPoint {}
+    assert tp.id == -1i32
+    assert tp.x == 0.0f32
+    assert tp.y == 0.0f32
+    assert tp.active == 0u32
+
+    let active = TouchPoint { id: 2i32, x: 144.5f32, y: 288.25f32, active: 1u32 }
+    assert active.id == 2i32
+    assert (active.x - 144.5f32).abs() < 0.001f32
+    assert (active.y - 288.25f32).abs() < 0.001f32
+    assert active.active == 1u32
+
+    assert clamp_touch_count(0u32, MAX_TOUCH_POINTS) == 0u64
+    assert clamp_touch_count(3u32, MAX_TOUCH_POINTS) == 3u64
+    assert clamp_touch_count(8u32, MAX_TOUCH_POINTS) == 8u64
+    assert clamp_touch_count(99u32, MAX_TOUCH_POINTS) == 8u64
+}
+
+test "LifecycleEvent maps cleanly to and from frozen C ABI codes" {
+    assert LifecycleEvent.from_u32(0u32) == LifecycleEvent.None
+    assert LifecycleEvent.from_u32(1u32) == LifecycleEvent.Paused
+    assert LifecycleEvent.from_u32(2u32) == LifecycleEvent.Resumed
+    assert LifecycleEvent.from_u32(3u32) == LifecycleEvent.Backgrounded
+    assert LifecycleEvent.from_u32(4u32) == LifecycleEvent.Foregrounded
+    assert LifecycleEvent.from_u32(5u32) == LifecycleEvent.LowMemory
+    assert LifecycleEvent.from_u32(6u32) == LifecycleEvent.None
+    assert LifecycleEvent.from_u32(999u32) == LifecycleEvent.None
+
+    assert LifecycleEvent.None.to_u32() == 0u32
+    assert LifecycleEvent.Paused.to_u32() == 1u32
+    assert LifecycleEvent.Resumed.to_u32() == 2u32
+    assert LifecycleEvent.Backgrounded.to_u32() == 3u32
+    assert LifecycleEvent.Foregrounded.to_u32() == 4u32
+    assert LifecycleEvent.LowMemory.to_u32() == 5u32
+}
+
+test "decode_crash_log_bytes handles empty, valid UTF-8, and malformed payloads" {
+    let empty: Vec<u8> = []
+    assert decode_crash_log_bytes(empty) is .None
+
+    let valid_text = "signal=11 timestamp=1735470000\ndiag=non_fatal\n"
+    let valid_bytes = std.bytes.of_str(valid_text)
+    let valid_vec: Vec<u8> = []
+    for i in 0u64..valid_bytes.len() {
+        valid_vec.push(valid_bytes[i])
+    }
+    assert decode_crash_log_bytes(valid_vec) is .Some("signal=11 timestamp=1735470000\ndiag=non_fatal\n")
+
+    let invalid_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8]
+    assert decode_crash_log_bytes(invalid_utf8) is .None
+}
+
+test "clamp_sim_tilt clamps inputs and matches gravity-scaled tilt_xy readings" {
+    let c0 = clamp_sim_tilt(0.6f32, -0.8f32)
+    assert (c0.0 - 0.6f32).abs() < 0.001f32
+    assert (c0.1 + 0.8f32).abs() < 0.001f32
+
+    let c1 = clamp_sim_tilt(2.5f32, -9.0f32)
+    assert c1.0 == 1.0f32 && c1.1 == -1.0f32
+
+    let c2 = clamp_sim_tilt(0.0f32 / 0.0f32, 1.0f32 / 0.0f32)
+    assert c2.0 == 0.0f32 && c2.1 == 0.0f32
+
+    let off = sim_tilt_sensor(0.6f32, -0.8f32, false)
+    assert off.has_accel == 0u32
+    let t_off = tilt_xy(off)
+    assert t_off.0 == 0.0f32 && t_off.1 == 0.0f32
+
+    let tilted = sim_tilt_sensor(0.6f32, -0.8f32, true)
+    assert tilted.has_accel == 1u32
+    assert tilted.accel_z.abs() < 0.01f32
+    let t_on = tilt_xy(tilted)
+    assert (t_on.0 - 0.6f32).abs() < 0.001f32
+    assert (t_on.1 + 0.8f32).abs() < 0.001f32
+
+    let flat = sim_tilt_sensor(0.0f32, 0.0f32, true)
+    assert flat.has_accel == 1u32
+    assert (flat.accel_z - GRAVITY_MPS2).abs() < 0.001f32
+    let t_flat = tilt_xy(flat)
+    assert t_flat.0 == 0.0f32 && t_flat.1 == 0.0f32
+}

@@ -1,0 +1,256 @@
+namespace game_core
+
+test "tilemap coordinates, get/set, and solid queries handle bounds and negative coords" {
+    let m = TileMap.new(6u32, 4u32, 2.0f32, -4.0f32, -2.0f32)
+    assert m.tiles.len() == 24u64
+    assert m.get(0u32, 0u32) == 0u8
+    assert !m.is_solid(0i32, 0i32)
+
+    m.set(3u32, 2u32, 7u8)
+    assert m.get(3u32, 2u32) == 7u8
+    assert m.is_solid(3i32, 2i32)
+
+    // Out-of-bounds reads and writes are safely ignored / non-solid.
+    m.set(99u32, 99u32, 1u8)
+    assert m.get(99u32, 99u32) == 0u8
+    assert !m.is_solid(-1i32, 0i32)
+    assert !m.is_solid(0i32, -2i32)
+    assert !m.is_solid(6i32, 0i32)
+    assert !m.is_solid(0i32, 4i32)
+
+    // tile_center and world_to_tile round-trip cleanly.
+    let c = m.tile_center(3u32, 2u32)
+    assert (c.x - 3.0f32).abs() < 1e-5f32
+    assert (c.y - 3.0f32).abs() < 1e-5f32
+    let (tx, ty) = m.world_to_tile(c.x, c.y)
+    assert tx == 3i32 && ty == 2i32
+
+    // Just below origin maps to tile (-1, -1).
+    let (nx, ny) = m.world_to_tile(-4.1f32, -2.1f32)
+    assert nx == -1i32 && ny == -1i32
+}
+
+test "tilemap resolve_circle pushes cleanly out of faces, corners, seams, and interior" {
+    let m = TileMap.new(5u32, 5u32, 1.0f32, 0.0f32, 0.0f32)
+    // Solid floor across row y = 1 for x = 1, 2, 3.
+    m.set(1u32, 1u32, 1u8)
+    m.set(2u32, 1u32, 1u8)
+    m.set(3u32, 1u32, 1u8)
+
+    // No overlap returns unchanged position and hit = false.
+    let (p_free, h_free) = m.resolve_circle(math.Vec2.new(2.5f32, 3.0f32), 0.4f32)
+    assert !h_free
+    assert (p_free.x - 2.5f32).abs() < 1e-5f32
+    assert (p_free.y - 3.0f32).abs() < 1e-5f32
+
+    // Overlap along shared seam between (1,1) and (2,1) pushes straight up without X snagging.
+    let (p_seam, h_seam) = m.resolve_circle(math.Vec2.new(2.05f32, 2.35f32), 0.4f32)
+    assert h_seam
+    assert (p_seam.x - 2.05f32).abs() < 1e-4f32
+    assert (p_seam.y - 2.4f32).abs() < 1e-4f32
+
+    // Corner overlap at (1, 1) bottom-left corner (1.0, 1.0).
+    let (p_corner, h_corner) = m.resolve_circle(math.Vec2.new(0.8f32, 0.8f32), 0.5f32)
+    assert h_corner
+    let dist_corner = p_corner.distance(math.Vec2.new(1.0f32, 1.0f32))
+    assert (dist_corner - 0.5f32).abs() < 1e-3f32
+    assert p_corner.x < 0.8f32 && p_corner.y < 0.8f32
+
+    // Circle center buried inside tile (2, 1) near top face pushes out upward into open air.
+    let (p_in, h_in) = m.resolve_circle(math.Vec2.new(2.5f32, 1.85f32), 0.3f32)
+    assert h_in
+    assert p_in.y >= 2.29f32
+}
+
+test "tilemap raycast hits exact faces from inside, outside, diagonals, and respects max_dist" {
+    let m = TileMap.new(6u32, 6u32, 2.0f32, 0.0f32, 0.0f32)
+    // Solid block at tile (3, 2) => x in [6, 8], y in [4, 6].
+    m.set(3u32, 2u32, 1u8)
+    // Solid border tile at (0, 2) => x in [0, 2], y in [4, 6].
+    m.set(0u32, 2u32, 1u8)
+
+    // Horizontal ray from inside map hits left face of (3, 2) at x = 6.0.
+    let hit_r = m.raycast(math.Vec2.new(3.0f32, 5.0f32), math.Vec2.new(1.0f32, 0.0f32), 10.0f32)
+    assert hit_r.is_some()
+    if hit_r is .Some(pt) {
+        assert (pt.x - 6.0f32).abs() < 1e-4f32
+        assert (pt.y - 5.0f32).abs() < 1e-4f32
+    }
+
+    // Short max_dist stops before reaching tile (3, 2).
+    let short_ray = m.raycast(math.Vec2.new(3.0f32, 5.0f32), math.Vec2.new(1.0f32, 0.0f32), 2.5f32)
+    assert short_ray.is_none()
+
+    // Reverse ray hits right face of (3, 2) at x = 8.0.
+    let hit_l = m.raycast(math.Vec2.new(11.0f32, 5.0f32), math.Vec2.new(-2.0f32, 0.0f32), 10.0f32)
+    assert hit_l.is_some()
+    if hit_l is .Some(pt) {
+        assert (pt.x - 8.0f32).abs() < 1e-4f32
+        assert (pt.y - 5.0f32).abs() < 1e-4f32
+    }
+
+    // Diagonal ray aimed at (3, 2) bottom face y = 4.0 from (5.0, 2.0) along (1, 1).
+    let hit_d = m.raycast(math.Vec2.new(5.0f32, 2.0f32), math.Vec2.new(1.0f32, 1.0f32), 10.0f32)
+    assert hit_d.is_some()
+    if hit_d is .Some(pt) {
+        assert (pt.x - 7.0f32).abs() < 1e-3f32
+        assert (pt.y - 4.0f32).abs() < 1e-3f32
+    }
+
+    // Ray starting outside map hits border tile (0, 2) at x = 0.0.
+    let hit_out = m.raycast(math.Vec2.new(-3.0f32, 5.0f32), math.Vec2.new(1.0f32, 0.0f32), 10.0f32)
+    assert hit_out.is_some()
+    if hit_out is .Some(pt) {
+        assert pt.x.abs() < 1e-4f32
+        assert (pt.y - 5.0f32).abs() < 1e-4f32
+    }
+
+    // Ray missing all solid tiles returns .None.
+    let miss = m.raycast(math.Vec2.new(1.0f32, 1.0f32), math.Vec2.new(1.0f32, 0.0f32), 20.0f32)
+    assert miss.is_none()
+
+    // Ray starting inside a solid tile hits immediately at origin.
+    let inside = m.raycast(math.Vec2.new(7.0f32, 5.0f32), math.Vec2.new(1.0f32, 0.0f32), 10.0f32)
+    assert inside.is_some()
+    if inside is .Some(pt) {
+        assert (pt.x - 7.0f32).abs() < 1e-5f32
+        assert (pt.y - 5.0f32).abs() < 1e-5f32
+    }
+}
+
+test "world2d integrates gravity, drag, impulses, and bounces off bounds" {
+    let w = World2D.new(math.Vec2.new(0.0f32, -10.0f32))
+    w.set_bounds(0.0f32, 0.0f32, 10.0f32, 10.0f32)
+
+    let id = w.spawn(Body2D {
+        pos: math.Vec2 { x: 5.0f32, y: 2.0f32 },
+        vel: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        restitution: 0.8f32,
+        drag: 0.0f32,
+        mass: 2.0f32,
+    })
+    assert id == 0u64
+
+    // Impulse of (4, 0) on mass 2 adds +2 to vx.
+    w.apply_impulse(id, math.Vec2.new(4.0f32, 0.0f32))
+    assert (w.bodies[id].vel.x - 2.0f32).abs() < 1e-5f32
+
+    // Step until the ball falls to y = 0.5 (floor) and bounces upward.
+    let bounced = false
+    for _ in 0u32..60u32 {
+        w.step(0.016666668f32)
+        assert w.bodies[id].pos.x >= 0.5f32 - 1e-4f32
+        assert w.bodies[id].pos.x <= 9.5f32 + 1e-4f32
+        assert w.bodies[id].pos.y >= 0.5f32 - 1e-4f32
+        if w.bodies[id].vel.y > 0.5f32 {
+            bounced = true
+        }
+    }
+    assert bounced
+
+    // Exponential drag decays horizontal speed smoothly without reversing direction.
+    let wd = World2D.new(math.Vec2.ZERO)
+    let d_id = wd.spawn(Body2D {
+        pos: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        vel: math.Vec2 { x: 10.0f32, y: 0.0f32 },
+        drag: 2.0f32,
+        mass: 1.0f32,
+    })
+    wd.step(0.5f32)
+    assert wd.bodies[d_id].vel.x > 3.5f32 && wd.bodies[d_id].vel.x < 3.8f32
+}
+
+test "world2d resolves elastic circle-circle collisions and respects static and non-solid bodies" {
+    let w = World2D.new(math.Vec2.ZERO)
+
+    // Two equal-mass perfectly elastic balls colliding head-on exchange velocities.
+    let a = w.spawn(Body2D {
+        pos: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        vel: math.Vec2 { x: 4.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        restitution: 1.0f32,
+        drag: 0.0f32,
+        mass: 1.0f32,
+    })
+    let b = w.spawn(Body2D {
+        pos: math.Vec2 { x: 1.1f32, y: 0.0f32 },
+        vel: math.Vec2 { x: -2.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        restitution: 1.0f32,
+        drag: 0.0f32,
+        mass: 1.0f32,
+    })
+
+    w.step(0.05f32)
+    assert w.bodies[a].pos.distance(w.bodies[b].pos) >= 1.0f32 - 1e-4f32
+    assert (w.bodies[a].vel.x - -2.0f32).abs() < 1e-4f32
+    assert (w.bodies[b].vel.x - 4.0f32).abs() < 1e-4f32
+
+    // Unequal-mass elastic collision conserves momentum (m1=1, v1=4; m2=3, v2=0 => v1'=-2, v2'=2).
+    let wm = World2D.new(math.Vec2.ZERO)
+    let light = wm.spawn(Body2D {
+        pos: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        vel: math.Vec2 { x: 4.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        restitution: 1.0f32,
+        drag: 0.0f32,
+        mass: 1.0f32,
+    })
+    let heavy = wm.spawn(Body2D {
+        pos: math.Vec2 { x: 1.05f32, y: 0.0f32 },
+        vel: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        restitution: 1.0f32,
+        drag: 0.0f32,
+        mass: 3.0f32,
+    })
+    wm.step(0.05f32)
+    assert (wm.bodies[light].vel.x - -2.0f32).abs() < 1e-4f32
+    assert (wm.bodies[heavy].vel.x - 2.0f32).abs() < 1e-4f32
+
+    // Non-solid body passes right through a static collider.
+    let wall = w.spawn(Body2D {
+        pos: math.Vec2 { x: 0.0f32, y: 5.0f32 },
+        vel: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        mass: 0.0f32,
+    })
+    let ghost = w.spawn(Body2D {
+        pos: math.Vec2 { x: -0.2f32, y: 5.0f32 },
+        vel: math.Vec2 { x: 4.0f32, y: 0.0f32 },
+        radius: 0.5f32,
+        drag: 0.0f32,
+        solid: false,
+    })
+    w.step(0.1f32)
+    assert (w.bodies[wall].pos.x - 0.0f32).abs() < 1e-5f32
+    assert (w.bodies[ghost].pos.x - 0.2f32).abs() < 1e-4f32
+    assert (w.bodies[ghost].vel.x - 4.0f32).abs() < 1e-4f32
+}
+
+test "world2d step_with_tiles reflects bodies off solid tilemap walls" {
+    let m = TileMap.new(6u32, 6u32, 1.0f32, 0.0f32, 0.0f32)
+    // Vertical wall at column x = 3.
+    for y in 0u32..6u32 {
+        m.set(3u32, y, 1u8)
+    }
+
+    let w = World2D.new(math.Vec2.ZERO)
+    let id = w.spawn(Body2D {
+        pos: math.Vec2 { x: 2.0f32, y: 2.5f32 },
+        vel: math.Vec2 { x: 6.0f32, y: 0.0f32 },
+        radius: 0.4f32,
+        restitution: 0.5f32,
+        drag: 0.0f32,
+        mass: 1.0f32,
+    })
+
+    // Step until hitting the wall at x = 3.0 (circle center cannot pass 2.6).
+    for _ in 0u32..10u32 {
+        w.step_with_tiles(0.05f32, m)
+        assert w.bodies[id].pos.x <= 2.6f32 + 1e-4f32
+    }
+    // Velocity reversed by restitution 0.5 => -3.0.
+    assert (w.bodies[id].vel.x - -3.0f32).abs() < 1e-4f32
+}

@@ -1,0 +1,319 @@
+namespace game_core
+
+/// Single active or inactive touch pointer sample in logical screen coordinates.
+@derive(Copy)
+pub struct TouchSample {
+    pub id: i32 = -1i32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub active: bool = false
+}
+
+/// Virtual analog thumbstick supporting floating or fixed anchors, deadzone, and clamping.
+@derive(Copy)
+pub struct VirtualStick {
+    pub anchor_x: f32 = 0.0f32
+    pub anchor_y: f32 = 0.0f32
+    pub knob_x: f32 = 0.0f32
+    pub knob_y: f32 = 0.0f32
+    pub radius: f32 = 56.0f32
+    pub deadzone: f32 = 0.12f32
+    pub pointer_id: i32 = -1i32
+    pub axis_x: f32 = 0.0f32
+    pub axis_y: f32 = 0.0f32
+    pub active: bool = false
+    pub floating: bool = true
+    pub zone_max_x: f32 = 220.0f32
+    pub zone_min_y: f32 = 120.0f32
+    pub zone_max_y: f32 = 820.0f32
+    home_x: f32 = 0.0f32
+    home_y: f32 = 0.0f32
+    has_home: bool = false
+}
+
+pub fn VirtualStick.new(radius: f32, floating: bool) -> VirtualStick {
+    let r = if radius > 1.0f32 { radius } else { 56.0f32 }
+    VirtualStick { radius: r, floating }
+}
+
+pub fn VirtualStick.set_zone(mut s: VirtualStick, max_x: f32, min_y: f32, max_y: f32) {
+    s.zone_max_x = max_x
+    s.zone_min_y = min_y
+    s.zone_max_y = if max_y >= min_y { max_y } else { min_y }
+}
+
+pub fn VirtualStick.set_home(mut s: VirtualStick, x: f32, y: f32) {
+    s.home_x = x
+    s.home_y = y
+    s.has_home = true
+    if !s.active {
+        s.anchor_x = x
+        s.anchor_y = y
+        s.knob_x = x
+        s.knob_y = y
+    } else if !s.floating {
+        s.anchor_x = x
+        s.anchor_y = y
+    }
+}
+
+pub fn VirtualStick.reset(mut s: VirtualStick) {
+    s.pointer_id = -1i32
+    s.active = false
+    s.axis_x = 0.0f32
+    s.axis_y = 0.0f32
+    if s.has_home {
+        s.anchor_x = s.home_x
+        s.anchor_y = s.home_y
+    }
+    s.knob_x = s.anchor_x
+    s.knob_y = s.anchor_y
+}
+
+priv fn is_finite_f32(v: f32) -> bool {
+    v == v
+}
+
+priv fn stick_in_zone(s: VirtualStick, x: f32, y: f32) -> bool {
+    if !is_finite_f32(x) || !is_finite_f32(y) { return false }
+    x >= 0.0f32 && x <= s.zone_max_x && y >= s.zone_min_y && y <= s.zone_max_y
+}
+
+priv fn stick_apply_position(mut s: VirtualStick, tx: f32, ty: f32) {
+    if !is_finite_f32(tx) || !is_finite_f32(ty) { return }
+    let radius = if s.radius > 1.0f32 { s.radius } else { 1.0f32 }
+    let dx = tx - s.anchor_x
+    let dy = ty - s.anchor_y
+    let dist_sq = dx * dx + dy * dy
+    let dist = if dist_sq > 0.0f32 { dist_sq.pow(0.5f32) } else { 0.0f32 }
+
+    let clamped_dx = if dist > radius { dx * (radius / dist) } else { dx }
+    let clamped_dy = if dist > radius { dy * (radius / dist) } else { dy }
+    let clamped_dist = if dist > radius { radius } else { dist }
+
+    s.knob_x = s.anchor_x + clamped_dx
+    s.knob_y = s.anchor_y + clamped_dy
+
+    let norm = clamped_dist / radius
+    let dz = if s.deadzone < 0.0f32 {
+        0.0f32
+    } else if s.deadzone >= 0.99f32 {
+        0.99f32
+    } else {
+        s.deadzone
+    }
+
+    if norm <= dz || clamped_dist <= 1e-6f32 {
+        s.axis_x = 0.0f32
+        s.axis_y = 0.0f32
+        return
+    }
+
+    let raw_mag = (norm - dz) / (1.0f32 - dz)
+    let mag = if raw_mag < 0.0f32 { 0.0f32 } else if raw_mag > 1.0f32 { 1.0f32 } else { raw_mag }
+    let inv_d = 1.0f32 / clamped_dist
+    let ax = (clamped_dx * inv_d) * mag
+    let ay = (clamped_dy * inv_d) * mag
+    s.axis_x = if ax < -1.0f32 { -1.0f32 } else if ax > 1.0f32 { 1.0f32 } else { ax }
+    s.axis_y = if ay < -1.0f32 { -1.0f32 } else if ay > 1.0f32 { 1.0f32 } else { ay }
+}
+
+/// Updates the virtual stick from the current frame's active touch samples.
+pub fn VirtualStick.update(mut s: VirtualStick, touches: [TouchSample]) {
+    if s.active && s.pointer_id >= 0i32 {
+        for i in 0u64..touches.len() {
+            let t = touches[i]
+            if t.active && t.id == s.pointer_id {
+                stick_apply_position(mut s, t.x, t.y)
+                return
+            }
+        }
+        s.reset()
+        return
+    }
+
+    for i in 0u64..touches.len() {
+        let t = touches[i]
+        if t.active && t.id >= 0i32 && stick_in_zone(s, t.x, t.y) {
+            s.pointer_id = t.id
+            s.active = true
+            if s.floating {
+                s.anchor_x = t.x
+                s.anchor_y = t.y
+            }
+            stick_apply_position(mut s, t.x, t.y)
+            return
+        }
+    }
+
+    s.pointer_id = -1i32
+    s.active = false
+    s.axis_x = 0.0f32
+    s.axis_y = 0.0f32
+    s.knob_x = s.anchor_x
+    s.knob_y = s.anchor_y
+}
+
+/// Single circular touch action button with independent pointer tracking and edge states.
+@derive(Copy)
+pub struct ActionButton {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub radius: f32 = 34.0f32
+    pub pointer_id: i32 = -1i32
+    pub pressed: bool = false
+    pub just_pressed: bool = false
+    pub just_released: bool = false
+}
+
+/// Cluster of up to 4 independent multi-touch action buttons.
+@derive(Copy)
+pub struct ActionPad {
+    pub buttons: [ActionButton; 4] = [
+        ActionButton {},
+        ActionButton {},
+        ActionButton {},
+        ActionButton {},
+    ]
+    pub count: u32 = 2u32
+}
+
+pub fn ActionPad.new_two(ax: f32, ay: f32, bx: f32, by: f32, radius: f32) -> ActionPad {
+    let r = if radius > 1.0f32 { radius } else { 34.0f32 }
+    ActionPad {
+        buttons: [
+            ActionButton { x: ax, y: ay, radius: r },
+            ActionButton { x: bx, y: by, radius: r },
+            ActionButton { radius: r },
+            ActionButton { radius: r },
+        ],
+        count: 2u32,
+    }
+}
+
+/// Positions the active action buttons ergonomically in the bottom-right corner.
+pub fn ActionPad.layout_bottom_right(
+    mut p: ActionPad,
+    vp_w: f32,
+    vp_h: f32,
+    right_inset: f32,
+    bottom_inset: f32,
+) {
+    let r0 = if p.buttons[0u64].radius > 1.0f32 { p.buttons[0u64].radius } else { 34.0f32 }
+    let r1 = if p.buttons[1u64].radius > 1.0f32 { p.buttons[1u64].radius } else { r0 }
+    let r2 = if p.buttons[2u64].radius > 1.0f32 { p.buttons[2u64].radius } else { r0 }
+    let r3 = if p.buttons[3u64].radius > 1.0f32 { p.buttons[3u64].radius } else { r0 }
+    let gap = 18.0f32
+
+    let x0 = vp_w - right_inset - r0
+    let y0 = vp_h - bottom_inset - r0
+    let x1 = x0 - (r0 + r1 + gap)
+    let y1 = y0 - r0 * 0.7f32
+    let x2 = x0
+    let y2 = y0 - (r0 + r2 + gap)
+    let x3 = x1
+    let y3 = y1 - (r1 + r3 + gap)
+
+    p.buttons[0u64].x = x0
+    p.buttons[0u64].y = y0
+    p.buttons[1u64].x = x1
+    p.buttons[1u64].y = y1
+    p.buttons[2u64].x = x2
+    p.buttons[2u64].y = y2
+    p.buttons[3u64].x = x3
+    p.buttons[3u64].y = y3
+}
+
+priv fn point_in_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> bool {
+    if !is_finite_f32(px) || !is_finite_f32(py) || r <= 0.0f32 { return false }
+    let dx = px - cx
+    let dy = py - cy
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn pointer_claimed_by_other(p: ActionPad, count: u64, self_idx: u64, id: i32) -> bool {
+    for j in 0u64..count {
+        if j != self_idx && p.buttons[j].pointer_id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Updates all active action buttons independently while ignoring `reserved_id`.
+pub fn ActionPad.update(mut p: ActionPad, touches: [TouchSample], reserved_id: i32) {
+    let n = if p.count > 4u32 { 4u64 } else { p.count.to_u64() }
+
+    for i in n..4u64 {
+        p.buttons[i].pointer_id = -1i32
+        p.buttons[i].pressed = false
+        p.buttons[i].just_pressed = false
+        p.buttons[i].just_released = false
+    }
+
+    let prev_pressed: [bool; 4] = [
+        p.buttons[0u64].pressed,
+        p.buttons[1u64].pressed,
+        p.buttons[2u64].pressed,
+        p.buttons[3u64].pressed,
+    ]
+
+    // Pass 1: validate already-captured pointers so other buttons cannot steal them.
+    for i in 0u64..n {
+        let pid = p.buttons[i].pointer_id
+        if pid < 0i32 || (reserved_id >= 0i32 && pid == reserved_id) {
+            p.buttons[i].pointer_id = -1i32
+            continue
+        }
+        let hold_r = (if p.buttons[i].radius > 1.0f32 { p.buttons[i].radius } else { 34.0f32 }) * 1.35f32
+        let still_held = false
+        for ti in 0u64..touches.len() {
+            let t = touches[ti]
+            if t.active && t.id == pid && point_in_circle(t.x, t.y, p.buttons[i].x, p.buttons[i].y, hold_r) {
+                still_held = true
+                break
+            }
+        }
+        if !still_held {
+            p.buttons[i].pointer_id = -1i32
+        }
+    }
+
+    // Pass 2: acquire unowned active touches inside each free button's radius.
+    for i in 0u64..n {
+        if p.buttons[i].pointer_id < 0i32 {
+            let hit_r = if p.buttons[i].radius > 1.0f32 { p.buttons[i].radius } else { 34.0f32 }
+            for ti in 0u64..touches.len() {
+                let t = touches[ti]
+                if !t.active || t.id < 0i32 { continue }
+                if reserved_id >= 0i32 && t.id == reserved_id { continue }
+                if pointer_claimed_by_other(p, n, i, t.id) { continue }
+                if point_in_circle(t.x, t.y, p.buttons[i].x, p.buttons[i].y, hit_r) {
+                    p.buttons[i].pointer_id = t.id
+                    break
+                }
+            }
+        }
+
+        let now_pressed = p.buttons[i].pointer_id >= 0i32
+        let was_pressed = prev_pressed[i]
+        p.buttons[i].pressed = now_pressed
+        p.buttons[i].just_pressed = !was_pressed && now_pressed
+        p.buttons[i].just_released = was_pressed && !now_pressed
+    }
+}
+
+pub fn ActionPad.is_pressed(p: ActionPad, idx: u64) -> bool {
+    if idx >= p.count.to_u64() || idx >= 4u64 { return false }
+    p.buttons[idx].pressed
+}
+
+pub fn ActionPad.just_pressed(p: ActionPad, idx: u64) -> bool {
+    if idx >= p.count.to_u64() || idx >= 4u64 { return false }
+    p.buttons[idx].just_pressed
+}
+
+pub fn ActionPad.just_released(p: ActionPad, idx: u64) -> bool {
+    if idx >= p.count.to_u64() || idx >= 4u64 { return false }
+    p.buttons[idx].just_released
+}

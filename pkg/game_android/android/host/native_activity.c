@@ -1930,6 +1930,57 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
     return 1;
 }
 
+static void blood_android_capture_touches(const AInputEvent *ev, float scale) {
+    if (!ev) return;
+    int32_t src = AInputEvent_getSource(ev);
+    if ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) return;
+    if ((src & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE &&
+        (src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) {
+        return;
+    }
+    bool is_touch = ((src & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) ||
+                    ((src & AINPUT_SOURCE_STYLUS) == AINPUT_SOURCE_STYLUS);
+    if (!is_touch) return;
+
+    int32_t raw_action = AMotionEvent_getAction(ev);
+    int32_t action = raw_action & AMOTION_EVENT_ACTION_MASK;
+    size_t count = AMotionEvent_getPointerCount(ev);
+    float s = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+
+    if (action == AMOTION_EVENT_ACTION_CANCEL || action == AMOTION_EVENT_ACTION_UP) {
+        platform_android_clear_touches();
+        return;
+    }
+
+    bool is_pointer_up = (action == AMOTION_EVENT_ACTION_POINTER_UP);
+    if (action != AMOTION_EVENT_ACTION_DOWN &&
+        action != AMOTION_EVENT_ACTION_POINTER_DOWN &&
+        action != AMOTION_EVENT_ACTION_MOVE &&
+        !is_pointer_up) {
+        return;
+    }
+
+    size_t leaving_idx = SIZE_MAX;
+    if (is_pointer_up) {
+        leaving_idx = (size_t)((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                               AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    }
+
+    GameTouchPoint pts[GAME_MAX_TOUCH_POINTS];
+    size_t out_n = 0u;
+    for (size_t i = 0u; i < count && out_n < GAME_MAX_TOUCH_POINTS; i++) {
+        if (i == leaving_idx) continue;
+        float x_dp = AMotionEvent_getX(ev, i) / s;
+        float y_dp = AMotionEvent_getY(ev, i) / s;
+        pts[out_n].id = AMotionEvent_getPointerId(ev, i);
+        pts[out_n].x = isfinite(x_dp) ? x_dp : 0.0f;
+        pts[out_n].y = isfinite(y_dp) ? y_dp : 0.0f;
+        pts[out_n].active = 1u;
+        out_n++;
+    }
+    platform_android_set_touches(pts, out_n);
+}
+
 static int blood_android_handle_input_pinned(
     BloodAndroidHost *host,
     uint64_t token,
@@ -1939,6 +1990,7 @@ static int blood_android_handle_input_pinned(
     int32_t type = AInputEvent_getType(ev);
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         float scale = host->scale > 0.0f ? host->scale : 1.0f;
+        blood_android_capture_touches(ev, scale);
         if (game_host_handle_motion_ext(ev, scale)) {
             if (host->active_pointer_id >= 0) {
                 int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
@@ -2041,6 +2093,7 @@ static void blood_android_on_start(ANativeActivity *activity) {
     if (host == NULL || host->destroyed) return;
     blood_android_pin(host);
     host->stopped = false;
+    platform_android_push_lifecycle(GAME_LIFECYCLE_FOREGROUNDED);
     if (host->window != NULL) {
         bool force = host->configure_pending && host->configure_force_resize;
         host->configure_pending = false;
@@ -2057,6 +2110,7 @@ static void blood_android_on_resume(ANativeActivity *activity) {
     bool was_paused = host->paused;
     host->paused = false;
     platform_android_on_resume(activity);
+    platform_android_push_lifecycle(GAME_LIFECYCLE_RESUMED);
     platform_android_set_audio_focus(!host->paused && host->window_focused);
     if (was_paused) {
         blood_android_bump_keyboard_show_seq(host);
@@ -2183,6 +2237,7 @@ static void blood_android_on_pause(ANativeActivity *activity) {
     blood_android_pin(host);
     host->paused = true;
     platform_android_on_pause();
+    platform_android_push_lifecycle(GAME_LIFECYCLE_PAUSED);
     platform_android_set_audio_focus(false);
     host->wants_frame = false;
     host->retry = false;
@@ -2201,6 +2256,8 @@ static void blood_android_on_stop(ANativeActivity *activity) {
     if (host == NULL || host->destroyed) return;
     blood_android_pin(host);
     host->stopped = true;
+    platform_android_clear_touches();
+    platform_android_push_lifecycle(GAME_LIFECYCLE_BACKGROUNDED);
     platform_android_set_audio_focus(false);
     host->wants_frame = false;
     host->retry = false;
@@ -2278,6 +2335,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         blood_android_bump_keyboard_show_seq(host);
         host->keyboard_shown_in_tap = false;
         blood_android_reset_pointer(host);
+        platform_android_clear_touches();
         game_host_reset_ext_input();
         game_audio_pause();
         platform_android_set_audio_focus(false);
@@ -2461,6 +2519,7 @@ static void blood_android_on_configuration_changed(ANativeActivity *activity) {
 
 static void blood_android_on_low_memory(ANativeActivity *activity) {
     (void)activity;
+    platform_android_push_lifecycle(GAME_LIFECYCLE_LOW_MEMORY);
 }
 
 BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(

@@ -1,0 +1,99 @@
+namespace game_render
+
+/// Converts a Fletch `Mesh3D` into `Scene3DVertex` + `u16` indices, baking a node transform into positions and normals.
+pub fn mesh_from_fletch_transformed(
+    mesh: view fletch_3d.Mesh3D,
+    transform: math.Mat4,
+) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let n = mesh.vertices.len()
+    let cap_v = if n > 65535u64 { 65535u64 } else { n }
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(cap_v)
+    for i in 0u64..cap_v {
+        let v = mesh.vertices[i]
+        let p = transform.transform_point3(v.pos)
+        let tn = transform.transform_vector3(v.normal)
+        let nl = (tn.x * tn.x + tn.y * tn.y + tn.z * tn.z).sqrt()
+        let nn = if nl > 1e-6f32 {
+            [tn.x / nl, tn.y / nl, tn.z / nl]
+        } else {
+            [0.0f32, 1.0f32, 0.0f32]
+        }
+        verts.push(Scene3DVertex {
+            pos: [p.x, p.y, p.z],
+            normal: nn,
+            uv: [v.uv.x, v.uv.y],
+        })
+    }
+    let inds: Vec<u16> = Vec.with_capacity(mesh.indices.len())
+    for idx in mesh.indices {
+        if idx.to_u64() < cap_v {
+            inds.push(idx.to_u16())
+        }
+    }
+    (move verts, move inds)
+}
+
+/// Parses binary glTF 2.0 (`.glb`) bytes via `fletch_3d.parse_glb_bytes` into uploadable `Scene3D` meshes.
+pub fn load_gltf_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Vec<u16>)>> {
+    let parsed = try {
+        fletch_3d.parse_glb_bytes(bytes)?
+    } catch {
+        _ => return .None,
+    }
+    let out: Vec<(Vec<Scene3DVertex>, Vec<u16>)> = Vec.with_capacity(parsed.parts.len())
+    for i in 0u64..parsed.parts.len() {
+        let part: view fletch_3d.ParsedGlbPart = parsed.parts[i]
+        let (verts, inds) = mesh_from_fletch_transformed(part.mesh, part.transform)
+        if verts.len() > 0u64 && inds.len() > 0u64 {
+            out.push((move verts, move inds))
+        }
+    }
+    if out.len() == 0u64 { .None } else { .Some(move out) }
+}
+
+/// Parses Wavefront `.obj` bytes via `fletch_3d.load_obj_bytes` into uploadable `Scene3D` meshes.
+pub fn load_obj_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Vec<u16>)>> {
+    let model = try {
+        fletch_3d.load_obj_bytes(bytes)?
+    } catch {
+        _ => return .None,
+    }
+    let out: Vec<(Vec<Scene3DVertex>, Vec<u16>)> = Vec.with_capacity(model.parts.len())
+    for i in 0u64..model.parts.len() {
+        let part: view fletch_3d.ModelPart = model.parts[i]
+        let (verts, inds) = mesh_from_fletch_transformed(part.mesh, part.transform)
+        if verts.len() > 0u64 && inds.len() > 0u64 {
+            out.push((move verts, move inds))
+        }
+    }
+    if out.len() == 0u64 { .None } else { .Some(move out) }
+}
+
+/// Auto-detects `.glb` (magic `"glTF"`) or Wavefront `.obj` bytes and converts into `Scene3D` meshes.
+pub fn load_model_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Vec<u16>)>> {
+    if bytes.len() >= 4u64 && bytes[0u64] == 0x67u8 && bytes[1u64] == 0x6Cu8 && bytes[2u64] == 0x54u8 && bytes[3u64] == 0x46u8 {
+        load_gltf_scene_meshes(bytes)
+    } else {
+        load_obj_scene_meshes(bytes)
+    }
+}
+
+/// Parses binary glTF 2.0 (`.glb`) bytes and merges all primitives into a single indexed mesh (capped at 65,535 vertices).
+pub fn load_gltf_merged_mesh(bytes: [u8]) -> Option<(Vec<Scene3DVertex>, Vec<u16>)> {
+    let .Some(parts) = load_gltf_scene_meshes(bytes) else { return .None }
+    let verts: Vec<Scene3DVertex> = []
+    let inds: Vec<u16> = []
+    for i in 0u64..parts.len() {
+        let pv = parts[i].0
+        let pi = parts[i].1
+        if verts.len() + pv.len() > 65535u64 { break }
+        let base = verts.len().to_u16()
+        for v in pv {
+            verts.push(v)
+        }
+        for idx in pi {
+            inds.push(base + idx)
+        }
+    }
+    if verts.len() == 0u64 || inds.len() == 0u64 { .None } else { .Some((move verts, move inds)) }
+}

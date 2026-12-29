@@ -1,0 +1,88 @@
+namespace game_hud
+
+@derive(Copy, Eq)
+enum TestControlsMsg {
+    Noop,
+}
+
+test "virtual_controls paints non-blocking overlay with stick and action buttons" {
+    let v = ui.View.new<TestControlsMsg>(128u64, 420.0f32, 840.0f32)
+    v.begin()
+
+    let stick = game_core.VirtualStick.new(56.0f32, true)
+    stick.set_home(96.0f32, 690.0f32)
+
+    let pad = game_core.ActionPad.new_two(0.0f32, 0.0f32, 0.0f32, 0.0f32, 34.0f32)
+    pad.layout_bottom_right(420.0f32, 840.0f32, 20.0f32, 40.0f32)
+
+    let labels: [str; 2] = ["A", "B"]
+    let colors: [u32; 2] = [0x4fd1a5u32, 0xff7a6bu32]
+    virtual_controls(mut v, stick, pad, labels, colors)
+
+    // 2 rects for stick (outer ring + inner knob) + 2 rects for action buttons = 4 paints
+    assert v.decl.paints.len() == 4u64
+    // 2 centered labels for A and B
+    assert v.decl.paint_texts.len() == 2u64
+    // Circular radii match stick and button radii
+    assert v.decl.paints[0u64].mark.radius == 56.0f32
+    assert v.decl.paints[2u64].mark.radius == 34.0f32
+    assert v.decl.paints[3u64].mark.radius == 34.0f32
+}
+
+test "virtual_controls highlights active stick and pressed buttons" {
+    let stick = game_core.VirtualStick.new(56.0f32, true)
+    stick.set_zone(220.0f32, 120.0f32, 820.0f32)
+    stick.set_home(96.0f32, 690.0f32)
+
+    let pad = game_core.ActionPad.new_two(340.0f32, 720.0f32, 250.0f32, 690.0f32, 34.0f32)
+    let labels: [str; 2] = ["JUMP", "DASH"]
+    let colors: [u32; 2] = [0x4fd1a5u32, 0xff7a6bu32]
+
+    // Idle frame
+    let v_idle = ui.View.new<TestControlsMsg>(128u64, 420.0f32, 840.0f32)
+    v_idle.begin()
+    virtual_controls(mut v_idle, stick, pad, labels, colors)
+
+    // Active stick + pressed A button frame
+    let touches: [game_core.TouchSample; 2] = [
+        game_core.TouchSample { id: 1i32, x: 100.0f32, y: 680.0f32, active: true },
+        game_core.TouchSample { id: 2i32, x: 340.0f32, y: 720.0f32, active: true },
+    ]
+    stick.update(touches)
+    pad.update(touches, stick.pointer_id)
+    assert stick.active
+    assert pad.is_pressed(0u64)
+    assert !pad.is_pressed(1u64)
+
+    let v_act = ui.View.new<TestControlsMsg>(128u64, 420.0f32, 840.0f32)
+    v_act.begin()
+    virtual_controls(mut v_act, stick, pad, labels, colors)
+
+    assert v_act.decl.paints.len() == 4u64
+    assert v_act.decl.paint_texts.len() == 2u64
+    // Active knob and pressed button A are brighter/higher alpha than idle
+    assert v_act.decl.paints[1u64].mark.fill.a > v_idle.decl.paints[1u64].mark.fill.a
+    assert v_act.decl.paints[2u64].mark.fill.a > v_idle.decl.paints[2u64].mark.fill.a
+    // Unpressed button B stays at idle alpha
+    assert v_act.decl.paints[3u64].mark.fill.a == v_idle.decl.paints[3u64].mark.fill.a
+}
+
+test "virtual_controls handles fewer labels or colors than button count safely" {
+    let v = ui.View.new<TestControlsMsg>(128u64, 420.0f32, 840.0f32)
+    v.begin()
+
+    let stick = game_core.VirtualStick.new(50.0f32, false)
+    stick.set_home(90.0f32, 700.0f32)
+
+    let pad = game_core.ActionPad.new_two(0.0f32, 0.0f32, 0.0f32, 0.0f32, 30.0f32)
+    pad.count = 3u32
+    pad.layout_bottom_right(420.0f32, 840.0f32, 20.0f32, 40.0f32)
+
+    let labels: [str; 1] = ["GO"]
+    let colors: [u32; 0] = []
+    virtual_controls(mut v, stick, pad, labels, colors)
+
+    // 2 stick paints + 3 button paints = 5 paints, only 1 label text
+    assert v.decl.paints.len() == 5u64
+    assert v.decl.paint_texts.len() == 1u64
+}

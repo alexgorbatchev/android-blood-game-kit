@@ -3,6 +3,48 @@ namespace game_platform
 const GRAVITY_MPS2: f32 = 9.80665f32
 const MAX_HOST_BLOB_BYTES: u64 = 67_108_864u64
 const MAX_TGA_PIXELS: u64 = 67_108_864u64
+pub const MAX_TOUCH_POINTS: u64 = 8u64
+
+@repr(C)
+@derive(Copy)
+pub struct TouchPoint {
+    pub id: i32 = -1i32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub active: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub enum LifecycleEvent {
+    None,
+    Paused,
+    Resumed,
+    Backgrounded,
+    Foregrounded,
+    LowMemory,
+}
+
+pub fn LifecycleEvent.from_u32(code: u32) -> LifecycleEvent {
+    match code {
+        1u32 => .Paused
+        2u32 => .Resumed
+        3u32 => .Backgrounded
+        4u32 => .Foregrounded
+        5u32 => .LowMemory
+        _ => .None
+    }
+}
+
+pub fn LifecycleEvent.to_u32(ev: LifecycleEvent) -> u32 {
+    match ev {
+        .None => 0u32
+        .Paused => 1u32
+        .Resumed => 2u32
+        .Backgrounded => 3u32
+        .Foregrounded => 4u32
+        .LowMemory => 5u32
+    }
+}
 
 @repr(C)
 @derive(Copy)
@@ -52,6 +94,13 @@ extern service PlatformHost {
     fn set_back_intercept(enabled: bool) = "game_host_set_back_intercept"
     fn poll_back_pressed() -> bool = "game_host_poll_back_pressed"
     fn has_audio_focus() -> bool = "game_host_has_audio_focus"
+    fn poll_touches(mut out: [TouchPoint]) -> u32 = "game_host_poll_touches"
+    fn poll_lifecycle() -> u32 = "game_host_poll_lifecycle"
+    fn crash_log_size() -> i64 = "game_host_crash_log_size"
+    fn crash_log_read(mut out: [u8]) -> i64 = "game_host_crash_log_read"
+    fn crash_log_write(msg: [u8]) -> bool = "game_host_crash_log_write"
+    fn crash_log_clear() -> bool = "game_host_crash_log_clear"
+    fn set_sim_tilt(tx: f32, ty: f32) = "game_host_set_sim_tilt"
 }
 
 pub fn load_save_bytes(slot: str) -> Option<Vec<u8>> needs { PlatformHost } {
@@ -157,6 +206,67 @@ pub fn poll_back_pressed() -> bool needs { PlatformHost } {
 
 pub fn has_audio_focus() -> bool needs { PlatformHost } {
     PlatformHost.has_audio_focus()
+}
+
+priv fn clamp_touch_count(raw: u32, cap: u64) -> u64 {
+    let n = raw.to_u64()
+    if n > cap { cap } else { n }
+}
+
+priv fn decode_crash_log_bytes(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() == 0u64 { return .None }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn clamp_sim_tilt(tx: f32, ty: f32) -> (f32, f32) {
+    (clamp_unit(tx), clamp_unit(ty))
+}
+
+pub fn poll_touches() -> Vec<TouchPoint> needs { PlatformHost } {
+    let buf: Vec<TouchPoint> = Vec.filled(MAX_TOUCH_POINTS, TouchPoint {})
+    let count = clamp_touch_count(PlatformHost.poll_touches(mut buf.view_of_mut()), buf.len())
+    if count < buf.len() {
+        buf.truncate(count)
+    }
+    move buf
+}
+
+pub fn poll_lifecycle() -> LifecycleEvent needs { PlatformHost } {
+    LifecycleEvent.from_u32(PlatformHost.poll_lifecycle())
+}
+
+pub fn read_crash_log() -> Option<str> needs { PlatformHost } {
+    let raw_size = PlatformHost.crash_log_size()
+    if raw_size <= 0i64 { return .None }
+    let size = raw_size.to_u64()
+    if size > MAX_HOST_BLOB_BYTES { return .None }
+    let buf: Vec<u8> = Vec.filled(size, 0u8)
+    let got = PlatformHost.crash_log_read(mut buf.view_of_mut())
+    if got <= 0i64 { return .None }
+    let got_u = got.to_u64()
+    if got_u < buf.len() {
+        buf.truncate(got_u)
+    }
+    decode_crash_log_bytes(buf)
+}
+
+pub fn write_crash_log(msg: str) -> bool needs { PlatformHost } {
+    if msg.len() == 0u64 { return false }
+    let bytes = std.bytes.of_str(msg)
+    PlatformHost.crash_log_write(bytes.view_of())
+}
+
+pub fn clear_crash_log() -> bool needs { PlatformHost } {
+    PlatformHost.crash_log_clear()
+}
+
+pub fn set_sim_tilt(tx: f32, ty: f32) needs { PlatformHost } {
+    let clamped = clamp_sim_tilt(tx, ty)
+    PlatformHost.set_sim_tilt(clamped.0, clamped.1)
 }
 
 priv fn clamp_unit(v: f32) -> f32 {

@@ -1,0 +1,134 @@
+namespace game_hud
+
+test "viewport_class matches foldable breakpoints and handles edge values" {
+    // Pixel Fold cover (~412dp) and phones
+    assert viewport_class(320.0f32) == .Compact
+    assert viewport_class(412.0f32) == .Compact
+    assert viewport_class(599.9f32) == .Compact
+
+    // Medium breakpoint [600, 840)
+    assert viewport_class(600.0f32) == .Medium
+    assert viewport_class(720.0f32) == .Medium
+    assert viewport_class(839.9f32) == .Medium
+
+    // Expanded breakpoint >= 840 (Pixel Fold unfolded ~1006dp, tablets, desktop)
+    assert viewport_class(840.0f32) == .Expanded
+    assert viewport_class(1006.0f32) == .Expanded
+    assert viewport_class(1440.0f32) == .Expanded
+
+    // Degenerate / non-finite widths fall back safely to Compact
+    assert viewport_class(0.0f32) == .Compact
+    assert viewport_class(-100.0f32) == .Compact
+    assert viewport_class(0.0f32 / 0.0f32) == .Compact
+    assert viewport_class(1.0f32 / 0.0f32) == .Compact
+}
+
+test "is_landscape detects orientation and rejects square or invalid viewports" {
+    // Cover portrait vs rotated landscape
+    assert !is_landscape(412.0f32, 915.0f32)
+    assert is_landscape(915.0f32, 412.0f32)
+
+    // Unfolded Fold landscape vs portrait
+    assert is_landscape(1006.0f32, 842.0f32)
+    assert !is_landscape(842.0f32, 1006.0f32)
+
+    // Square and invalid dimensions are not landscape
+    assert !is_landscape(840.0f32, 840.0f32)
+    assert !is_landscape(0.0f32, 0.0f32)
+    assert !is_landscape(400.0f32, 0.0f32)
+    assert !is_landscape(-100.0f32, -200.0f32)
+    assert !is_landscape(0.0f32 / 0.0f32, 400.0f32)
+    assert !is_landscape(400.0f32, 1.0f32 / 0.0f32)
+}
+
+test "hud_panel_max_width fills Compact and caps Medium and Expanded cleanly" {
+    let sa = SafeArea { left: 12.0f32, top: 82.0f32, right: 12.0f32, bottom: 52.0f32 }
+
+    // Compact: full inner width (412 - 24 = 388)
+    assert (hud_panel_max_width(412.0f32, sa) - 388.0f32).abs() < 0.001f32
+    // Compact near 600 boundary: 590 - 24 = 566 (not capped below full inner width)
+    assert (hud_panel_max_width(590.0f32, sa) - 566.0f32).abs() < 0.001f32
+
+    // Medium: capped at 560pt
+    assert (hud_panel_max_width(600.0f32, sa) - 560.0f32).abs() < 0.001f32
+    assert (hud_panel_max_width(760.0f32, sa) - 560.0f32).abs() < 0.001f32
+
+    // Medium with large safe-area insets still respects available inner width
+    let wide_insets = SafeArea { left: 60.0f32, top: 20.0f32, right: 60.0f32, bottom: 20.0f32 }
+    assert (hud_panel_max_width(620.0f32, wide_insets) - 500.0f32).abs() < 0.001f32
+
+    // Expanded (Pixel Fold unfolded ~1006dp): capped at 640pt
+    assert (hud_panel_max_width(840.0f32, sa) - 640.0f32).abs() < 0.001f32
+    assert (hud_panel_max_width(1006.0f32, sa) - 640.0f32).abs() < 0.001f32
+
+    // Huge insets or invalid inputs never go negative
+    let huge = SafeArea { left: 300.0f32, top: 0.0f32, right: 300.0f32, bottom: 0.0f32 }
+    assert hud_panel_max_width(412.0f32, huge) == 0.0f32
+    assert hud_panel_max_width(0.0f32, sa) == 0.0f32
+    assert hud_panel_max_width(0.0f32 / 0.0f32, sa) == 0.0f32
+}
+
+test "modal_card_width returns 280pt on Compact, 340pt on Medium/Expanded, and clamps narrow viewports" {
+    // Standard Compact phones
+    assert (modal_card_width(360.0f32) - 280.0f32).abs() < 0.001f32
+    assert (modal_card_width(412.0f32) - 280.0f32).abs() < 0.001f32
+    assert (modal_card_width(599.0f32) - 280.0f32).abs() < 0.001f32
+
+    // Medium and Expanded
+    assert (modal_card_width(600.0f32) - 340.0f32).abs() < 0.001f32
+    assert (modal_card_width(840.0f32) - 340.0f32).abs() < 0.001f32
+    assert (modal_card_width(1006.0f32) - 340.0f32).abs() < 0.001f32
+
+    // Narrow viewports clamp safely below 280pt with horizontal margin
+    let narrow = modal_card_width(260.0f32)
+    assert narrow > 0.0f32 && narrow < 260.0f32
+    assert (narrow - 228.0f32).abs() < 0.001f32
+
+    // Extremely narrow or invalid viewports return 0
+    assert modal_card_width(20.0f32) == 0.0f32
+    assert modal_card_width(0.0f32) == 0.0f32
+    assert modal_card_width(-50.0f32) == 0.0f32
+    assert modal_card_width(0.0f32 / 0.0f32) == 0.0f32
+}
+
+test "responsive_columns fits columns cleanly and clamps bounds" {
+    // Phone cover vs unfolded Fold
+    assert responsive_columns(412.0f32, 140.0f32, 4u32) == 2u32
+    assert responsive_columns(1006.0f32, 140.0f32, 4u32) == 4u32
+    assert responsive_columns(1006.0f32, 200.0f32, 6u32) == 5u32
+
+    // Exact division boundary
+    assert responsive_columns(420.0f32, 140.0f32, 4u32) == 3u32
+
+    // Narrower than one column still returns 1 when max_cols >= 1
+    assert responsive_columns(100.0f32, 140.0f32, 4u32) == 1u32
+    assert responsive_columns(412.0f32, 140.0f32, 1u32) == 1u32
+
+    // Zero max_cols returns 0
+    assert responsive_columns(412.0f32, 140.0f32, 0u32) == 0u32
+
+    // Non-positive or non-finite inputs fall back safely to 1 without overflow
+    assert responsive_columns(0.0f32, 140.0f32, 4u32) == 1u32
+    assert responsive_columns(412.0f32, 0.0f32, 4u32) == 1u32
+    assert responsive_columns(412.0f32, -10.0f32, 4u32) == 1u32
+    assert responsive_columns(0.0f32 / 0.0f32, 140.0f32, 4u32) == 1u32
+    assert responsive_columns(1.0e30f32, 1.0f32, 6u32) == 6u32
+}
+
+test "hud_inner_width subtracts panel horizontal padding from capped HUD panel width" {
+    let sa = SafeArea { left: 12.0f32, top: 82.0f32, right: 12.0f32, bottom: 52.0f32 }
+
+    // Compact: (412 - 24) - 2*10 = 368
+    assert (hud_inner_width(412.0f32, sa, 10.0f32) - 368.0f32).abs() < 0.001f32
+    // Medium: 560 - 2*10 = 540
+    assert (hud_inner_width(720.0f32, sa, 10.0f32) - 540.0f32).abs() < 0.001f32
+    // Expanded: 640 - 2*10 = 620
+    assert (hud_inner_width(1006.0f32, sa, 10.0f32) - 620.0f32).abs() < 0.001f32
+
+    // Excessive padding clamps to 0
+    assert hud_inner_width(412.0f32, sa, 250.0f32) == 0.0f32
+
+    // Negative or NaN padding is treated as 0
+    assert (hud_inner_width(412.0f32, sa, -5.0f32) - 388.0f32).abs() < 0.001f32
+    assert (hud_inner_width(412.0f32, sa, 0.0f32 / 0.0f32) - 388.0f32).abs() < 0.001f32
+}

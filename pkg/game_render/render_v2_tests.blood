@@ -1,0 +1,192 @@
+namespace game_render
+
+priv fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-4f32
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, v.to_bits())
+}
+
+priv fn build_minimal_triangle_glb() -> Vec<u8> {
+    let bin: Vec<u8> = []
+    // 3 vertices (36 bytes): (0,0,0), (1,0,0), (0,1,0)
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32)
+    // 3 u16 indices (6 bytes) + 2 bytes padding to 4-byte boundary -> 44 bytes total
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 1u16); push_u16_le(mut bin, 2u16)
+    bin.push(0u8); bin.push(0u8)
+
+    let json_str = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":44}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}"
+    let json_bytes: Vec<u8> = std.bytes.of_str(json_str)
+    while (json_bytes.len() % 4u64) != 0u64 {
+        json_bytes.push(0x20u8)
+    }
+
+    let total_len = (12u64 + 8u64 + json_bytes.len() + 8u64 + bin.len()).to_u32()
+    let glb: Vec<u8> = Vec.with_capacity(total_len.to_u64())
+    // GLB header: magic "glTF", version 2, total length
+    push_u32_le(mut glb, 0x46546C67u32)
+    push_u32_le(mut glb, 2u32)
+    push_u32_le(mut glb, total_len)
+    // JSON chunk
+    push_u32_le(mut glb, json_bytes.len().to_u32())
+    push_u32_le(mut glb, 0x4E4F534Au32)
+    for b in json_bytes { glb.push(b) }
+    // BIN chunk
+    push_u32_le(mut glb, bin.len().to_u32())
+    push_u32_le(mut glb, 0x004E4942u32)
+    for b in bin { glb.push(b) }
+    move glb
+}
+
+test "renderer v2 caps flags and backwards-compatible instance defaults" {
+    assert SCENE3D_MAX_MESHES == 64u32
+    assert SCENE3D_MAX_TEXTURES == 32u32
+    assert SCENE3D_MAX_INSTANCES == 2048u32
+    assert SCENE3D_TEX_MASK == 0x1Fu32
+    assert FLAG_ALPHA_BLEND == 0x400u32
+    assert FLAG_UNLIT == 0x800u32
+
+    // Backwards-compatible literal without uv_rect uses default [0, 0, 1, 1]
+    let inst = Scene3DInstance {
+        pos: [1.0f32, 2.0f32, 3.0f32],
+        shape: shape_with_tex(SHAPE_BOX | FLAG_ALPHA_BLEND | FLAG_UNLIT, 31u32),
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        color_rgba: rgba_from_rgb_alpha(0x112233u32, 0.5f32),
+        material: default_material(),
+    }
+    assert approx(inst.uv_rect[0], 0.0f32)
+    assert approx(inst.uv_rect[1], 0.0f32)
+    assert approx(inst.uv_rect[2], 1.0f32)
+    assert approx(inst.uv_rect[3], 1.0f32)
+
+    // 5-bit texture slot extraction up to 31
+    assert ((inst.shape >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 31u32
+    assert (inst.shape & FLAG_ALPHA_BLEND) != 0u32
+    assert (inst.shape & FLAG_UNLIT) != 0u32
+    assert ((shape_with_tex(SHAPE_SPHERE, 32u32) >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 0u32
+}
+
+test "rgba_from_rgb_alpha packs rgb and clamps alpha" {
+    assert rgba_from_rgb_alpha(0xFF8800u32, 1.0f32) == 0xFF8800FFu32
+    assert rgba_from_rgb_alpha(0xFF8800u32, 0.0f32) == 0xFF880000u32
+    assert rgba_from_rgb_alpha(0x123456u32, 0.5f32) == 0x12345680u32
+    assert rgba_from_rgb_alpha(0xABCDEFu32, -2.0f32) == 0xABCDEF00u32
+    assert rgba_from_rgb_alpha(0xABCDEFu32, 5.0f32) == 0xABCDEFFFu32
+}
+
+test "PointLight defaults disabled and constructor sets fields" {
+    let off = PointLight {}
+    assert approx(off.pos_radius[3], 0.0f32)
+    assert approx(off.color_intensity[3], 0.0f32)
+    assert approx(off.color_intensity[0], 1.0f32)
+
+    let l = PointLight.new(1.0f32, 2.0f32, 3.0f32, 8.0f32, 1.0f32, 0.5f32, 0.25f32, 3.5f32)
+    assert approx(l.pos_radius[0], 1.0f32)
+    assert approx(l.pos_radius[1], 2.0f32)
+    assert approx(l.pos_radius[2], 3.0f32)
+    assert approx(l.pos_radius[3], 8.0f32)
+    assert approx(l.color_intensity[1], 0.5f32)
+    assert approx(l.color_intensity[3], 3.5f32)
+}
+
+test "SpriteAtlas maps grid frames to UV sub-rects" {
+    let atlas = SpriteAtlas.new(19u32, 4u32, 2u32)
+    assert atlas.frame_count() == 8u32
+
+    let r0 = atlas.uv_rect(0u32)
+    assert approx(r0[0], 0.0f32) && approx(r0[1], 0.0f32) && approx(r0[2], 0.25f32) && approx(r0[3], 0.5f32)
+
+    let r5 = atlas.uv_rect(5u32) // row 1, col 1
+    assert approx(r5[0], 0.25f32) && approx(r5[1], 0.5f32) && approx(r5[2], 0.25f32) && approx(r5[3], 0.5f32)
+
+    // Wraps modulo total frames
+    let r8 = atlas.uv_rect(8u32)
+    assert approx(r8[0], 0.0f32) && approx(r8[1], 0.0f32)
+
+    let sp = sprite_instance(
+        atlas,
+        5u32,
+        [2.0f32, 1.0f32, -3.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        4.0f32,
+        2.0f32,
+        rgba_from_rgb_alpha(0xFFFFFFu32, 0.75f32),
+    )
+    assert ((sp.shape >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 19u32
+    assert (sp.shape & FLAG_ALPHA_BLEND) != 0u32
+    assert (sp.shape & FLAG_UNLIT) != 0u32
+    assert approx(sp.scale[0], 2.0f32) && approx(sp.scale[1], 1.0f32)
+    assert approx(sp.uv_rect[0], 0.25f32) && approx(sp.uv_rect[1], 0.5f32)
+}
+
+test "SpriteAnim handles looping and one-shot playback" {
+    let loop_anim = SpriteAnim.new(4u32, 3u32, 10.0f32, true)
+    assert loop_anim.current_frame() == 4u32
+    assert loop_anim.advance(0.11f32) == 5u32
+    assert loop_anim.advance(0.10f32) == 6u32
+    assert loop_anim.advance(0.10f32) == 4u32
+    assert !loop_anim.finished
+
+    let oneshot = SpriteAnim.new(2u32, 3u32, 10.0f32, false)
+    assert oneshot.advance(0.15f32) == 3u32
+    assert !oneshot.finished
+    assert oneshot.advance(0.50f32) == 4u32
+    assert oneshot.finished
+    oneshot.reset()
+    assert !oneshot.finished && oneshot.current_frame() == 2u32
+}
+
+test "build_quad_mesh produces valid double-sided quad" {
+    let (verts, inds) = build_quad_mesh()
+    assert verts.len() == 8u64
+    assert inds.len() == 12u64
+    for idx in inds {
+        assert idx.to_u64() < verts.len()
+    }
+}
+
+test "gltf and obj helpers load valid meshes and reject invalid bytes" {
+    let glb = build_minimal_triangle_glb()
+    let .Some(parts) = load_gltf_scene_meshes(glb) else {
+        assert false
+        return
+    }
+    assert parts.len() == 1u64
+    assert parts[0u64].0.len() == 3u64
+    assert parts[0u64].1.len() == 3u64
+
+    let .Some((mv, mi)) = load_gltf_merged_mesh(glb) else {
+        assert false
+        return
+    }
+    assert mv.len() == 3u64 && mi.len() == 3u64
+
+    let obj_src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    let obj_bytes = std.bytes.of_str(obj_src)
+    let .Some(obj_parts) = load_model_scene_meshes(obj_bytes) else {
+        assert false
+        return
+    }
+    assert obj_parts.len() == 1u64
+    assert obj_parts[0u64].0.len() == 3u64
+    assert obj_parts[0u64].1.len() == 3u64
+
+    let bad: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert load_gltf_scene_meshes(bad) is .None
+}

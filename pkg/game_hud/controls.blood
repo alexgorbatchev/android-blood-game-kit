@@ -1,0 +1,143 @@
+namespace game_hud
+
+priv fn default_button_rgb(idx: u64) -> u32 {
+    match idx {
+        0u64 => 0x4fd1a5u32
+        1u64 => 0xff7a6bu32
+        2u64 => 0x5b9dffu32
+        _ => 0xffc857u32
+    }
+}
+
+/// Renders translucent virtual thumbstick and circular action buttons in a
+/// non-blocking overlay layer using `paint_rect` and Maple Mono `paint_text`.
+pub fn virtual_controls<Msg>(
+    mut v: ui.View<Msg>,
+    stick: game_core.VirtualStick,
+    pad: game_core.ActionPad,
+    labels: [str],
+    colors_rgb: [u32],
+) {
+    let layer_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+
+    v.col("virtual_controls", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        // Virtual thumbstick outer ring + inner knob
+        if stick.radius > 1.0f32
+            && stick.anchor_x == stick.anchor_x
+            && stick.anchor_y == stick.anchor_y
+            && stick.knob_x == stick.knob_x
+            && stick.knob_y == stick.knob_y
+        {
+            let r = stick.radius
+            let outer_d = r * 2.0f32
+            let ring_fill = if stick.active {
+                ui.Color.from_rgb(0x141c2bu32, 0.48f32)
+            } else {
+                ui.Color.from_rgb(0x0c1018u32, 0.34f32)
+            }
+            let ring_border = if stick.active {
+                ui.Color.from_rgb(0x5b9dffu32, 0.72f32)
+            } else {
+                ui.Color.from_rgb(0xffffffu32, 0.24f32)
+            }
+            let ring_border_w = if stick.active { 2.0f32 } else { 1.5f32 }
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: stick.anchor_x - r, y: stick.anchor_y - r, w: outer_d, h: outer_d },
+                fill: ring_fill,
+                radius: r,
+                border_w: ring_border_w,
+                border_color: ring_border,
+            })
+
+            let knob_r = r * 0.42f32
+            let knob_d = knob_r * 2.0f32
+            let knob_fill = if stick.active {
+                ui.Color.from_rgb(0xf8fafcu32, 0.86f32)
+            } else {
+                ui.Color.from_rgb(0xe2e8f0u32, 0.38f32)
+            }
+            let knob_border = if stick.active {
+                ui.Color.from_rgb(0x5b9dffu32, 0.95f32)
+            } else {
+                ui.Color.from_rgb(0xffffffu32, 0.44f32)
+            }
+            let knob_border_w = if stick.active { 1.5f32 } else { 1.0f32 }
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: stick.knob_x - knob_r, y: stick.knob_y - knob_r, w: knob_d, h: knob_d },
+                fill: knob_fill,
+                radius: knob_r,
+                border_w: knob_border_w,
+                border_color: knob_border,
+            })
+        }
+
+        // Circular action buttons + centered Maple Mono labels
+        let btn_count = if pad.count > 4u32 { 4u64 } else { pad.count.to_u64() }
+        for i in 0u64..btn_count {
+            let btn = pad.buttons[i]
+            if btn.radius <= 1.0f32 || !(btn.x == btn.x) || !(btn.y == btn.y) { continue }
+
+            let rgb = if i < colors_rgb.len() { colors_rgb[i] } else { default_button_rgb(i) }
+            let br = btn.radius
+            let bd = br * 2.0f32
+
+            let btn_fill = if btn.pressed {
+                ui.Color.from_rgb(rgb, 0.82f32)
+            } else {
+                ui.Color.from_rgb(0x0c1018u32, 0.54f32)
+            }
+            let btn_border = if btn.pressed {
+                ui.Color.from_rgb(0xffffffu32, 0.92f32)
+            } else {
+                ui.Color.from_rgb(rgb, 0.72f32)
+            }
+            let btn_border_w = if btn.pressed { 2.0f32 } else { 1.5f32 }
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: btn.x - br, y: btn.y - br, w: bd, h: bd },
+                fill: btn_fill,
+                radius: br,
+                border_w: btn_border_w,
+                border_color: btn_border,
+            })
+
+            if i < labels.len() {
+                let lbl = labels[i]
+                if lbl.len() > 0u64 {
+                    let font_pt = if lbl.len() <= 2u64 { 14.0f32 } else { 11.0f32 }
+                    let lbl_font = ui.Font {
+                        size_pt: font_pt,
+                        face: FACE_BOLD,
+                        explicit_face: true,
+                        align: .Center,
+                    }
+                    let measured = v.measure_text(lbl, lbl_font)
+                    let inner_w = if bd > 8.0f32 { bd - 8.0f32 } else { bd }
+                    let txt_w = if measured > inner_w { measured } else { inner_w }
+                    let txt_h = font_pt * 1.25f32
+                    let txt_color = if btn.pressed {
+                        ui.Color.from_rgb(0xffffffu32, 1.0f32)
+                    } else {
+                        ui.Color.from_rgb(0xf2f5fau32, 0.92f32)
+                    }
+
+                    let _ = v.paint_text(lbl, ui.PaintText {
+                        at: ui.Rect {
+                            x: btn.x - txt_w * 0.5f32,
+                            y: btn.y - txt_h * 0.5f32,
+                            w: txt_w,
+                            h: txt_h,
+                        },
+                        color: txt_color,
+                        font: lbl_font,
+                    })
+                }
+            }
+        }
+    }
+}

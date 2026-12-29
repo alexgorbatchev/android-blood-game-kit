@@ -22,9 +22,11 @@ typedef struct FrameUbo {
     float light_vp[16];
     float eye_and_flags[4];
     float light_dir_amb[4];
+    float point_pos_radius[SCENE3D_MAX_POINT_LIGHTS][4];
+    float point_col_int[SCENE3D_MAX_POINT_LIGHTS][4];
 } FrameUbo;
 
-_Static_assert(sizeof(FrameUbo) == 160u, "FrameUbo must be 160 bytes");
+_Static_assert(sizeof(FrameUbo) == 288u, "FrameUbo must be 288 bytes");
 
 typedef struct GpuMesh {
     VkBuffer vb;
@@ -116,6 +118,7 @@ struct Scene3DVk {
     VkPipelineLayout pipeline_layout;
     VkRenderPass render_pass;
     VkPipeline pipeline;
+    VkPipeline pipeline_alpha;
     VkFormat color_format;
     bool encoded;
 
@@ -136,6 +139,8 @@ static Scene3DCamera g_cam = {
 };
 static Scene3DInstance g_insts[SCENE3D_MAX_INSTANCES];
 static uint32_t g_inst_count = 0u;
+static Scene3DPointLight g_point_lights[SCENE3D_MAX_POINT_LIGHTS];
+static uint32_t g_point_light_count = 0u;
 static CpuMeshSlot g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen_counter = 1u;
@@ -151,7 +156,22 @@ void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, siz
     g_inst_count = (uint32_t)count;
 }
 
-void game_render_clear(void) { g_inst_count = 0u; }
+void game_render_set_lights(const Scene3DPointLight *lights, size_t count) {
+    memset(g_point_lights, 0, sizeof(g_point_lights));
+    if (lights == NULL || count == 0u) {
+        g_point_light_count = 0u;
+        return;
+    }
+    if (count > SCENE3D_MAX_POINT_LIGHTS) count = SCENE3D_MAX_POINT_LIGHTS;
+    memcpy(g_point_lights, lights, count * sizeof(Scene3DPointLight));
+    g_point_light_count = (uint32_t)count;
+}
+
+void game_render_clear(void) {
+    g_inst_count = 0u;
+    g_point_light_count = 0u;
+    memset(g_point_lights, 0, sizeof(g_point_lights));
+}
 
 uint32_t game_render_upload_mesh(
     uint32_t slot, const Scene3DVertex *verts, size_t vcount, const uint16_t *indices, size_t icount) {
@@ -406,7 +426,8 @@ static void s3d_build_light_vp(const float light_dir[3], const Scene3DInstance *
     // Cover full arena corners (26m radius), expanding smoothly if casters venture farther.
     float half = 26.0f;
     for (uint32_t i = 0u; i < count; i++) {
-        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u ||
+            (insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
         float r = hypotf(insts[i].pos[0], insts[i].pos[2]) +
             fmaxf(insts[i].scale[0], fmaxf(insts[i].scale[1], insts[i].scale[2])) + 2.0f;
         if (r > half) half = r;
@@ -555,7 +576,7 @@ static bool s3d_init_shadow(Scene3DVk *s) {
         { 0u, sizeof(Scene3DVertex), VK_VERTEX_INPUT_RATE_VERTEX },
         { 1u, sizeof(Scene3DInstance), VK_VERTEX_INPUT_RATE_INSTANCE },
     };
-    const VkVertexInputAttributeDescription attrs[7] = {
+    const VkVertexInputAttributeDescription attrs[8] = {
         { 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, pos) },
         { 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, normal) },
         { 2u, 0u, VK_FORMAT_R32G32_SFLOAT,    (uint32_t)offsetof(Scene3DVertex, uv) },
@@ -563,11 +584,12 @@ static bool s3d_init_shadow(Scene3DVk *s) {
         { 4u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, quat) },
         { 5u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, scale) },
         { 6u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, material) },
+        { 7u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, uv_rect) },
     };
     const VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = 2u, .pVertexBindingDescriptions = bindings,
-        .vertexAttributeDescriptionCount = 7u, .pVertexAttributeDescriptions = attrs,
+        .vertexAttributeDescriptionCount = 8u, .pVertexAttributeDescriptions = attrs,
     };
     const VkPipelineInputAssemblyStateCreateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -617,7 +639,9 @@ static bool s3d_init_shadow(Scene3DVk *s) {
 }
 
 static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
-    if (s->render_pass != VK_NULL_HANDLE && s->pipeline != VK_NULL_HANDLE && s->color_format == color_fmt) return true;
+    if (s->render_pass != VK_NULL_HANDLE && s->pipeline != VK_NULL_HANDLE &&
+        s->pipeline_alpha != VK_NULL_HANDLE && s->color_format == color_fmt) return true;
+    if (s->pipeline_alpha != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL); s->pipeline_alpha = VK_NULL_HANDLE; }
     if (s->pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline, NULL); s->pipeline = VK_NULL_HANDLE; }
     if (s->render_pass != VK_NULL_HANDLE) { s->vk.DestroyRenderPass(s->device, s->render_pass, NULL); s->render_pass = VK_NULL_HANDLE; }
 
@@ -688,7 +712,7 @@ static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
         { 0u, sizeof(Scene3DVertex), VK_VERTEX_INPUT_RATE_VERTEX },
         { 1u, sizeof(Scene3DInstance), VK_VERTEX_INPUT_RATE_INSTANCE },
     };
-    const VkVertexInputAttributeDescription attrs[7] = {
+    const VkVertexInputAttributeDescription attrs[8] = {
         { 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, pos) },
         { 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, normal) },
         { 2u, 0u, VK_FORMAT_R32G32_SFLOAT,    (uint32_t)offsetof(Scene3DVertex, uv) },
@@ -696,11 +720,12 @@ static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
         { 4u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, quat) },
         { 5u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, scale) },
         { 6u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, material) },
+        { 7u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, uv_rect) },
     };
     const VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = 2u, .pVertexBindingDescriptions = bindings,
-        .vertexAttributeDescriptionCount = 7u, .pVertexAttributeDescriptions = attrs,
+        .vertexAttributeDescriptionCount = 8u, .pVertexAttributeDescriptions = attrs,
     };
     const VkPipelineInputAssemblyStateCreateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -748,9 +773,45 @@ static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
         .layout = s->pipeline_layout, .renderPass = s->render_pass,
     };
     VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, &s->pipeline);
+
+    const VkPipelineDepthStencilStateCreateInfo ds_alpha = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_LESS,
+    };
+    const VkPipelineColorBlendAttachmentState batt_alpha = {
+        .blendEnable = VK_TRUE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    };
+    const VkPipelineColorBlendStateCreateInfo blend_alpha = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1u, .pAttachments = &batt_alpha,
+    };
+    const VkGraphicsPipelineCreateInfo pci_alpha = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 2u, .pStages = stages,
+        .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rast,
+        .pMultisampleState = &ms, .pDepthStencilState = &ds_alpha,
+        .pColorBlendState = &blend_alpha, .pDynamicState = &dyn,
+        .layout = s->pipeline_layout, .renderPass = s->render_pass,
+    };
+    VkResult rc_alpha = (rc == VK_SUCCESS)
+        ? s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci_alpha, NULL, &s->pipeline_alpha)
+        : rc;
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     s->vk.DestroyShaderModule(s->device, vert, NULL);
-    if (rc != VK_SUCCESS) { S3D_LOGW("scene3d pipeline failed: %d", (int)rc); return false; }
+    if (rc != VK_SUCCESS || rc_alpha != VK_SUCCESS) {
+        if (s->pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline, NULL); s->pipeline = VK_NULL_HANDLE; }
+        if (s->pipeline_alpha != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL); s->pipeline_alpha = VK_NULL_HANDLE; }
+        S3D_LOGW("scene3d pipeline failed: %d / %d", (int)rc, (int)rc_alpha);
+        return false;
+    }
     s->color_format = color_fmt;
     return true;
 }
@@ -1128,6 +1189,7 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->shadow_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->shadow_view, NULL);
     if (s->shadow_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->shadow_image, NULL);
     if (s->shadow_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->shadow_mem, NULL);
+    if (s->pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL);
     if (s->pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline, NULL);
     if (s->render_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->render_pass, NULL);
     if (s->pipeline_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->pipeline_layout, NULL);
@@ -1192,7 +1254,8 @@ static uint64_t s3d_shadow_scene_hash(
         }
     }
     for (uint32_t i = 0u; i < count; i++) {
-        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u ||
+            (insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
         uint32_t geom_shape = insts[i].shape & 0xFFFFu;
         h = s3d_fnv_bytes(h, insts[i].pos, sizeof(float) * 3u);
         h = s3d_fnv_bytes(h, &geom_shape, sizeof(geom_shape));
@@ -1202,38 +1265,102 @@ static uint64_t s3d_shadow_scene_hash(
     return h;
 }
 
+typedef struct S3DAlphaSortItem {
+    uint32_t src_idx;
+    float dist2;
+} S3DAlphaSortItem;
+
+static void s3d_sort_alpha_desc(S3DAlphaSortItem *items, uint32_t n) {
+    // Heapsort ascending into min-heap -> extracts descending (farthest first)
+    for (uint32_t start = n / 2u; start > 0u; start--) {
+        uint32_t root = start - 1u;
+        while (root * 2u + 1u < n) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < n && items[child + 1u].dist2 < items[child].dist2) child++;
+            if (items[child].dist2 < items[root].dist2) {
+                S3DAlphaSortItem tmp = items[root];
+                items[root] = items[child];
+                items[child] = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (uint32_t end = n; end > 1u; end--) {
+        S3DAlphaSortItem tmp = items[0];
+        items[0] = items[end - 1u];
+        items[end - 1u] = tmp;
+        uint32_t lim = end - 1u;
+        uint32_t root = 0u;
+        while (root * 2u + 1u < lim) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < lim && items[child + 1u].dist2 < items[child].dist2) child++;
+            if (items[child].dist2 < items[root].dist2) {
+                S3DAlphaSortItem t2 = items[root];
+                items[root] = items[child];
+                items[child] = t2;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 void scene3d_vk_record(
     Scene3DVk *s, VkCommandBuffer cmd, uint32_t frame_idx, uint32_t img_idx, uint32_t rot_bits) {
-    if (!s || img_idx >= s->fb_count || s->render_pass == VK_NULL_HANDLE || s->pipeline == VK_NULL_HANDLE) return;
+    if (!s || img_idx >= s->fb_count || s->render_pass == VK_NULL_HANDLE ||
+        s->pipeline == VK_NULL_HANDLE || s->pipeline_alpha == VK_NULL_HANDLE) return;
     uint32_t fi = frame_idx % SCENE3D_FRAMES;
 
     s3d_sync_resources(s, cmd);
 
-    // Pack instances sorted by mesh slot (0..SCENE3D_MAX_MESHES-1)
-    uint32_t counts[SCENE3D_MAX_MESHES] = {0};
+    // Partition instances: opaque sorted by mesh slot first, then alpha-blended sorted back-to-front.
+    uint32_t opaque_counts[SCENE3D_MAX_MESHES] = {0};
+    static S3DAlphaSortItem alpha_items[SCENE3D_MAX_INSTANCES];
+    uint32_t alpha_count = 0u;
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
-        if (m < SCENE3D_MAX_MESHES) counts[m]++;
+        if (m >= SCENE3D_MAX_MESHES) continue;
+        if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+            float dx = g_insts[i].pos[0] - g_cam.eye[0];
+            float dy = g_insts[i].pos[1] - g_cam.eye[1];
+            float dz = g_insts[i].pos[2] - g_cam.eye[2];
+            alpha_items[alpha_count++] = (S3DAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
+        } else {
+            opaque_counts[m]++;
+        }
     }
-    uint32_t offsets[SCENE3D_MAX_MESHES];
+    uint32_t opaque_offsets[SCENE3D_MAX_MESHES];
     uint32_t cursor[SCENE3D_MAX_MESHES];
-    uint32_t total = 0u;
+    uint32_t opaque_total = 0u;
     for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-        offsets[m] = total;
-        cursor[m] = total;
-        total += counts[m];
+        opaque_offsets[m] = opaque_total;
+        cursor[m] = opaque_total;
+        opaque_total += opaque_counts[m];
     }
     Scene3DInstance *dst = s->inst_mapped[fi];
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
-        if (m < SCENE3D_MAX_MESHES) dst[cursor[m]++] = g_insts[i];
+        if (m >= SCENE3D_MAX_MESHES) continue;
+        if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) == 0u) {
+            dst[cursor[m]++] = g_insts[i];
+        }
     }
+    if (alpha_count > 1u) {
+        s3d_sort_alpha_desc(alpha_items, alpha_count);
+    }
+    for (uint32_t i = 0u; i < alpha_count; i++) {
+        dst[opaque_total + i] = g_insts[alpha_items[i].src_idx];
+    }
+    uint32_t total = opaque_total + alpha_count;
 
     bool want_shadows = s->shadow_ready && g_cam.eye[3] > 0.5f;
     float light_vp[16];
     s3d_build_light_vp(g_cam.light_dir, g_insts, g_inst_count, light_vp);
 
-    // 1. Directional Shadow Map Pass (skip when shadow-casting geometry & light are unchanged)
+    // 1. Directional Shadow Map Pass (opaque casters only; skip when unchanged)
     if (s->shadow_ready) {
         uint64_t shash = s3d_shadow_scene_hash(want_shadows, g_cam.light_dir, g_insts, g_inst_count, s);
         if (!s->shadow_valid || s->shadow_hash != shash) {
@@ -1245,7 +1372,7 @@ void scene3d_vk_record(
                 .clearValueCount = 1u, .pClearValues = &sclear,
             };
             s->vk.CmdBeginRenderPass(cmd, &srp, VK_SUBPASS_CONTENTS_INLINE);
-            if (want_shadows && total > 0u) {
+            if (want_shadows && opaque_total > 0u) {
                 const VkViewport svp = { 0.0f, 0.0f, (float)SHADOW_MAP_DIM, (float)SHADOW_MAP_DIM, 0.0f, 1.0f };
                 const VkRect2D ssc = { .extent = { SHADOW_MAP_DIM, SHADOW_MAP_DIM } };
                 s->vk.CmdSetViewport(cmd, 0u, 1u, &svp);
@@ -1253,13 +1380,13 @@ void scene3d_vk_record(
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->shadow_pipeline);
                 s->vk.CmdPushConstants(cmd, s->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, light_vp);
                 for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                    if (counts[m] == 0u) continue;
-                    // Draw contiguous shadow-casting runs inside each mesh bucket
+                    if (opaque_counts[m] == 0u) continue;
+                    // Draw contiguous shadow-casting runs inside each opaque mesh bucket
                     uint32_t run_start = 0u, run_len = 0u;
-                    for (uint32_t k = 0u; k < counts[m]; k++) {
-                        bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                    for (uint32_t k = 0u; k < opaque_counts[m]; k++) {
+                        bool casts = (dst[opaque_offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
                         if (casts) {
-                            if (run_len == 0u) run_start = offsets[m] + k;
+                            if (run_len == 0u) run_start = opaque_offsets[m] + k;
                             run_len++;
                         } else if (run_len > 0u) {
                             s3d_draw_mesh_range(s, cmd, fi, m, run_start, run_len);
@@ -1277,6 +1404,7 @@ void scene3d_vk_record(
 
     // Update Frame UBO
     FrameUbo ubo;
+    memset(&ubo, 0, sizeof(ubo));
     memcpy(ubo.view_proj, g_cam.view_proj, sizeof(ubo.view_proj));
     memcpy(ubo.light_vp, light_vp, sizeof(ubo.light_vp));
     ubo.eye_and_flags[0] = g_cam.eye[0];
@@ -1285,9 +1413,13 @@ void scene3d_vk_record(
     uint32_t flags = (rot_bits & 3u) | (s->encoded ? 4u : 0u) | (want_shadows ? 8u : 0u);
     memcpy(&ubo.eye_and_flags[3], &flags, sizeof(uint32_t));
     memcpy(ubo.light_dir_amb, g_cam.light_dir, sizeof(ubo.light_dir_amb));
+    for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
+        memcpy(ubo.point_pos_radius[li], g_point_lights[li].pos_radius, sizeof(float) * 4u);
+        memcpy(ubo.point_col_int[li], g_point_lights[li].color_intensity, sizeof(float) * 4u);
+    }
     *s->ubo_mapped[fi] = ubo;
 
-    // 2. Main Color + Depth 3D Pass
+    // 2. Main Color + Depth 3D Pass (Pass 1: opaque, Pass 2: alpha-blended back-to-front)
     float bg[4] = { g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f };
     if (s->encoded) {
         bg[0] = s3d_lin_to_srgb(bg[0]);
@@ -1311,22 +1443,49 @@ void scene3d_vk_record(
         const VkRect2D sc = { .extent = s->extent };
         s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
         s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline);
         s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
             0u, 1u, &s->frame_sets[fi], 0u, NULL);
 
         uint32_t bound_tex = UINT32_MAX;
-        for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-            if (counts[m] == 0u) continue;
-            uint32_t k = 0u;
-            while (k < counts[m]) {
-                uint32_t tex = (dst[offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+        if (opaque_total > 0u) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline);
+            for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+                if (opaque_counts[m] == 0u) continue;
+                uint32_t k = 0u;
+                while (k < opaque_counts[m]) {
+                    uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                    if (tex >= SCENE3D_MAX_TEXTURES || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
+                    uint32_t run = 1u;
+                    while (k + run < opaque_counts[m]) {
+                        uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                        if (nt >= SCENE3D_MAX_TEXTURES || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
+                        if (nt != tex) break;
+                        run++;
+                    }
+                    if (bound_tex != tex) {
+                        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
+                            1u, 1u, &s->textures[tex].set, 0u, NULL);
+                        bound_tex = tex;
+                    }
+                    s3d_draw_mesh_range(s, cmd, fi, m, opaque_offsets[m] + k, run);
+                    k += run;
+                }
+            }
+        }
+
+        if (alpha_count > 0u) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_alpha);
+            uint32_t i = 0u;
+            while (i < alpha_count) {
+                uint32_t m = dst[opaque_total + i].shape & 0xFFu;
+                uint32_t tex = (dst[opaque_total + i].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                 if (tex >= SCENE3D_MAX_TEXTURES || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
                 uint32_t run = 1u;
-                while (k + run < counts[m]) {
-                    uint32_t nt = (dst[offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                while (i + run < alpha_count) {
+                    uint32_t nm = dst[opaque_total + i + run].shape & 0xFFu;
+                    uint32_t nt = (dst[opaque_total + i + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                     if (nt >= SCENE3D_MAX_TEXTURES || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
-                    if (nt != tex) break;
+                    if (nm != m || nt != tex) break;
                     run++;
                 }
                 if (bound_tex != tex) {
@@ -1334,8 +1493,8 @@ void scene3d_vk_record(
                         1u, 1u, &s->textures[tex].set, 0u, NULL);
                     bound_tex = tex;
                 }
-                s3d_draw_mesh_range(s, cmd, fi, m, offsets[m] + k, run);
-                k += run;
+                s3d_draw_mesh_range(s, cmd, fi, m, opaque_total + i, run);
+                i += run;
             }
         }
     }

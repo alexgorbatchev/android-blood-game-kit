@@ -19,12 +19,16 @@
 #define SCENE3D_SHAPE_SPHERE     1u
 #define SCENE3D_SHAPE_CAPSULE    2u
 #define SCENE3D_FIRST_CUSTOM     3u
-#define SCENE3D_MAX_MESHES       32u
-#define SCENE3D_MAX_TEXTURES     16u
+#define SCENE3D_MAX_MESHES       64u
+#define SCENE3D_MAX_TEXTURES     32u
+#define SCENE3D_FLAG_FLOOR_GRID  0x100u
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
+#define SCENE3D_FLAG_ALPHA_BLEND 0x400u
+#define SCENE3D_FLAG_UNLIT       0x800u
 #define SCENE3D_TEX_SHIFT        16u
-#define SCENE3D_TEX_MASK         0xFu
-#define SCENE3D_MAX_INSTANCES    512u
+#define SCENE3D_TEX_MASK         0x1Fu
+#define SCENE3D_MAX_INSTANCES    2048u
+#define SCENE3D_MAX_POINT_LIGHTS 4u
 #define SHADOW_MAP_DIM           2048u
 
 typedef struct Scene3DVertex {
@@ -47,7 +51,17 @@ typedef struct Scene3DInstance {
     float scale[3];
     uint32_t color_rgba;
     float material[4];
+    float uv_rect[4];
 } Scene3DInstance;
+
+_Static_assert(sizeof(Scene3DInstance) == 80u, "Scene3DInstance must be 80 bytes");
+
+typedef struct Scene3DPointLight {
+    float pos_radius[4];
+    float color_intensity[4];
+} Scene3DPointLight;
+
+_Static_assert(sizeof(Scene3DPointLight) == 32u, "Scene3DPointLight must be 32 bytes");
 
 typedef struct GameHostInput {
     float left_x, left_y, right_x, right_y;
@@ -87,7 +101,11 @@ typedef struct FrameUbo {
     float light_vp[16];
     float eye_and_flags[4];
     float light_dir_amb[4];
+    float point_pos_radius[SCENE3D_MAX_POINT_LIGHTS][4];
+    float point_col_int[SCENE3D_MAX_POINT_LIGHTS][4];
 } FrameUbo;
+
+_Static_assert(sizeof(FrameUbo) == 288u, "FrameUbo must be 288 bytes");
 
 typedef struct MeshRange {
     uint32_t first_index;
@@ -103,6 +121,8 @@ static Scene3DCamera g_cam = {
 };
 static Scene3DInstance g_insts[SCENE3D_MAX_INSTANCES];
 static uint32_t g_inst_count = 0u;
+static Scene3DPointLight g_point_lights[SCENE3D_MAX_POINT_LIGHTS];
+static uint32_t g_point_light_count = 0u;
 
 typedef struct CpuMesh {
     Scene3DVertex *verts;
@@ -146,7 +166,8 @@ static uint64_t mac_shadow_scene_hash(bool want_shadows, const float light_dir[4
         }
     }
     for (uint32_t i = 0u; i < count; i++) {
-        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u ||
+            (insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
         uint32_t geom_shape = insts[i].shape & 0xFFFFu;
         h = mac_fnv_bytes(h, insts[i].pos, sizeof(float) * 3u);
         h = mac_fnv_bytes(h, &geom_shape, sizeof(geom_shape));
@@ -164,7 +185,22 @@ void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, siz
     g_inst_count = (uint32_t)count;
 }
 
-void game_render_clear(void) { g_inst_count = 0u; }
+void game_render_set_lights(const Scene3DPointLight *lights, size_t count) {
+    memset(g_point_lights, 0, sizeof(g_point_lights));
+    if (!lights || count == 0u) {
+        g_point_light_count = 0u;
+        return;
+    }
+    if (count > SCENE3D_MAX_POINT_LIGHTS) count = SCENE3D_MAX_POINT_LIGHTS;
+    memcpy(g_point_lights, lights, count * sizeof(Scene3DPointLight));
+    g_point_light_count = (uint32_t)count;
+}
+
+void game_render_clear(void) {
+    g_inst_count = 0u;
+    g_point_light_count = 0u;
+    memset(g_point_lights, 0, sizeof(g_point_lights));
+}
 
 uint32_t game_render_upload_mesh(uint32_t slot, const Scene3DVertex *verts, size_t vcount, const uint16_t *indices, size_t icount) {
     if (slot < SCENE3D_FIRST_CUSTOM || slot >= SCENE3D_MAX_MESHES || !verts || !indices ||
@@ -359,6 +395,7 @@ struct InstanceIn {
     packed_float3 scale;
     uint color_rgba;
     float4 material;
+    float4 uv_rect;
 };
 
 struct FrameUbo {
@@ -366,13 +403,15 @@ struct FrameUbo {
     float4x4 light_vp;
     float4 eye_and_flags;
     float4 light_dir_amb;
+    float4 point_pos_radius[4];
+    float4 point_col_int[4];
 };
 
 struct VsOut {
     float4 position [[position]];
     float3 world_pos;
     float3 world_normal;
-    float3 base_color;
+    float4 base_color;
     float2 uv;
     float4 mat;
     float4 light_clip;
@@ -448,14 +487,19 @@ vertex VsOut main_vs(
 
     uint rgba = ins.color_rgba;
     float3 srgb = float3(float((rgba >> 24u) & 0xFFu), float((rgba >> 16u) & 0xFFu), float((rgba >> 8u) & 0xFFu)) / 255.0f;
+    float alpha = float(rgba & 0xFFu) / 255.0f;
     uint pc_flags = as_type<uint>(ubo.eye_and_flags.w);
 
     VsOut o;
     o.world_pos = wp;
     o.world_normal = wn;
-    o.base_color = srgb_to_linear(srgb);
+    o.base_color = float4(srgb_to_linear(srgb), alpha);
     float uv_sc = ins.material.w > 0.0f ? ins.material.w : 1.0f;
-    o.uv = float2(v.uv) * uv_sc;
+    if (ins.uv_rect.z > 0.0f && ins.uv_rect.w > 0.0f) {
+        o.uv = ins.uv_rect.xy + float2(v.uv) * ins.uv_rect.zw;
+    } else {
+        o.uv = float2(v.uv) * uv_sc;
+    }
     o.mat = ins.material;
     o.flags = (pc_flags & 0xFFu) | (ins.shape & 0xFFFFFF00u);
     o.light_clip = ubo.light_vp * float4(wp + wn * 0.02f, 1.0f);
@@ -474,69 +518,103 @@ fragment float4 main_fs(
     sampler shadow_samp [[sampler(0)]],
     sampler linear_samp [[sampler(1)]]
 ) {
-    float3 N = normalize(in.world_normal);
-    float3 V = normalize(ubo.eye_and_flags.xyz - in.world_pos);
-    float3 L = normalize(ubo.light_dir_amb.xyz);
-
-    float3 albedo = in.base_color * albedo_tex.sample(linear_samp, in.uv).rgb;
-    bool is_floor = (in.flags & 0x100u) != 0u;
-    if (is_floor && N.y > 0.5f) {
-        float2 fw = max(fwidth(in.world_pos.xz), float2(1e-4f));
-        float2 g1 = abs(fract(in.world_pos.xz - 0.5f) - 0.5f) / fw;
-        float line1 = 1.0f - min(min(g1.x, g1.y), 1.0f);
-        float2 fw5 = max(fwidth(in.world_pos.xz * 0.2f), float2(1e-4f));
-        float2 g5 = abs(fract(in.world_pos.xz * 0.2f - 0.5f) - 0.5f) / fw5;
-        float line5 = 1.0f - min(min(g5.x, g5.y), 1.0f);
-        float fade = smoothstep(26.0f, 4.0f, length(in.world_pos.xz));
-        albedo = mix(albedo, albedo * 1.38f + float3(0.015f), line1 * 0.35f * fade);
-        albedo = mix(albedo, albedo * 1.70f + float3(0.03f), line5 * 0.55f * fade);
+    float4 tex_sample = albedo_tex.sample(linear_samp, in.uv);
+    float3 albedo = in.base_color.rgb * tex_sample.rgb;
+    float alpha = in.base_color.a * tex_sample.a;
+    bool is_alpha = (in.flags & 0x400u) != 0u;
+    bool is_unlit = (in.flags & 0x800u) != 0u;
+    if (is_alpha && alpha <= 0.001f) {
+        discard_fragment();
     }
 
-    float roughness = clamp(in.mat.x > 0.0f ? in.mat.x : (is_floor ? 0.85f : 0.42f), 0.08f, 1.0f);
-    float metallic = clamp(in.mat.y, 0.0f, 1.0f);
     float emissive = max(in.mat.z, 0.0f);
+    float3 lit;
+    if (is_unlit) {
+        lit = albedo + albedo * emissive;
+    } else {
+        float3 N = normalize(in.world_normal);
+        float3 V = normalize(ubo.eye_and_flags.xyz - in.world_pos);
+        float3 L = normalize(ubo.light_dir_amb.xyz);
 
-    float ndl = max(dot(N, L), 0.0f);
-    float shadow = 1.0f;
-    if ((in.flags & 8u) != 0u) {
-        float3 proj = in.light_clip.xyz / max(in.light_clip.w, 1e-5f);
-        float2 suv = float2(proj.x * 0.5f + 0.5f, proj.y * 0.5f + 0.5f);
-        if (suv.x >= 0.0f && suv.x <= 1.0f && suv.y >= 0.0f && suv.y <= 1.0f && proj.z >= 0.0f && proj.z <= 1.0f) {
-            float bias = max(0.0018f * (1.0f - ndl), 0.0006f);
-            float2 texel = 1.0f / float2(shadow_map.get_width(), shadow_map.get_height());
-            float vis = 0.0f;
-            for (int y = -1; y <= 1; y++) {
-                for (int x = -1; x <= 1; x++) {
-                    float d = shadow_map.sample(shadow_samp, suv + float2(float(x), float(y)) * texel);
-                    vis += (proj.z - bias <= d) ? 1.0f : 0.0f;
+        bool is_floor = (in.flags & 0x100u) != 0u;
+        if (is_floor && N.y > 0.5f) {
+            float2 fw = max(fwidth(in.world_pos.xz), float2(1e-4f));
+            float2 g1 = abs(fract(in.world_pos.xz - 0.5f) - 0.5f) / fw;
+            float line1 = 1.0f - min(min(g1.x, g1.y), 1.0f);
+            float2 fw5 = max(fwidth(in.world_pos.xz * 0.2f), float2(1e-4f));
+            float2 g5 = abs(fract(in.world_pos.xz * 0.2f - 0.5f) - 0.5f) / fw5;
+            float line5 = 1.0f - min(min(g5.x, g5.y), 1.0f);
+            float fade = smoothstep(26.0f, 4.0f, length(in.world_pos.xz));
+            albedo = mix(albedo, albedo * 1.38f + float3(0.015f), line1 * 0.35f * fade);
+            albedo = mix(albedo, albedo * 1.70f + float3(0.03f), line5 * 0.55f * fade);
+        }
+
+        float roughness = clamp(in.mat.x > 0.0f ? in.mat.x : (is_floor ? 0.85f : 0.42f), 0.08f, 1.0f);
+        float metallic = clamp(in.mat.y, 0.0f, 1.0f);
+
+        float ndl = max(dot(N, L), 0.0f);
+        float shadow = 1.0f;
+        if ((in.flags & 8u) != 0u) {
+            float3 proj = in.light_clip.xyz / max(in.light_clip.w, 1e-5f);
+            float2 suv = float2(proj.x * 0.5f + 0.5f, proj.y * 0.5f + 0.5f);
+            if (suv.x >= 0.0f && suv.x <= 1.0f && suv.y >= 0.0f && suv.y <= 1.0f && proj.z >= 0.0f && proj.z <= 1.0f) {
+                float bias = max(0.0018f * (1.0f - ndl), 0.0006f);
+                float2 texel = 1.0f / float2(shadow_map.get_width(), shadow_map.get_height());
+                float vis = 0.0f;
+                for (int y = -1; y <= 1; y++) {
+                    for (int x = -1; x <= 1; x++) {
+                        float d = shadow_map.sample(shadow_samp, suv + float2(float(x), float(y)) * texel);
+                        vis += (proj.z - bias <= d) ? 1.0f : 0.0f;
+                    }
+                }
+                shadow = vis / 9.0f;
+            }
+        }
+        float sun_vis = mix(0.28f, 1.0f, shadow);
+        float3 fill_dir = normalize(float3(-0.6f, 0.35f, -0.5f));
+        float fill = max(dot(N, fill_dir), 0.0f) * 0.20f;
+        float3 sky_col = float3(0.16f, 0.21f, 0.30f);
+        float3 gnd_col = float3(0.04f, 0.05f, 0.07f);
+        float3 hemi = mix(gnd_col, sky_col, N.y * 0.5f + 0.5f) * ubo.light_dir_amb.w;
+
+        float3 H = normalize(L + V);
+        float spec_pow = mix(96.0f, 8.0f, roughness);
+        float3 F0 = mix(float3(0.04f), albedo, metallic);
+        float spec_norm = mix(0.45f, 0.05f, roughness);
+        float3 spec = F0 * (pow(max(dot(N, H), 0.0f), spec_pow) * spec_norm * 4.0f * shadow * step(0.0f, ndl));
+
+        float rim = pow(1.0f - max(dot(N, V), 0.0f), 3.0f) * (is_floor ? 0.02f : 0.14f);
+        float3 diff_albedo = albedo * (1.0f - metallic * 0.7f);
+        lit = diff_albedo * (hemi + float3(0.96f, 0.95f, 0.92f) * ndl * 0.88f * sun_vis + float3(0.55f, 0.70f, 0.95f) * fill)
+            + spec + sky_col * rim + albedo * emissive;
+
+        for (int i = 0; i < 4; i++) {
+            float4 pr = ubo.point_pos_radius[i];
+            float4 ci = ubo.point_col_int[i];
+            if (pr.w > 0.0f && ci.w > 0.0f) {
+                float3 to_l = pr.xyz - in.world_pos;
+                float dist = length(to_l);
+                if (dist < pr.w) {
+                    float3 pL = to_l / max(dist, 1e-4f);
+                    float ratio = dist / pr.w;
+                    float win = max(1.0f - ratio * ratio, 0.0f);
+                    float atten = (win * win) / (1.0f + dist * dist * 0.25f);
+                    float p_ndl = max(dot(N, pL), 0.0f);
+                    float3 pH = normalize(pL + V);
+                    float p_spec = pow(max(dot(N, pH), 0.0f), spec_pow) * spec_norm * 4.0f * step(0.0f, p_ndl);
+                    float3 p_rad = ci.rgb * (ci.w * atten);
+                    lit += (diff_albedo * p_ndl + F0 * p_spec) * p_rad;
                 }
             }
-            shadow = vis / 9.0f;
         }
-    }
-    float sun_vis = mix(0.28f, 1.0f, shadow);
-    float3 fill_dir = normalize(float3(-0.6f, 0.35f, -0.5f));
-    float fill = max(dot(N, fill_dir), 0.0f) * 0.20f;
-    float3 sky_col = float3(0.16f, 0.21f, 0.30f);
-    float3 gnd_col = float3(0.04f, 0.05f, 0.07f);
-    float3 hemi = mix(gnd_col, sky_col, N.y * 0.5f + 0.5f) * ubo.light_dir_amb.w;
 
-    float3 H = normalize(L + V);
-    float spec_pow = mix(96.0f, 8.0f, roughness);
-    float3 F0 = mix(float3(0.04f), albedo, metallic);
-    float spec_norm = mix(0.45f, 0.05f, roughness);
-    float3 spec = F0 * (pow(max(dot(N, H), 0.0f), spec_pow) * spec_norm * 4.0f * shadow * step(0.0f, ndl));
-
-    float rim = pow(1.0f - max(dot(N, V), 0.0f), 3.0f) * (is_floor ? 0.02f : 0.14f);
-    float3 diff_albedo = albedo * (1.0f - metallic * 0.7f);
-    float3 lit = diff_albedo * (hemi + float3(0.96f, 0.95f, 0.92f) * ndl * 0.88f * sun_vis + float3(0.55f, 0.70f, 0.95f) * fill)
-               + spec + sky_col * rim + albedo * emissive;
-    if (is_floor) {
-        float3 backdrop_lin = float3(0.00518f, 0.00749f, 0.01161f);
-        lit = mix(lit, backdrop_lin, smoothstep(14.0f, 34.0f, length(in.world_pos.xz)) * 0.92f);
+        if (is_floor) {
+            float3 backdrop_lin = float3(0.00518f, 0.00749f, 0.01161f);
+            lit = mix(lit, backdrop_lin, smoothstep(14.0f, 34.0f, length(in.world_pos.xz)) * 0.92f);
+        }
+        lit = lit / (float3(1.0f) + lit * 0.18f);
     }
-    lit = lit / (float3(1.0f) + lit * 0.18f);
-    return float4(linear_to_srgb(lit), 1.0f);
+    return float4(linear_to_srgb(lit), is_alpha ? alpha : 1.0f);
 }
 )MSL";
 
@@ -637,7 +715,8 @@ static void build_light_vp(const float light_dir[3], const Scene3DInstance *inst
     lx /= len; ly /= len; lz /= len;
     float half = 26.0f;
     for (uint32_t i = 0u; i < count; i++) {
-        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u ||
+            (insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
         float r = hypotf(insts[i].pos[0], insts[i].pos[2]) +
             fmaxf(insts[i].scale[0], fmaxf(insts[i].scale[1], insts[i].scale[2])) + 2.0f;
         if (r > half) half = r;
@@ -675,8 +754,10 @@ static void build_light_vp(const float light_dir[3], const Scene3DInstance *inst
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLRenderPipelineState> g_pipe = nil;
+static id<MTLRenderPipelineState> g_pipe_alpha = nil;
 static id<MTLRenderPipelineState> g_shadow_pipe = nil;
 static id<MTLDepthStencilState> g_ds = nil;
+static id<MTLDepthStencilState> g_ds_alpha = nil;
 static id<MTLSamplerState> g_linear_samp = nil;
 static id<MTLSamplerState> g_shadow_samp = nil;
 static id<MTLBuffer> g_builtin_vb = nil;
@@ -711,6 +792,21 @@ static bool ensure_metal(void) {
     g_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!g_pipe) return false;
 
+    MTLRenderPipelineDescriptor *apd = [MTLRenderPipelineDescriptor new];
+    apd.vertexFunction = pd.vertexFunction;
+    apd.fragmentFunction = pd.fragmentFunction;
+    apd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    apd.colorAttachments[0].blendingEnabled = YES;
+    apd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    apd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    apd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    apd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    apd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    apd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    apd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    g_pipe_alpha = [g_dev newRenderPipelineStateWithDescriptor:apd error:&err];
+    if (!g_pipe_alpha) return false;
+
     MTLRenderPipelineDescriptor *spd = [MTLRenderPipelineDescriptor new];
     spd.vertexFunction = [lib newFunctionWithName:@"shadow_vs"];
     spd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -721,6 +817,11 @@ static bool ensure_metal(void) {
     dsd.depthCompareFunction = MTLCompareFunctionLess;
     dsd.depthWriteEnabled = YES;
     g_ds = [g_dev newDepthStencilStateWithDescriptor:dsd];
+
+    MTLDepthStencilDescriptor *adsd = [MTLDepthStencilDescriptor new];
+    adsd.depthCompareFunction = MTLCompareFunctionLess;
+    adsd.depthWriteEnabled = NO;
+    g_ds_alpha = [g_dev newDepthStencilStateWithDescriptor:adsd];
 
     MTLSamplerDescriptor *lsd = [MTLSamplerDescriptor new];
     lsd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -812,6 +913,48 @@ static float lin_to_srgb(float l) {
     return l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f;
 }
 
+typedef struct MacAlphaSortItem {
+    uint32_t src_idx;
+    float dist2;
+} MacAlphaSortItem;
+
+static void mac_sort_alpha_desc(MacAlphaSortItem *items, uint32_t n) {
+    for (uint32_t start = n / 2u; start > 0u; start--) {
+        uint32_t root = start - 1u;
+        while (root * 2u + 1u < n) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < n && items[child + 1u].dist2 < items[child].dist2) child++;
+            if (items[child].dist2 < items[root].dist2) {
+                MacAlphaSortItem tmp = items[root];
+                items[root] = items[child];
+                items[child] = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (uint32_t end = n; end > 1u; end--) {
+        MacAlphaSortItem tmp = items[0];
+        items[0] = items[end - 1u];
+        items[end - 1u] = tmp;
+        uint32_t lim = end - 1u;
+        uint32_t root = 0u;
+        while (root * 2u + 1u < lim) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < lim && items[child + 1u].dist2 < items[child].dist2) child++;
+            if (items[child].dist2 < items[root].dist2) {
+                MacAlphaSortItem t2 = items[root];
+                items[root] = items[child];
+                items[child] = t2;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, size_t cap) {
     @autoreleasepool {
         if (!out_rgba || width == 0u || height == 0u || (size_t)width * (size_t)height * 4u > cap) return false;
@@ -831,21 +974,45 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             g_rt_w = width; g_rt_h = height;
         }
 
-        uint32_t counts[SCENE3D_MAX_MESHES] = {0};
+        uint32_t opaque_counts[SCENE3D_MAX_MESHES] = {0};
+        static MacAlphaSortItem alpha_items[SCENE3D_MAX_INSTANCES];
+        uint32_t alpha_count = 0u;
         for (uint32_t i = 0u; i < g_inst_count; i++) {
             uint32_t m = g_insts[i].shape & 0xFFu;
-            if (m < SCENE3D_MAX_MESHES) counts[m]++;
+            if (m >= SCENE3D_MAX_MESHES) continue;
+            if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+                float dx = g_insts[i].pos[0] - g_cam.eye[0];
+                float dy = g_insts[i].pos[1] - g_cam.eye[1];
+                float dz = g_insts[i].pos[2] - g_cam.eye[2];
+                alpha_items[alpha_count++] = (MacAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
+            } else {
+                opaque_counts[m]++;
+            }
         }
-        uint32_t offsets[SCENE3D_MAX_MESHES], cursor[SCENE3D_MAX_MESHES], total = 0u;
-        for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) { offsets[m] = cursor[m] = total; total += counts[m]; }
+        uint32_t opaque_offsets[SCENE3D_MAX_MESHES], cursor[SCENE3D_MAX_MESHES], opaque_total = 0u;
+        for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+            opaque_offsets[m] = cursor[m] = opaque_total;
+            opaque_total += opaque_counts[m];
+        }
         Scene3DInstance *dst = (Scene3DInstance *)[g_inst_buf contents];
         for (uint32_t i = 0u; i < g_inst_count; i++) {
             uint32_t m = g_insts[i].shape & 0xFFu;
-            if (m < SCENE3D_MAX_MESHES) dst[cursor[m]++] = g_insts[i];
+            if (m >= SCENE3D_MAX_MESHES) continue;
+            if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) == 0u) {
+                dst[cursor[m]++] = g_insts[i];
+            }
         }
+        if (alpha_count > 1u) {
+            mac_sort_alpha_desc(alpha_items, alpha_count);
+        }
+        for (uint32_t i = 0u; i < alpha_count; i++) {
+            dst[opaque_total + i] = g_insts[alpha_items[i].src_idx];
+        }
+        uint32_t total = opaque_total + alpha_count;
 
         bool want_shadows = g_cam.eye[3] > 0.5f;
         FrameUbo ubo;
+        memset(&ubo, 0, sizeof(ubo));
         memcpy(ubo.view_proj, g_cam.view_proj, sizeof(ubo.view_proj));
         build_light_vp(g_cam.light_dir, g_insts, g_inst_count, ubo.light_vp);
         ubo.eye_and_flags[0] = g_cam.eye[0];
@@ -854,10 +1021,14 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         uint32_t flags = want_shadows ? 8u : 0u;
         memcpy(&ubo.eye_and_flags[3], &flags, sizeof(uint32_t));
         memcpy(ubo.light_dir_amb, g_cam.light_dir, sizeof(ubo.light_dir_amb));
+        for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
+            memcpy(ubo.point_pos_radius[li], g_point_lights[li].pos_radius, sizeof(float) * 4u);
+            memcpy(ubo.point_col_int[li], g_point_lights[li].color_intensity, sizeof(float) * 4u);
+        }
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
 
-        // 1. Shadow Pass (skip when shadow-casting geometry & light are unchanged)
+        // 1. Shadow Pass (opaque casters only; skip when unchanged)
         uint64_t shash = mac_shadow_scene_hash(want_shadows, g_cam.light_dir, g_insts, g_inst_count);
         if (!g_mac_shadow_valid || g_mac_shadow_hash != shash) {
             MTLRenderPassDescriptor *srp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -866,7 +1037,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             srp.depthAttachment.storeAction = MTLStoreActionStore;
             srp.depthAttachment.clearDepth = 1.0;
             id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:srp];
-            if (want_shadows && total > 0u) {
+            if (want_shadows && opaque_total > 0u) {
                 [senc setRenderPipelineState:g_shadow_pipe];
                 [senc setDepthStencilState:g_ds];
                 [senc setCullMode:MTLCullModeBack];
@@ -875,11 +1046,11 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 [senc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
                 [senc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
                 for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                    if (counts[m] == 0u) continue;
+                    if (opaque_counts[m] == 0u) continue;
                     uint32_t rs = 0u, rl = 0u;
-                    for (uint32_t k = 0u; k < counts[m]; k++) {
-                        bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
-                        if (casts) { if (rl == 0u) rs = offsets[m] + k; rl++; }
+                    for (uint32_t k = 0u; k < opaque_counts[m]; k++) {
+                        bool casts = (dst[opaque_offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                        if (casts) { if (rl == 0u) rs = opaque_offsets[m] + k; rl++; }
                         else if (rl > 0u) { draw_bucket(senc, m, rs, rl); rl = 0u; }
                     }
                     if (rl > 0u) draw_bucket(senc, m, rs, rl);
@@ -890,7 +1061,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             g_mac_shadow_valid = true;
         }
 
-        // 2. Main Pass
+        // 2. Main Pass (Pass 1: opaque, Pass 2: alpha-blended back-to-front)
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = g_color_tex;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -904,8 +1075,6 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (total > 0u) {
-            [enc setRenderPipelineState:g_pipe];
-            [enc setDepthStencilState:g_ds];
             [enc setCullMode:MTLCullModeBack];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
             [enc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
@@ -914,22 +1083,49 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             [enc setFragmentTexture:g_shadow_tex atIndex:0];
             [enc setFragmentSamplerState:g_shadow_samp atIndex:0];
             [enc setFragmentSamplerState:g_linear_samp atIndex:1];
-            for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                if (counts[m] == 0u) continue;
-                uint32_t k = 0u;
-                while (k < counts[m]) {
-                    uint32_t tex = (dst[offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+
+            if (opaque_total > 0u) {
+                [enc setRenderPipelineState:g_pipe];
+                [enc setDepthStencilState:g_ds];
+                for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+                    if (opaque_counts[m] == 0u) continue;
+                    uint32_t k = 0u;
+                    while (k < opaque_counts[m]) {
+                        uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                        if (tex >= SCENE3D_MAX_TEXTURES || !g_tex[tex]) tex = 0u;
+                        uint32_t run = 1u;
+                        while (k + run < opaque_counts[m]) {
+                            uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                            if (nt >= SCENE3D_MAX_TEXTURES || !g_tex[nt]) nt = 0u;
+                            if (nt != tex) break;
+                            run++;
+                        }
+                        [enc setFragmentTexture:g_tex[tex] atIndex:1];
+                        draw_bucket(enc, m, opaque_offsets[m] + k, run);
+                        k += run;
+                    }
+                }
+            }
+
+            if (alpha_count > 0u) {
+                [enc setRenderPipelineState:g_pipe_alpha];
+                [enc setDepthStencilState:g_ds_alpha];
+                uint32_t i = 0u;
+                while (i < alpha_count) {
+                    uint32_t m = dst[opaque_total + i].shape & 0xFFu;
+                    uint32_t tex = (dst[opaque_total + i].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                     if (tex >= SCENE3D_MAX_TEXTURES || !g_tex[tex]) tex = 0u;
                     uint32_t run = 1u;
-                    while (k + run < counts[m]) {
-                        uint32_t nt = (dst[offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+                    while (i + run < alpha_count) {
+                        uint32_t nm = dst[opaque_total + i + run].shape & 0xFFu;
+                        uint32_t nt = (dst[opaque_total + i + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                         if (nt >= SCENE3D_MAX_TEXTURES || !g_tex[nt]) nt = 0u;
-                        if (nt != tex) break;
+                        if (nm != m || nt != tex) break;
                         run++;
                     }
                     [enc setFragmentTexture:g_tex[tex] atIndex:1];
-                    draw_bucket(enc, m, offsets[m] + k, run);
-                    k += run;
+                    draw_bucket(enc, m, opaque_total + i, run);
+                    i += run;
                 }
             }
         }

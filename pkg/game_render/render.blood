@@ -5,9 +5,17 @@ pub const SHAPE_SPHERE: u32 = 1u32
 pub const SHAPE_CAPSULE: u32 = 2u32
 pub const FIRST_CUSTOM_MESH: u32 = 3u32
 
+pub const SCENE3D_MAX_MESHES: u32 = 64u32
+pub const SCENE3D_MAX_TEXTURES: u32 = 32u32
+pub const SCENE3D_MAX_INSTANCES: u32 = 2048u32
+pub const SCENE3D_MAX_POINT_LIGHTS: u32 = 4u32
+
 pub const FLAG_FLOOR_GRID: u32 = 0x100u32
 pub const FLAG_CAST_SHADOW: u32 = 0x200u32
+pub const FLAG_ALPHA_BLEND: u32 = 0x400u32
+pub const FLAG_UNLIT: u32 = 0x800u32
 pub const TEX_SHIFT: u32 = 16u32
+pub const SCENE3D_TEX_MASK: u32 = 0x1Fu32
 
 @repr(C)
 @derive(Copy)
@@ -35,6 +43,14 @@ pub struct Scene3DInstance {
     pub scale: [f32; 3]
     pub color_rgba: u32
     pub material: [f32; 4]
+    pub uv_rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PointLight {
+    pub pos_radius: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub color_intensity: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 0.0f32]
 }
 
 @repr(C)
@@ -79,6 +95,7 @@ pub const BTN_START: u32 = 64u32
 
 extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
+    fn set_lights(lights: [PointLight]) = "game_render_set_lights"
     fn clear() = "game_render_clear"
     fn upload_mesh(slot: u32, verts: [Scene3DVertex], indices: [u16]) -> u32 = "game_render_upload_mesh"
     fn free_mesh(slot: u32) = "game_render_free_mesh"
@@ -109,7 +126,29 @@ pub fn default_material() -> [f32; 4] {
 }
 
 pub fn shape_with_tex(shape_flags: u32, tex_slot: u32) -> u32 {
-    shape_flags | ((tex_slot & 0xFu32) << TEX_SHIFT)
+    shape_flags | ((tex_slot & SCENE3D_TEX_MASK) << TEX_SHIFT)
+}
+
+pub fn rgba_from_rgb_alpha(rgb: u32, alpha: f32) -> u32 {
+    let a = if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
+    let a_u8 = (a * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+    ((rgb & 0xFFFFFFu32) << 8u32) | a_u8
+}
+
+pub fn PointLight.new(
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    intensity: f32,
+) -> PointLight {
+    PointLight {
+        pos_radius: [x, y, z, radius],
+        color_intensity: [r, g, b, intensity],
+    }
 }
 
 pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32, shadows: bool) -> Scene3DCamera {

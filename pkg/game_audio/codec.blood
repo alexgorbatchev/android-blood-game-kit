@@ -1,0 +1,703 @@
+namespace game_audio
+
+// ---------------------------------------------------------------------------
+// Shared byte-order & clamped arithmetic helpers (overflow-safe for Blood)
+// ---------------------------------------------------------------------------
+
+priv fn c_read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn c_read_i16_le(bytes: [u8], off: u64) -> i32 {
+    let raw = c_read_u16_le(bytes, off).to_u32()
+    if raw >= 32768u32 { raw.to_i32() - 65536i32 } else { raw.to_i32() }
+}
+
+priv fn c_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn c_read_u16_be(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u16() << 8u16) | bytes[off + 1u64].to_u16()
+}
+
+priv fn c_read_i16_be(bytes: [u8], off: u64) -> i64 {
+    let raw = c_read_u16_be(bytes, off).to_i64()
+    if raw >= 32768i64 { raw - 65536i64 } else { raw }
+}
+
+priv fn c_read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+priv fn c_read_u64_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 56u64)
+        | (bytes[off + 1u64].to_u64() << 48u64)
+        | (bytes[off + 2u64].to_u64() << 40u64)
+        | (bytes[off + 3u64].to_u64() << 32u64)
+        | (bytes[off + 4u64].to_u64() << 24u64)
+        | (bytes[off + 5u64].to_u64() << 16u64)
+        | (bytes[off + 6u64].to_u64() << 8u64)
+        | bytes[off + 7u64].to_u64()
+}
+
+priv fn c_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn c_push_i16_be(mut out: Vec<u8>, v: i64) {
+    let clamped = clamp_i64(v, -32768i64, 32767i64)
+    let u = if clamped < 0i64 { (clamped + 65536i64).to_u16() } else { clamped.to_u16() }
+    c_push_u16_be(mut out, u)
+}
+
+priv fn c_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn c_push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+priv fn c_fourcc_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a && bytes[off + 1u64] == b && bytes[off + 2u64] == c && bytes[off + 3u64] == d
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Arithmetic right shift (floor division by 2^shift) without relying on signed shift semantics.
+priv fn sar_pow2(v: i64, divisor: i64) -> i64 {
+    if v >= 0i64 {
+        v / divisor
+    } else {
+        -(((-v) + (divisor - 1i64)) / divisor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMA-ADPCM WAV (audioFormat == 0x0011)
+// ---------------------------------------------------------------------------
+
+priv fn ima_step_table(index: i32) -> i32 {
+    let tab: [i32; 89] = [
+        7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32, 16i32, 17i32,
+        19i32, 21i32, 23i32, 25i32, 28i32, 31i32, 34i32, 37i32, 41i32, 45i32,
+        50i32, 55i32, 60i32, 66i32, 73i32, 80i32, 88i32, 97i32, 107i32, 118i32,
+        130i32, 143i32, 157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32,
+        337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32, 724i32, 796i32,
+        876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32, 1552i32, 1707i32, 1878i32, 2066i32,
+        2272i32, 2499i32, 2749i32, 3024i32, 3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32,
+        5894i32, 6484i32, 7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+        15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32, 32767i32,
+    ]
+    tab[clamp_i32(index, 0i32, 88i32).to_u64()]
+}
+
+priv fn ima_index_delta(nibble: u8) -> i32 {
+    let tab: [i32; 16] = [
+        -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+        -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+    ]
+    tab[(nibble & 0x0Fu8).to_u64()]
+}
+
+@derive(Copy)
+priv struct ImaState {
+    predictor: i32 = 0i32
+    step_index: i32 = 0i32
+}
+
+priv fn ima_step(mut st: ImaState, nibble: u8) -> i32 {
+    let n = nibble & 0x0Fu8
+    let step = ima_step_table(st.step_index)
+    let diff = step / 8i32
+    if (n & 4u8) != 0u8 { diff += step }
+    if (n & 2u8) != 0u8 { diff += step / 2i32 }
+    if (n & 1u8) != 0u8 { diff += step / 4i32 }
+
+    let next_pred = if (n & 8u8) != 0u8 { st.predictor - diff } else { st.predictor + diff }
+    st.predictor = clamp_i32(next_pred, -32768i32, 32767i32)
+    st.step_index = clamp_i32(st.step_index + ima_index_delta(n), 0i32, 88i32)
+    st.predictor
+}
+
+/// Decodes a standard Microsoft/FFmpeg IMA-ADPCM WAV buffer (`audioFormat == 0x0011`, mono or stereo).
+pub fn decode_wav_ima_adpcm(bytes: [u8]) -> Option<AudioClip> {
+    if bytes.len() < 12u64 { return .None }
+    // "RIFF" and "WAVE"
+    if !c_fourcc_eq(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) { return .None }
+    if !c_fourcc_eq(bytes, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8) { return .None }
+
+    let has_fmt = false
+    let has_data = false
+    let has_fact = false
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let samples_per_block_hdr: u64 = 0u64
+    let fact_samples: u64 = 0u64
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let off: u64 = 12u64
+    while off + 8u64 <= bytes.len() {
+        let chunk_size = c_read_u32_le(bytes, off + 4u64).to_u64()
+        let payload = off + 8u64
+        if chunk_size > bytes.len() - payload { return .None }
+
+        if c_fourcc_eq(bytes, off, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) {
+            // "fmt "
+            if chunk_size < 16u64 { return .None }
+            let audio_format = c_read_u16_le(bytes, payload)
+            if audio_format != 0x0011u16 { return .None }
+            channels = c_read_u16_le(bytes, payload + 2u64)
+            sample_rate = c_read_u32_le(bytes, payload + 4u64)
+            block_align = c_read_u16_le(bytes, payload + 12u64)
+            let bits_per_sample = c_read_u16_le(bytes, payload + 14u64)
+            if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 { return .None }
+            if bits_per_sample != 4u16 { return .None }
+            if channels == 1u16 {
+                if block_align < 4u16 { return .None }
+            } else {
+                if block_align < 8u16 || ((block_align - 8u16) % 8u16) != 0u16 { return .None }
+            }
+            if chunk_size >= 20u64 {
+                let cb_size = c_read_u16_le(bytes, payload + 16u64)
+                if cb_size >= 2u16 {
+                    samples_per_block_hdr = c_read_u16_le(bytes, payload + 18u64).to_u64()
+                }
+            }
+            has_fmt = true
+        } else if c_fourcc_eq(bytes, off, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            // "fact"
+            if chunk_size >= 4u64 {
+                fact_samples = c_read_u32_le(bytes, payload).to_u64()
+                has_fact = true
+            }
+        } else if c_fourcc_eq(bytes, off, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            // "data"
+            data_start = payload
+            data_len = chunk_size
+            has_data = true
+        }
+
+        let pad = chunk_size & 1u64
+        if chunk_size + pad > bytes.len() - payload { break }
+        off = payload + chunk_size + pad
+    }
+
+    if !has_fmt || !has_data { return .None }
+
+    let ba = block_align.to_u64()
+    let ch_u64 = channels.to_u64()
+    let hdr_bytes = ch_u64 * 4u64
+    let max_spb = if channels == 1u16 {
+        1u64 + (ba - 4u64) * 2u64
+    } else {
+        1u64 + ((ba - 8u64) / 8u64) * 8u64
+    }
+    let spb = if samples_per_block_hdr > 0u64 && samples_per_block_hdr < max_spb {
+        samples_per_block_hdr
+    } else {
+        max_spb
+    }
+
+    let full_blocks = data_len / ba
+    let rem_bytes = data_len % ba
+    if data_len > 0u64 && full_blocks == 0u64 && rem_bytes < hdr_bytes {
+        return .None
+    }
+
+    let est_blocks = full_blocks + (if rem_bytes >= hdr_bytes { 1u64 } else { 0u64 })
+    let max_frames = est_blocks * spb
+    let target_frames = if has_fact && fact_samples > 0u64 && fact_samples < max_frames {
+        fact_samples
+    } else {
+        max_frames
+    }
+
+    let samples: Vec<f32> = Vec.with_capacity(target_frames * ch_u64)
+    let data_end = data_start + data_len
+    let blk_off = data_start
+    let frames_emitted: u64 = 0u64
+
+    while blk_off < data_end && frames_emitted < target_frames {
+        let avail = data_end - blk_off
+        let blk_len = if avail < ba { avail } else { ba }
+        if blk_len < hdr_bytes { break }
+
+        if channels == 1u16 {
+            let st = ImaState {
+                predictor: c_read_i16_le(bytes, blk_off),
+                step_index: clamp_i32(bytes[blk_off + 2u64].to_i32(), 0i32, 88i32),
+            }
+            samples.push(st.predictor.to_f32() / 32768.0f32)
+            let in_blk: u64 = 1u64
+            frames_emitted += 1u64
+
+            let p: u64 = 4u64
+            while p < blk_len && in_blk < spb && frames_emitted < target_frames {
+                let b = bytes[blk_off + p]
+                let s0 = ima_step(mut st, b & 0x0Fu8)
+                samples.push(s0.to_f32() / 32768.0f32)
+                in_blk += 1u64
+                frames_emitted += 1u64
+
+                if in_blk < spb && frames_emitted < target_frames {
+                    let s1 = ima_step(mut st, (b >> 4u8) & 0x0Fu8)
+                    samples.push(s1.to_f32() / 32768.0f32)
+                    in_blk += 1u64
+                    frames_emitted += 1u64
+                }
+                p += 1u64
+            }
+        } else {
+            let st_l = ImaState {
+                predictor: c_read_i16_le(bytes, blk_off),
+                step_index: clamp_i32(bytes[blk_off + 2u64].to_i32(), 0i32, 88i32),
+            }
+            let st_r = ImaState {
+                predictor: c_read_i16_le(bytes, blk_off + 4u64),
+                step_index: clamp_i32(bytes[blk_off + 6u64].to_i32(), 0i32, 88i32),
+            }
+            samples.push(st_l.predictor.to_f32() / 32768.0f32)
+            samples.push(st_r.predictor.to_f32() / 32768.0f32)
+            let in_blk: u64 = 1u64
+            frames_emitted += 1u64
+
+            let p: u64 = 8u64
+            while p + 8u64 <= blk_len && in_blk < spb && frames_emitted < target_frames {
+                let l_buf: [i32; 8] = [0i32; 8]
+                let r_buf: [i32; 8] = [0i32; 8]
+                for j in 0u64..4u64 {
+                    let bl = bytes[blk_off + p + j]
+                    l_buf[j * 2u64] = ima_step(mut st_l, bl & 0x0Fu8)
+                    l_buf[j * 2u64 + 1u64] = ima_step(mut st_l, (bl >> 4u8) & 0x0Fu8)
+                }
+                for j in 0u64..4u64 {
+                    let br = bytes[blk_off + p + 4u64 + j]
+                    r_buf[j * 2u64] = ima_step(mut st_r, br & 0x0Fu8)
+                    r_buf[j * 2u64 + 1u64] = ima_step(mut st_r, (br >> 4u8) & 0x0Fu8)
+                }
+                for k in 0u64..8u64 {
+                    if in_blk >= spb || frames_emitted >= target_frames { break }
+                    samples.push(l_buf[k].to_f32() / 32768.0f32)
+                    samples.push(r_buf[k].to_f32() / 32768.0f32)
+                    in_blk += 1u64
+                    frames_emitted += 1u64
+                }
+                p += 8u64
+            }
+        }
+
+        blk_off += blk_len
+    }
+
+    if data_len > 0u64 && samples.len() == 0u64 { return .None }
+    .Some(AudioClip { samples, channels, sample_rate })
+}
+
+// ---------------------------------------------------------------------------
+// QOA (Quite OK Audio, "qoaf" magic)
+// ---------------------------------------------------------------------------
+
+const QOA_SLICE_LEN: u64 = 20u64
+const QOA_SLICES_PER_FRAME: u64 = 256u64
+const QOA_FRAME_LEN: u64 = 5120u64
+const QOA_LMS_LEN: u64 = 4u64
+
+@derive(Copy)
+priv struct QoaLms {
+    history: [i64; 4]
+    weights: [i64; 4]
+}
+
+priv fn qoa_lms_predict(lms: QoaLms) -> i64 {
+    let p = lms.history[0u64] * lms.weights[0u64]
+        + lms.history[1u64] * lms.weights[1u64]
+        + lms.history[2u64] * lms.weights[2u64]
+        + lms.history[3u64] * lms.weights[3u64]
+    sar_pow2(p, 8192i64)
+}
+
+priv fn qoa_lms_update(mut lms: QoaLms, sample: i64, residual: i64) {
+    let delta = sar_pow2(residual, 16i64)
+    for i in 0u64..QOA_LMS_LEN {
+        if lms.history[i] < 0i64 {
+            lms.weights[i] = lms.weights[i] - delta
+        } else {
+            lms.weights[i] = lms.weights[i] + delta
+        }
+    }
+    lms.history[0u64] = lms.history[1u64]
+    lms.history[1u64] = lms.history[2u64]
+    lms.history[2u64] = lms.history[3u64]
+    lms.history[3u64] = sample
+}
+
+priv fn qoa_dequant(sf_quant: u64, qr: u64) -> i64 {
+    // Standard 16 x 8 QOA dequantization table: round_half_away(scalefactor[sf] * mul[qr])
+    let tab: [i64; 128] = [
+        1i64, -1i64, 3i64, -3i64, 5i64, -5i64, 7i64, -7i64,
+        5i64, -5i64, 18i64, -18i64, 32i64, -32i64, 49i64, -49i64,
+        16i64, -16i64, 53i64, -53i64, 95i64, -95i64, 147i64, -147i64,
+        34i64, -34i64, 113i64, -113i64, 203i64, -203i64, 315i64, -315i64,
+        63i64, -63i64, 210i64, -210i64, 378i64, -378i64, 588i64, -588i64,
+        104i64, -104i64, 345i64, -345i64, 621i64, -621i64, 966i64, -966i64,
+        158i64, -158i64, 528i64, -528i64, 950i64, -950i64, 1477i64, -1477i64,
+        228i64, -228i64, 760i64, -760i64, 1368i64, -1368i64, 2128i64, -2128i64,
+        316i64, -316i64, 1053i64, -1053i64, 1895i64, -1895i64, 2947i64, -2947i64,
+        422i64, -422i64, 1405i64, -1405i64, 2529i64, -2529i64, 3934i64, -3934i64,
+        548i64, -548i64, 1828i64, -1828i64, 3290i64, -3290i64, 5117i64, -5117i64,
+        696i64, -696i64, 2320i64, -2320i64, 4176i64, -4176i64, 6496i64, -6496i64,
+        868i64, -868i64, 2893i64, -2893i64, 5207i64, -5207i64, 8099i64, -8099i64,
+        1064i64, -1064i64, 3548i64, -3548i64, 6386i64, -6386i64, 9933i64, -9933i64,
+        1286i64, -1286i64, 4288i64, -4288i64, 7718i64, -7718i64, 12005i64, -12005i64,
+        1536i64, -1536i64, 5120i64, -5120i64, 9216i64, -9216i64, 14336i64, -14336i64,
+    ]
+    tab[(sf_quant & 0x0Fu64) * 8u64 + (qr & 0x07u64)]
+}
+
+priv fn qoa_reciprocal(sf_quant: u64) -> i64 {
+    let tab: [i64; 16] = [
+        65536i64, 9363i64, 3121i64, 1457i64, 781i64, 475i64, 311i64, 216i64,
+        156i64, 117i64, 90i64, 71i64, 57i64, 47i64, 39i64, 32i64,
+    ]
+    tab[sf_quant & 0x0Fu64]
+}
+
+priv fn qoa_quant(scaled: i64) -> u64 {
+    let tab: [u64; 17] = [
+        7u64, 7u64, 7u64, 5u64, 5u64, 3u64, 3u64, 1u64,
+        0u64,
+        0u64, 2u64, 2u64, 4u64, 4u64, 6u64, 6u64, 6u64,
+    ]
+    let idx = clamp_i64(scaled, -8i64, 8i64) + 8i64
+    tab[idx.to_u64()]
+}
+
+priv fn qoa_div(v: i64, sf_quant: u64) -> i64 {
+    let rec = qoa_reciprocal(sf_quant)
+    let n = sar_pow2(v * rec + 32768i64, 65536i64)
+    let v_sign = if v > 0i64 { 1i64 } else if v < 0i64 { -1i64 } else { 0i64 }
+    let n_sign = if n > 0i64 { 1i64 } else if n < 0i64 { -1i64 } else { 0i64 }
+    n + v_sign - n_sign
+}
+
+/// Decodes a Quite OK Audio (QOA, `"qoaf"` magic) buffer into a normalized `AudioClip`.
+pub fn decode_qoa(bytes: [u8]) -> Option<AudioClip> {
+    if bytes.len() < 16u64 { return .None }
+    // "qoaf"
+    if !c_fourcc_eq(bytes, 0u64, 0x71u8, 0x6Fu8, 0x61u8, 0x66u8) { return .None }
+
+    let header_samples = c_read_u32_be(bytes, 4u64).to_u64()
+
+    // Inspect frame 0 header to establish channels & sample_rate safely.
+    let fh0 = c_read_u64_be(bytes, 8u64)
+    let channels = ((fh0 >> 56u64) & 0xFFu64).to_u16()
+    let sample_rate = ((fh0 >> 32u64) & 0x00FF_FFFFu64).to_u32()
+    if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 { return .None }
+
+    let ch_u64 = channels.to_u64()
+    // Bound initial allocation by input byte length to avoid OOM on crafted headers.
+    let max_possible_samples = ((bytes.len() - 8u64) / 8u64) * QOA_SLICE_LEN
+    let est_samples = if header_samples > 0u64 && header_samples <= max_possible_samples / ch_u64 {
+        header_samples * ch_u64
+    } else {
+        max_possible_samples
+    }
+    let samples: Vec<f32> = Vec.with_capacity(est_samples)
+
+    let off: u64 = 8u64
+    let total_frames: u64 = 0u64
+
+    while off < bytes.len() {
+        if off + 8u64 > bytes.len() { return .None }
+        let fh = c_read_u64_be(bytes, off)
+        let f_ch = ((fh >> 56u64) & 0xFFu64).to_u16()
+        let f_sr = ((fh >> 32u64) & 0x00FF_FFFFu64).to_u32()
+        let f_samples = (fh >> 16u64) & 0xFFFFu64
+        let f_size = fh & 0xFFFFu64
+
+        if f_ch != channels || f_sr != sample_rate { return .None }
+        if f_samples == 0u64 || f_samples > QOA_FRAME_LEN { return .None }
+
+        let num_slices = (f_samples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+        let expected_size = 8u64 + ch_u64 * 16u64 + num_slices * ch_u64 * 8u64
+        if f_size != expected_size { return .None }
+        if f_size > bytes.len() - off { return .None }
+
+        let pos = off + 8u64
+        let lms_l = QoaLms { history: [0i64; 4], weights: [0i64; 4] }
+        let lms_r = QoaLms { history: [0i64; 4], weights: [0i64; 4] }
+
+        for i in 0u64..QOA_LMS_LEN {
+            lms_l.history[i] = c_read_i16_be(bytes, pos + i * 2u64)
+        }
+        pos += 8u64
+        for i in 0u64..QOA_LMS_LEN {
+            lms_l.weights[i] = c_read_i16_be(bytes, pos + i * 2u64)
+        }
+        pos += 8u64
+
+        if channels == 2u16 {
+            for i in 0u64..QOA_LMS_LEN {
+                lms_r.history[i] = c_read_i16_be(bytes, pos + i * 2u64)
+            }
+            pos += 8u64
+            for i in 0u64..QOA_LMS_LEN {
+                lms_r.weights[i] = c_read_i16_be(bytes, pos + i * 2u64)
+            }
+            pos += 8u64
+        }
+
+        let s_idx: u64 = 0u64
+        while s_idx < num_slices {
+            let slice_start = s_idx * QOA_SLICE_LEN
+            let rem = f_samples - slice_start
+            let slice_len = if rem < QOA_SLICE_LEN { rem } else { QOA_SLICE_LEN }
+
+            if channels == 1u16 {
+                let word = c_read_u64_be(bytes, pos)
+                pos += 8u64
+                let sf_quant = (word >> 60u64) & 0x0Fu64
+                for k in 0u64..slice_len {
+                    let shift = 57u64 - k * 3u64
+                    let qr = (word >> shift) & 0x07u64
+                    let predicted = qoa_lms_predict(lms_l)
+                    let r = qoa_dequant(sf_quant, qr)
+                    let s = clamp_i64(predicted + r, -32768i64, 32767i64)
+                    qoa_lms_update(mut lms_l, s, r)
+                    samples.push(s.to_f32() / 32768.0f32)
+                }
+            } else {
+                let word_l = c_read_u64_be(bytes, pos)
+                pos += 8u64
+                let word_r = c_read_u64_be(bytes, pos)
+                pos += 8u64
+                let sf_l = (word_l >> 60u64) & 0x0Fu64
+                let sf_r = (word_r >> 60u64) & 0x0Fu64
+                let buf_l: [f32; 20] = [0.0f32; 20]
+                let buf_r: [f32; 20] = [0.0f32; 20]
+
+                for k in 0u64..slice_len {
+                    let shift = 57u64 - k * 3u64
+                    let qr_l = (word_l >> shift) & 0x07u64
+                    let pred_l = qoa_lms_predict(lms_l)
+                    let r_l = qoa_dequant(sf_l, qr_l)
+                    let s_l = clamp_i64(pred_l + r_l, -32768i64, 32767i64)
+                    qoa_lms_update(mut lms_l, s_l, r_l)
+                    buf_l[k] = s_l.to_f32() / 32768.0f32
+                }
+                for k in 0u64..slice_len {
+                    let shift = 57u64 - k * 3u64
+                    let qr_r = (word_r >> shift) & 0x07u64
+                    let pred_r = qoa_lms_predict(lms_r)
+                    let r_r = qoa_dequant(sf_r, qr_r)
+                    let s_r = clamp_i64(pred_r + r_r, -32768i64, 32767i64)
+                    qoa_lms_update(mut lms_r, s_r, r_r)
+                    buf_r[k] = s_r.to_f32() / 32768.0f32
+                }
+                for k in 0u64..slice_len {
+                    samples.push(buf_l[k])
+                    samples.push(buf_r[k])
+                }
+            }
+            s_idx += 1u64
+        }
+
+        off += f_size
+        total_frames += f_samples
+    }
+
+    if total_frames == 0u64 { return .None }
+    if header_samples > 0u64 && total_frames != header_samples { return .None }
+
+    .Some(AudioClip { samples, channels, sample_rate })
+}
+
+priv fn float_to_pcm16_i64(s: f32) -> i64 {
+    let c = if s >= 1.0f32 {
+        1.0f32
+    } else if s <= -1.0f32 {
+        -1.0f32
+    } else if s == s {
+        s
+    } else {
+        0.0f32
+    }
+    clamp_i64((c * 32768.0f32).round().to_i64(), -32768i64, 32767i64)
+}
+
+/// Encodes normalized mono `f32` samples (`[-1.0, 1.0]`) to a standard QOA (`"qoaf"`) byte stream.
+pub fn encode_qoa_mono(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let sr = if sample_rate == 0u32 {
+        SAMPLE_RATE
+    } else if sample_rate > 0x00FF_FFFFu32 {
+        0x00FF_FFFFu32
+    } else {
+        sample_rate
+    }
+    let total = samples.len()
+    let num_frames = if total == 0u64 { 0u64 } else { (total + QOA_FRAME_LEN - 1u64) / QOA_FRAME_LEN }
+    let est_slices = if total == 0u64 { 0u64 } else { (total + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN }
+    let out: Vec<u8> = Vec.with_capacity(8u64 + num_frames * 24u64 + est_slices * 8u64)
+
+    // File header: "qoaf" + sample count (BE u32)
+    out.push(0x71u8)
+    out.push(0x6Fu8)
+    out.push(0x61u8)
+    out.push(0x66u8)
+    c_push_u32_be(mut out, total.to_u32())
+
+    let lms = QoaLms {
+        history: [0i64, 0i64, 0i64, 0i64],
+        weights: [0i64, 0i64, -8192i64, 16384i64],
+    }
+
+    let frame_start: u64 = 0u64
+    while frame_start < total {
+        let rem_total = total - frame_start
+        let f_samples = if rem_total < QOA_FRAME_LEN { rem_total } else { QOA_FRAME_LEN }
+        let num_slices = (f_samples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+        let f_size = 8u64 + 16u64 + num_slices * 8u64
+
+        // Clamp LMS weights to i16 range before writing frame header so encoder & decoder stay exact.
+        for i in 0u64..QOA_LMS_LEN {
+            lms.history[i] = clamp_i64(lms.history[i], -32768i64, 32767i64)
+            lms.weights[i] = clamp_i64(lms.weights[i], -32768i64, 32767i64)
+        }
+
+        // Frame header (8 bytes BE): channels(8) | samplerate(24) | fsamples(16) | fsize(16)
+        let fh = (1u64 << 56u64)
+            | (sr.to_u64() << 32u64)
+            | (f_samples << 16u64)
+            | f_size
+        c_push_u64_be(mut out, fh)
+
+        // LMS state (16 bytes BE)
+        for i in 0u64..QOA_LMS_LEN {
+            c_push_i16_be(mut out, lms.history[i])
+        }
+        for i in 0u64..QOA_LMS_LEN {
+            c_push_i16_be(mut out, lms.weights[i])
+        }
+
+        let s_idx: u64 = 0u64
+        while s_idx < num_slices {
+            let slice_start = frame_start + s_idx * QOA_SLICE_LEN
+            let slice_rem = (frame_start + f_samples) - slice_start
+            let slice_len = if slice_rem < QOA_SLICE_LEN { slice_rem } else { QOA_SLICE_LEN }
+
+            let best_rank: i64 = 0x3FFF_FFFF_FFFF_FFFFi64
+            let best_slice: u64 = 0u64
+            let best_lms = lms
+
+            let sfi: u64 = 0u64
+            while sfi < 16u64 {
+                let cand = lms
+                let slice_word: u64 = sfi << 60u64
+                let current_rank: i64 = 0i64
+
+                let k: u64 = 0u64
+                while k < slice_len {
+                    let sample = float_to_pcm16_i64(samples[slice_start + k])
+                    let predicted = qoa_lms_predict(cand)
+                    let residual = sample - predicted
+                    let scaled = qoa_div(residual, sfi)
+                    let qr = qoa_quant(scaled)
+                    let dequantized = qoa_dequant(sfi, qr)
+                    let reconstructed = clamp_i64(predicted + dequantized, -32768i64, 32767i64)
+
+                    // Weights penalty keeps LMS weights safely bounded in i16 range.
+                    let w0 = clamp_i64(cand.weights[0u64], -65536i64, 65536i64)
+                    let w1 = clamp_i64(cand.weights[1u64], -65536i64, 65536i64)
+                    let w2 = clamp_i64(cand.weights[2u64], -65536i64, 65536i64)
+                    let w3 = clamp_i64(cand.weights[3u64], -65536i64, 65536i64)
+                    let w_sq = w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3
+                    let wp = sar_pow2(w_sq, 262144i64) - 2303i64
+                    if wp > 0i64 {
+                        let wp_c = if wp > 1_000_000_000i64 { 1_000_000_000i64 } else { wp }
+                        let wp_sq = wp_c * wp_c
+                        if best_rank - current_rank <= wp_sq {
+                            current_rank = best_rank
+                            break
+                        }
+                        current_rank += wp_sq
+                    }
+
+                    let err = sample - reconstructed
+                    let err_sq = err * err
+                    if best_rank - current_rank <= err_sq {
+                        current_rank = best_rank
+                        break
+                    }
+                    current_rank += err_sq
+
+                    qoa_lms_update(mut cand, reconstructed, dequantized)
+                    slice_word = slice_word | (qr << (57u64 - k * 3u64))
+                    k += 1u64
+                }
+
+                if current_rank < best_rank {
+                    best_rank = current_rank
+                    best_slice = slice_word
+                    best_lms = cand
+                }
+                sfi += 1u64
+            }
+
+            lms = best_lms
+            c_push_u64_be(mut out, best_slice)
+            s_idx += 1u64
+        }
+
+        frame_start += f_samples
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detecting audio decoder (QOA, PCM WAV, IMA-ADPCM WAV)
+// ---------------------------------------------------------------------------
+
+/// Auto-detects and decodes QOA (`"qoaf"`), PCM WAV (`0x0001`), or IMA-ADPCM WAV (`0x0011`).
+pub fn decode_audio(bytes: [u8]) -> Option<AudioClip> {
+    if bytes.len() < 8u64 { return .None }
+    // "qoaf"
+    if c_fourcc_eq(bytes, 0u64, 0x71u8, 0x6Fu8, 0x61u8, 0x66u8) {
+        return decode_qoa(bytes)
+    }
+    // "RIFF" ... "WAVE"
+    if bytes.len() >= 12u64
+        && c_fourcc_eq(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        && c_fourcc_eq(bytes, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8)
+    {
+        return decode_wav_pcm(bytes)
+    }
+    .None
+}

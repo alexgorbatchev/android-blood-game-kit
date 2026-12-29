@@ -12,20 +12,23 @@
 extern "C" {
 #endif
 
-#define SCENE3D_SHAPE_BOX       0u
-#define SCENE3D_SHAPE_SPHERE    1u
-#define SCENE3D_SHAPE_CAPSULE   2u
-#define SCENE3D_FIRST_CUSTOM    3u
-#define SCENE3D_MAX_MESHES      32u
-#define SCENE3D_MAX_TEXTURES    16u
+#define SCENE3D_SHAPE_BOX        0u
+#define SCENE3D_SHAPE_SPHERE     1u
+#define SCENE3D_SHAPE_CAPSULE    2u
+#define SCENE3D_FIRST_CUSTOM     3u
+#define SCENE3D_MAX_MESHES       64u
+#define SCENE3D_MAX_TEXTURES     32u
 
 #define SCENE3D_FLAG_FLOOR_GRID  0x100u
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
+#define SCENE3D_FLAG_ALPHA_BLEND 0x400u
+#define SCENE3D_FLAG_UNLIT       0x800u
 #define SCENE3D_TEX_SHIFT        16u
-#define SCENE3D_TEX_MASK         0xFu
+#define SCENE3D_TEX_MASK         0x1Fu
 
-#define SCENE3D_MAX_INSTANCES   512u
-#define SCENE3D_FRAMES          2u
+#define SCENE3D_MAX_INSTANCES    2048u
+#define SCENE3D_MAX_POINT_LIGHTS 4u
+#define SCENE3D_FRAMES           2u
 
 typedef struct Scene3DVertex {
     float pos[3];
@@ -46,14 +49,22 @@ _Static_assert(sizeof(Scene3DCamera) == 112u, "Scene3DCamera must be 112 bytes")
 
 typedef struct Scene3DInstance {
     float pos[3];
-    uint32_t shape;      // bits 0..7 mesh slot, bits 8..15 flags, bits 16..19 texture slot
+    uint32_t shape;      // bits 0..7 mesh slot, bits 8..15 flags, bits 16..20 texture slot
     float quat[4];
     float scale[3];
     uint32_t color_rgba;
     float material[4];   // x=roughness, y=metallic, z=emissive, w=uv_scale
+    float uv_rect[4];    // x=u0, y=v0, z=du, w=dv
 } Scene3DInstance;
 
-_Static_assert(sizeof(Scene3DInstance) == 64u, "Scene3DInstance must be 64 bytes");
+_Static_assert(sizeof(Scene3DInstance) == 80u, "Scene3DInstance must be 80 bytes");
+
+typedef struct Scene3DPointLight {
+    float pos_radius[4];       // xyz = world pos, w = radius (<=0 disables)
+    float color_intensity[4];  // rgb = linear color, w = intensity (<=0 disables)
+} Scene3DPointLight;
+
+_Static_assert(sizeof(Scene3DPointLight) == 32u, "Scene3DPointLight must be 32 bytes");
 
 typedef struct Scene3DVk Scene3DVk;
 
@@ -131,6 +142,7 @@ void scene3d_vk_record(
 
 // Blood FFI entrypoints (UI thread).
 void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
+void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
 void game_render_clear(void);
 uint32_t game_render_upload_mesh(
     uint32_t slot,

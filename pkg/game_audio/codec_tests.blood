@@ -1,0 +1,576 @@
+namespace game_audio
+
+priv fn t_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn t_push_i16_le(mut out: Vec<u8>, v: i32) {
+    let c = if v < -32768i32 { -32768i32 } else if v > 32767i32 { 32767i32 } else { v }
+    let u = if c < 0i32 { (c + 65536i32).to_u16() } else { c.to_u16() }
+    t_push_u16_le(mut out, u)
+}
+
+priv fn t_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn t_push_fourcc(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+}
+
+priv fn t_ima_encode_nibble(mut st: ImaState, sample: i32) -> u8 {
+    let step = ima_step_table(st.step_index)
+    let diff = sample - st.predictor
+    let nibble: u8 = 0u8
+    let mag = if diff < 0i32 {
+        nibble = 8u8
+        -diff
+    } else {
+        diff
+    }
+    let vpdiff = step / 8i32
+    if mag >= step {
+        nibble = nibble | 4u8
+        mag -= step
+        vpdiff += step
+    }
+    let half = step / 2i32
+    if mag >= half {
+        nibble = nibble | 2u8
+        mag -= half
+        vpdiff += half
+    }
+    let quarter = step / 4i32
+    if mag >= quarter {
+        nibble = nibble | 1u8
+        vpdiff += quarter
+    }
+    let next_pred = if (nibble & 8u8) != 0u8 { st.predictor - vpdiff } else { st.predictor + vpdiff }
+    st.predictor = clamp_i32(next_pred, -32768i32, 32767i32)
+    st.step_index = clamp_i32(st.step_index + ima_index_delta(nibble), 0i32, 88i32)
+    nibble
+}
+
+/// Test helper: encodes mono 16-bit PCM into standard Microsoft IMA-ADPCM WAV (`0x0011`).
+priv fn build_wav_ima_mono(sample_rate: u32, block_align: u16, pcm: [i32], include_fact: bool) -> Vec<u8> {
+    let ba = block_align.to_u64()
+    let spb = 1u64 + (ba - 4u64) * 2u64
+    let num_blocks = if pcm.len() == 0u64 { 0u64 } else { (pcm.len() + spb - 1u64) / spb }
+    let data_bytes = (num_blocks * ba).to_u32()
+    let fact_chunk_total: u32 = if include_fact { 12u32 } else { 0u32 }
+    // WAVE(4) + fmt(8+20) + optional fact(12) + data(8+data_bytes)
+    let riff_size = 4u32 + 28u32 + fact_chunk_total + 8u32 + data_bytes
+    let byte_rate = ((sample_rate.to_u64() * ba) / spb).to_u32()
+
+    let out: Vec<u8> = Vec.with_capacity(riff_size.to_u64() + 8u64)
+    t_push_fourcc(mut out, 0x52u8, 0x49u8, 0x46u8, 0x46u8) // RIFF
+    t_push_u32_le(mut out, riff_size)
+    t_push_fourcc(mut out, 0x57u8, 0x41u8, 0x56u8, 0x45u8) // WAVE
+
+    // fmt chunk (20 bytes)
+    t_push_fourcc(mut out, 0x66u8, 0x6Du8, 0x74u8, 0x20u8)
+    t_push_u32_le(mut out, 20u32)
+    t_push_u16_le(mut out, 0x0011u16)
+    t_push_u16_le(mut out, 1u16)
+    t_push_u32_le(mut out, sample_rate)
+    t_push_u32_le(mut out, byte_rate)
+    t_push_u16_le(mut out, block_align)
+    t_push_u16_le(mut out, 4u16)
+    t_push_u16_le(mut out, 2u16)
+    t_push_u16_le(mut out, spb.to_u16())
+
+    if include_fact {
+        t_push_fourcc(mut out, 0x66u8, 0x61u8, 0x63u8, 0x74u8) // fact
+        t_push_u32_le(mut out, 4u32)
+        t_push_u32_le(mut out, pcm.len().to_u32())
+    }
+
+    t_push_fourcc(mut out, 0x64u8, 0x61u8, 0x74u8, 0x61u8) // data
+    t_push_u32_le(mut out, data_bytes)
+
+    let st = ImaState { predictor: 0i32, step_index: 0i32 }
+    if pcm.len() >= 2u64 {
+        let d0 = (pcm[1u64] - pcm[0u64]).abs()
+        let idx = 0i32
+        while idx < 88i32 && ima_step_table(idx) < d0 {
+            idx += 1i32
+        }
+        st.step_index = idx
+    }
+    let pos: u64 = 0u64
+    let b_idx: u64 = 0u64
+    while b_idx < num_blocks {
+        let first = if pos < pcm.len() { pcm[pos] } else { 0i32 }
+        st.predictor = clamp_i32(first, -32768i32, 32767i32)
+        t_push_i16_le(mut out, st.predictor)
+        out.push(st.step_index.to_u8())
+        out.push(0u8)
+        pos += 1u64
+
+        let byte_i: u64 = 4u64
+        while byte_i < ba {
+            let s0 = if pos < pcm.len() { pcm[pos] } else { 0i32 }
+            pos += 1u64
+            let s1 = if pos < pcm.len() { pcm[pos] } else { 0i32 }
+            pos += 1u64
+            let n0 = t_ima_encode_nibble(mut st, s0)
+            let n1 = t_ima_encode_nibble(mut st, s1)
+            out.push((n0 & 0x0Fu8) | ((n1 & 0x0Fu8) << 4u8))
+            byte_i += 1u64
+        }
+        b_idx += 1u64
+    }
+
+    out
+}
+
+/// Test helper: encodes interleaved stereo 16-bit PCM into standard Microsoft IMA-ADPCM WAV (`0x0011`).
+priv fn build_wav_ima_stereo(sample_rate: u32, block_align: u16, pcm_lr: [i32]) -> Vec<u8> {
+    let ba = block_align.to_u64()
+    let frames = pcm_lr.len() / 2u64
+    let spb = 1u64 + ((ba - 8u64) / 8u64) * 8u64
+    let num_blocks = if frames == 0u64 { 0u64 } else { (frames + spb - 1u64) / spb }
+    let data_bytes = (num_blocks * ba).to_u32()
+    let riff_size = 4u32 + 28u32 + 12u32 + 8u32 + data_bytes
+    let byte_rate = ((sample_rate.to_u64() * ba) / spb).to_u32()
+
+    let out: Vec<u8> = Vec.with_capacity(riff_size.to_u64() + 8u64)
+    t_push_fourcc(mut out, 0x52u8, 0x49u8, 0x46u8, 0x46u8) // RIFF
+    t_push_u32_le(mut out, riff_size)
+    t_push_fourcc(mut out, 0x57u8, 0x41u8, 0x56u8, 0x45u8) // WAVE
+
+    t_push_fourcc(mut out, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) // fmt
+    t_push_u32_le(mut out, 20u32)
+    t_push_u16_le(mut out, 0x0011u16)
+    t_push_u16_le(mut out, 2u16)
+    t_push_u32_le(mut out, sample_rate)
+    t_push_u32_le(mut out, byte_rate)
+    t_push_u16_le(mut out, block_align)
+    t_push_u16_le(mut out, 4u16)
+    t_push_u16_le(mut out, 2u16)
+    t_push_u16_le(mut out, spb.to_u16())
+
+    t_push_fourcc(mut out, 0x66u8, 0x61u8, 0x63u8, 0x74u8) // fact
+    t_push_u32_le(mut out, 4u32)
+    t_push_u32_le(mut out, frames.to_u32())
+
+    t_push_fourcc(mut out, 0x64u8, 0x61u8, 0x74u8, 0x61u8) // data
+    t_push_u32_le(mut out, data_bytes)
+
+    let st_l = ImaState { predictor: 0i32, step_index: 0i32 }
+    let st_r = ImaState { predictor: 0i32, step_index: 0i32 }
+    if frames >= 2u64 {
+        let dl = (pcm_lr[2u64] - pcm_lr[0u64]).abs()
+        let dr = (pcm_lr[3u64] - pcm_lr[1u64]).abs()
+        let il = 0i32
+        while il < 88i32 && ima_step_table(il) < dl { il += 1i32 }
+        let ir = 0i32
+        while ir < 88i32 && ima_step_table(ir) < dr { ir += 1i32 }
+        st_l.step_index = il
+        st_r.step_index = ir
+    }
+    let fpos: u64 = 0u64
+    let b_idx: u64 = 0u64
+    while b_idx < num_blocks {
+        let fl = if fpos < frames { pcm_lr[fpos * 2u64] } else { 0i32 }
+        let fr = if fpos < frames { pcm_lr[fpos * 2u64 + 1u64] } else { 0i32 }
+        st_l.predictor = clamp_i32(fl, -32768i32, 32767i32)
+        st_r.predictor = clamp_i32(fr, -32768i32, 32767i32)
+        t_push_i16_le(mut out, st_l.predictor)
+        out.push(st_l.step_index.to_u8())
+        out.push(0u8)
+        t_push_i16_le(mut out, st_r.predictor)
+        out.push(st_r.step_index.to_u8())
+        out.push(0u8)
+        fpos += 1u64
+
+        let groups = (ba - 8u64) / 8u64
+        let g: u64 = 0u64
+        while g < groups {
+            // 4 bytes (8 samples) for Left channel
+            for j in 0u64..4u64 {
+                let i0 = fpos + j * 2u64
+                let i1 = i0 + 1u64
+                let l0 = if i0 < frames { pcm_lr[i0 * 2u64] } else { 0i32 }
+                let l1 = if i1 < frames { pcm_lr[i1 * 2u64] } else { 0i32 }
+                let n0 = t_ima_encode_nibble(mut st_l, l0)
+                let n1 = t_ima_encode_nibble(mut st_l, l1)
+                out.push((n0 & 0x0Fu8) | ((n1 & 0x0Fu8) << 4u8))
+            }
+            // 4 bytes (8 samples) for Right channel
+            for j in 0u64..4u64 {
+                let i0 = fpos + j * 2u64
+                let i1 = i0 + 1u64
+                let r0 = if i0 < frames { pcm_lr[i0 * 2u64 + 1u64] } else { 0i32 }
+                let r1 = if i1 < frames { pcm_lr[i1 * 2u64 + 1u64] } else { 0i32 }
+                let n0 = t_ima_encode_nibble(mut st_r, r0)
+                let n1 = t_ima_encode_nibble(mut st_r, r1)
+                out.push((n0 & 0x0Fu8) | ((n1 & 0x0Fu8) << 4u8))
+            }
+            fpos += 8u64
+            g += 1u64
+        }
+        b_idx += 1u64
+    }
+
+    out
+}
+
+test "IMA-ADPCM mono WAV decodes accurately across multiple blocks and honors fact length" {
+    let n: u64 = 3000u64
+    let pcm: Vec<i32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let phase = pi2 * 440.0f32 * i.to_f32() / 48000.0f32
+        let v = (phase.sin() * 20000.0f32).round().to_i32()
+        pcm.push(v)
+    }
+
+    let wav = build_wav_ima_mono(48000u32, 1024u16, pcm.view_of(), true)
+    // ~4x smaller than 16-bit PCM (3000 * 2 = 6000 bytes vs 2 blocks * 1024 + hdr = 2108 bytes).
+    assert wav.len() < 2500u64
+
+    let dec_opt = decode_wav_ima_adpcm(wav.view_of())
+    assert dec_opt.is_some()
+    if dec_opt is .Some(clip) {
+        assert clip.channels == 1u16
+        assert clip.sample_rate == 48000u32
+        assert clip.frame_count() == n
+
+        let sig_energy = 0.0
+        let err_energy = 0.0
+        let max_err = 0.0f32
+        for i in 0u64..n {
+            let orig = pcm[i].to_f32() / 32768.0f32
+            let got = clip.samples[i]
+            let diff = (orig - got).abs()
+            if diff > max_err { max_err = diff }
+            sig_energy += orig.to_f64() * orig.to_f64()
+            err_energy += diff.to_f64() * diff.to_f64()
+        }
+        assert max_err < 0.03f32
+        // SNR > 35 dB (energy ratio > 3162)
+        assert sig_energy / err_energy > 3000.0
+    }
+
+    // Existing decode_wav_pcm must seamlessly decode IMA-ADPCM WAV too.
+    let via_pcm = decode_wav_pcm(wav.view_of())
+    assert via_pcm.is_some()
+    if via_pcm is .Some(clip) {
+        assert clip.frame_count() == n
+    }
+
+    // Without fact chunk, decodes full block sample count (2 * 2041 = 4082 frames).
+    let wav_nofact = build_wav_ima_mono(48000u32, 1024u16, pcm.view_of(), false)
+    let nf_opt = decode_wav_ima_adpcm(wav_nofact.view_of())
+    assert nf_opt.is_some()
+    if nf_opt is .Some(clip) {
+        assert clip.frame_count() == 4082u64
+    }
+}
+
+test "IMA-ADPCM stereo WAV preserves independent left and right channels" {
+    let frames: u64 = 1500u64
+    let pcm_lr: Vec<i32> = Vec.with_capacity(frames * 2u64)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..frames {
+        let fl = (pi2 * 330.0f32 * i.to_f32() / 48000.0f32).sin() * 18000.0f32
+        let fr = (pi2 * 770.0f32 * i.to_f32() / 48000.0f32).cos() * 16000.0f32
+        pcm_lr.push(fl.round().to_i32())
+        pcm_lr.push(fr.round().to_i32())
+    }
+
+    let wav = build_wav_ima_stereo(48000u32, 1024u16, pcm_lr.view_of())
+    let dec_opt = decode_wav_ima_adpcm(wav.view_of())
+    assert dec_opt.is_some()
+    if dec_opt is .Some(clip) {
+        assert clip.channels == 2u16
+        assert clip.sample_rate == 48000u32
+        assert clip.frame_count() == frames
+
+        let sig_l = 0.0
+        let err_l = 0.0
+        let sig_r = 0.0
+        let err_r = 0.0
+        for i in 0u64..frames {
+            let ol = pcm_lr[i * 2u64].to_f32() / 32768.0f32
+            let or_s = pcm_lr[i * 2u64 + 1u64].to_f32() / 32768.0f32
+            let gl = clip.samples[i * 2u64]
+            let gr = clip.samples[i * 2u64 + 1u64]
+            let dl = (ol - gl).to_f64()
+            let dr = (or_s - gr).to_f64()
+            sig_l += ol.to_f64() * ol.to_f64()
+            err_l += dl * dl
+            sig_r += or_s.to_f64() * or_s.to_f64()
+            err_r += dr * dr
+        }
+        assert sig_l / err_l > 2000.0
+        assert sig_r / err_r > 2000.0
+    }
+}
+
+test "QOA mono encode/decode round-trip achieves high accuracy across multiple frames and partial tail" {
+    // 5533 samples spans 2 QOA frames (5120 + 413) with a partial tail slice (13 samples).
+    let n: u64 = 5533u64
+    let orig: Vec<f32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let t = i.to_f32() / 44100.0f32
+        let s = 0.55f32 * (pi2 * 440.0f32 * t).sin() + 0.25f32 * (pi2 * 880.0f32 * t).sin()
+        orig.push(s)
+    }
+
+    let qoa = encode_qoa_mono(orig.view_of(), 44100u32)
+    // 5533 samples * 2 B PCM = 11066 B; QOA is ~3.2 bits/sample (~2272 B).
+    assert qoa.len() < 2400u64
+    assert qoa[0u64] == 0x71u8 && qoa[1u64] == 0x6Fu8 && qoa[2u64] == 0x61u8 && qoa[3u64] == 0x66u8
+
+    let dec_opt = decode_qoa(qoa.view_of())
+    assert dec_opt.is_some()
+    if dec_opt is .Some(clip) {
+        assert clip.channels == 1u16
+        assert clip.sample_rate == 44100u32
+        assert clip.frame_count() == n
+
+        let sig_energy = 0.0
+        let err_energy = 0.0
+        let max_err = 0.0f32
+        for i in 0u64..n {
+            let d = (orig[i] - clip.samples[i]).abs()
+            if d > max_err { max_err = d }
+            sig_energy += orig[i].to_f64() * orig[i].to_f64()
+            err_energy += d.to_f64() * d.to_f64()
+        }
+        assert max_err < 0.02f32
+        // QOA should comfortably exceed 40 dB SNR (ratio > 10000) on smooth tones.
+        assert sig_energy / err_energy > 10000.0
+    }
+}
+
+test "QOA stereo decoder produces distinct interleaved channels" {
+    // Build a minimal valid 2-channel, 1-slice (4-frame) QOA file with known LMS state and residuals.
+    // File header: "qoaf" + 4 samples
+    let buf: Vec<u8> = Vec.with_capacity(64u64)
+    buf.push(0x71u8)
+    buf.push(0x6Fu8)
+    buf.push(0x61u8)
+    buf.push(0x66u8)
+    c_push_u32_be(mut buf, 4u32)
+
+    // Frame header: channels=2, sr=48000, fsamples=4, fsize = 8 + 32 + 16 = 56
+    let fh = (2u64 << 56u64) | (48000u64 << 32u64) | (4u64 << 16u64) | 56u64
+    c_push_u64_be(mut buf, fh)
+
+    // Left LMS: history=[0,0,0,0], weights=[0,0,0,0]
+    for _ in 0u32..8u32 { c_push_i16_be(mut buf, 0i64) }
+    // Right LMS: history=[0,0,0,0], weights=[0,0,0,0]
+    for _ in 0u32..8u32 { c_push_i16_be(mut buf, 0i64) }
+
+    // Left slice: sf=15 (max scale), qr=6 (+14336) for all 4 samples
+    let wl: u64 = (15u64 << 60u64) | (6u64 << 57u64) | (6u64 << 54u64) | (6u64 << 51u64) | (6u64 << 48u64)
+    // Right slice: sf=15, qr=7 (-14336) for all 4 samples
+    let wr: u64 = (15u64 << 60u64) | (7u64 << 57u64) | (7u64 << 54u64) | (7u64 << 51u64) | (7u64 << 48u64)
+    c_push_u64_be(mut buf, wl)
+    c_push_u64_be(mut buf, wr)
+
+    let dec = decode_qoa(buf.view_of())
+    assert dec.is_some()
+    if dec is .Some(clip) {
+        assert clip.channels == 2u16
+        assert clip.sample_rate == 48000u32
+        assert clip.frame_count() == 4u64
+        // First frame: L = +14336/32768 = +0.4375, R = -14336/32768 = -0.4375
+        assert (clip.samples[0u64] - 0.4375f32).abs() < 1e-4f32
+        assert (clip.samples[1u64] - -0.4375f32).abs() < 1e-4f32
+    }
+}
+
+test "malformed and truncated buffers never trap across IMA-ADPCM, QOA, and decode_audio" {
+    let empty: Vec<u8> = Vec.with_capacity(0u64)
+    assert decode_wav_ima_adpcm(empty.view_of()).is_none()
+    assert decode_qoa(empty.view_of()).is_none()
+    assert decode_audio(empty.view_of()).is_none()
+
+    // Truncated prefixes of a valid IMA-ADPCM WAV must never panic.
+    let pcm: Vec<i32> = [0i32, 4000i32, 8000i32, 12000i32, 8000i32, 4000i32, 0i32, -4000i32]
+    let valid_ima = build_wav_ima_mono(24000u32, 64u16, pcm.view_of(), true)
+    let cut: u64 = 0u64
+    while cut < valid_ima.len() {
+        let prefix: Vec<u8> = Vec.with_capacity(cut)
+        for i in 0u64..cut { prefix.push(valid_ima[i]) }
+        let _ = decode_wav_ima_adpcm(prefix.view_of())
+        let _ = decode_audio(prefix.view_of())
+        cut += 1u64
+    }
+
+    // Truncated prefixes of a valid QOA file must all return None and never panic.
+    let tone: Vec<f32> = [0.0f32, 0.25f32, 0.5f32, 0.25f32, 0.0f32, -0.25f32, -0.5f32, -0.25f32]
+    let valid_qoa = encode_qoa_mono(tone.view_of(), 48000u32)
+    let qcut: u64 = 0u64
+    while qcut < valid_qoa.len() {
+        let prefix: Vec<u8> = Vec.with_capacity(qcut)
+        for i in 0u64..qcut { prefix.push(valid_qoa[i]) }
+        assert decode_qoa(prefix.view_of()).is_none()
+        assert decode_audio(prefix.view_of()).is_none()
+        qcut += 1u64
+    }
+
+    // Crafted QOA with absurd header_samples (0xFFFFFFFF) in tiny buffer must fail safely without OOM.
+    let evil_qoa: Vec<u8> = Vec.with_capacity(24u64)
+    evil_qoa.push(0x71u8)
+    evil_qoa.push(0x6Fu8)
+    evil_qoa.push(0x61u8)
+    evil_qoa.push(0x66u8)
+    c_push_u32_be(mut evil_qoa, 0xFFFF_FFFFu32)
+    // Frame header claiming 1 ch, 48000 Hz, 5120 samples, fsize=65535
+    let evil_fh = (1u64 << 56u64) | (48000u64 << 32u64) | (5120u64 << 16u64) | 0xFFFFu64
+    c_push_u64_be(mut evil_qoa, evil_fh)
+    assert decode_qoa(evil_qoa.view_of()).is_none()
+
+    // Invalid QOA channel count (3) and zero sample rate
+    let bad_ch_qoa: Vec<u8> = Vec.with_capacity(16u64)
+    bad_ch_qoa.push(0x71u8)
+    bad_ch_qoa.push(0x6Fu8)
+    bad_ch_qoa.push(0x61u8)
+    bad_ch_qoa.push(0x66u8)
+    c_push_u32_be(mut bad_ch_qoa, 20u32)
+    c_push_u64_be(mut bad_ch_qoa, (3u64 << 56u64) | (48000u64 << 32u64) | (20u64 << 16u64) | 80u64)
+    assert decode_qoa(bad_ch_qoa.view_of()).is_none()
+
+    // IMA-ADPCM WAV with out-of-range step_index (255) must clamp safely without OOB.
+    let wild_ima = build_wav_ima_mono(48000u32, 32u16, pcm.view_of(), true)
+    // data payload starts at offset: 12 (RIFF) + 28 (fmt) + 12 (fact) + 8 (data hdr) = 60; step_index is byte +2
+    wild_ima[62u64] = 255u8
+    let wild_dec = decode_wav_ima_adpcm(wild_ima.view_of())
+    assert wild_dec.is_some()
+    if wild_dec is .Some(clip) {
+        assert clip.frame_count() == pcm.len()
+        for s in clip.samples {
+            assert s >= -1.0f32 && s <= 1.0f32
+        }
+    }
+
+    // Crafted WAV with huge chunk_size (0xFFFFFFFF) must fail cleanly.
+    let evil_wav: Vec<u8> = Vec.with_capacity(24u64)
+    t_push_fourcc(mut evil_wav, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+    t_push_u32_le(mut evil_wav, 100u32)
+    t_push_fourcc(mut evil_wav, 0x57u8, 0x41u8, 0x56u8, 0x45u8)
+    t_push_fourcc(mut evil_wav, 0x66u8, 0x6Du8, 0x74u8, 0x20u8)
+    t_push_u32_le(mut evil_wav, 0xFFFF_FFFFu32)
+    assert decode_wav_ima_adpcm(evil_wav.view_of()).is_none()
+    assert decode_audio(evil_wav.view_of()).is_none()
+}
+
+test "ClipBank.load_audio auto-detects PCM WAV, IMA-ADPCM WAV, and QOA" {
+    let bank = ClipBank.new()
+
+    // 1. PCM WAV
+    let pcm16: Vec<i16> = [0i16, 16384i16, 0i16, -16384i16]
+    let pcm_wav = build_wav_pcm16(48000u32, 1u16, pcm16.view_of())
+    let id_pcm = bank.load_audio(pcm_wav.view_of())
+    assert id_pcm.is_some()
+
+    // 2. IMA-ADPCM WAV (via both load_audio and load_wav)
+    let pcm32: Vec<i32> = [0i32, 8000i32, 16000i32, 8000i32, 0i32, -8000i32, -16000i32, -8000i32]
+    let ima_wav = build_wav_ima_mono(48000u32, 32u16, pcm32.view_of(), true)
+    let id_ima = bank.load_audio(ima_wav.view_of())
+    assert id_ima.is_some()
+    let id_ima_via_wav = bank.load_wav(ima_wav.view_of())
+    assert id_ima_via_wav.is_some()
+
+    // 3. QOA
+    let f_samples: Vec<f32> = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 0.5f32, 0.25f32, 0.0f32, -0.25f32]
+    let qoa = encode_qoa_mono(f_samples.view_of(), 48000u32)
+    let id_qoa = bank.load_audio(qoa.view_of())
+    assert id_qoa.is_some()
+
+    // 4. Unknown format rejected
+    let junk: Vec<u8> = [0x4Fu8, 0x67u8, 0x67u8, 0x53u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert bank.load_audio(junk.view_of()).is_none()
+
+    assert bank.len() == 4u64
+    assert bank.clips[0u64].frame_count() == 4u64
+    assert bank.clips[1u64].frame_count() == 8u64
+    assert bank.clips[2u64].frame_count() == 8u64
+    assert bank.clips[3u64].frame_count() == 8u64
+}
+
+test "IMA-ADPCM matches FFmpeg reference output bit-for-bit on ambience.wav block 0 prefix" {
+    // First 24 bytes of android/assets/sfx/ambience.wav data block 0 (4-byte header + 20 bytes = 41 samples),
+    // packaged with matching FFmpeg fmt(20) + fact(4) + data(24) headers.
+    let wav: Vec<u8> = Vec.with_capacity(84u64)
+    t_push_fourcc(mut wav, 0x52u8, 0x49u8, 0x46u8, 0x46u8) // RIFF
+    t_push_u32_le(mut wav, 76u32)
+    t_push_fourcc(mut wav, 0x57u8, 0x41u8, 0x56u8, 0x45u8) // WAVE
+    t_push_fourcc(mut wav, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) // fmt
+    t_push_u32_le(mut wav, 20u32)
+    t_push_u16_le(mut wav, 0x0011u16)
+    t_push_u16_le(mut wav, 1u16)
+    t_push_u32_le(mut wav, 48000u32)
+    t_push_u32_le(mut wav, 24082u32)
+    t_push_u16_le(mut wav, 24u16)
+    t_push_u16_le(mut wav, 4u16)
+    t_push_u16_le(mut wav, 2u16)
+    t_push_u16_le(mut wav, 41u16)
+    t_push_fourcc(mut wav, 0x66u8, 0x61u8, 0x63u8, 0x74u8) // fact
+    t_push_u32_le(mut wav, 4u32)
+    t_push_u32_le(mut wav, 41u32)
+    t_push_fourcc(mut wav, 0x64u8, 0x61u8, 0x74u8, 0x61u8) // data
+    t_push_u32_le(mut wav, 24u32)
+    let blk: [u8; 24] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x77u8, 0x77u8, 0x77u8, 0x01u8,
+        0x11u8, 0x11u8, 0x12u8, 0x22u8, 0x22u8, 0x32u8, 0x33u8, 0x43u8,
+        0x33u8, 0x33u8, 0x34u8, 0x33u8, 0x24u8, 0x33u8, 0x33u8, 0x43u8,
+    ]
+    for b in blk { wav.push(b) }
+
+    let dec = decode_audio(wav.view_of())
+    assert dec.is_some()
+    if dec is .Some(clip) {
+        assert clip.sample_rate == 48000u32
+        assert clip.channels == 1u16
+        assert clip.frame_count() == 41u64
+        let ref_head: [i32; 16] = [
+            0i32, 11i32, 41i32, 104i32, 240i32, 533i32, 1164i32, 1435i32,
+            1517i32, 1740i32, 1944i32, 2128i32, 2296i32, 2551i32, 2689i32, 2899i32,
+        ]
+        for i in 0u64..16u64 {
+            let got = (clip.samples[i] * 32768.0f32).round().to_i32()
+            assert got == ref_head[i]
+        }
+        let ref_tail: [i32; 5] = [5743i32, 5827i32, 5904i32, 5974i32, 6056i32]
+        for i in 0u64..5u64 {
+            let got = (clip.samples[36u64 + i] * 32768.0f32).round().to_i32()
+            assert got == ref_tail[i]
+        }
+    }
+}
+
+test "QOA encoder handles empty input and extreme amplitudes safely without overflow" {
+    let empty: Vec<f32> = Vec.with_capacity(0u64)
+    let q_empty = encode_qoa_mono(empty.view_of(), 48000u32)
+    assert q_empty.len() == 8u64
+    assert decode_qoa(q_empty.view_of()).is_none()
+
+    // Alternating +/-1.0 impulse train (worst-case LMS stress test) + out-of-range values
+    let harsh: Vec<f32> = Vec.with_capacity(100u64)
+    for i in 0u64..100u64 {
+        if i % 2u64 == 0u64 { harsh.push(1.5f32) } else { harsh.push(-1.5f32) }
+    }
+    let q_harsh = encode_qoa_mono(harsh.view_of(), 48000u32)
+    let dec = decode_qoa(q_harsh.view_of())
+    assert dec.is_some()
+    if dec is .Some(clip) {
+        assert clip.frame_count() == 100u64
+        for s in clip.samples {
+            assert s >= -1.0f32 && s <= 1.0f32
+        }
+    }
+}

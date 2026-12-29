@@ -78,7 +78,8 @@ priv fn fourcc_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
     bytes[off] == a && bytes[off + 1u64] == b && bytes[off + 2u64] == c && bytes[off + 3u64] == d
 }
 
-/// Decodes a standard RIFF/WAVE PCM (8-bit unsigned or 16-bit signed LE, mono/stereo) buffer.
+/// Decodes a standard RIFF/WAVE buffer: PCM (`0x0001`, 8-bit unsigned or 16-bit signed LE)
+/// or IMA-ADPCM (`0x0011`, 4-bit), mono or stereo.
 pub fn decode_wav_pcm(bytes: [u8]) -> Option<AudioClip> {
     if bytes.len() < 12u64 { return .None }
     // "RIFF" and "WAVE"
@@ -103,6 +104,9 @@ pub fn decode_wav_pcm(bytes: [u8]) -> Option<AudioClip> {
         if fourcc_eq(bytes, off, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) {
             if chunk_size < 16u64 { return .None }
             let audio_format = read_u16_le(bytes, payload)
+            if audio_format == 0x0011u16 {
+                return decode_wav_ima_adpcm(bytes)
+            }
             if audio_format != 1u16 { return .None }
             channels = read_u16_le(bytes, payload + 2u64)
             sample_rate = read_u32_le(bytes, payload + 4u64)
@@ -163,6 +167,18 @@ pub fn ClipBank.new() -> ClipBank {
 
 pub fn ClipBank.load_wav(mut bank: ClipBank, bytes: [u8]) -> Option<u32> {
     match move decode_wav_pcm(bytes) {
+        .Some(clip) => {
+            let id = bank.clips.len().to_u32()
+            bank.clips.push(move clip)
+            .Some(id)
+        }
+        .None => .None
+    }
+}
+
+/// Auto-detects PCM WAV, IMA-ADPCM WAV, or QOA (`"qoaf"`) and loads it into the bank.
+pub fn ClipBank.load_audio(mut bank: ClipBank, bytes: [u8]) -> Option<u32> {
+    match move decode_audio(bytes) {
         .Some(clip) => {
             let id = bank.clips.len().to_u32()
             bank.clips.push(move clip)

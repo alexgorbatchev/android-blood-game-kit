@@ -28,7 +28,7 @@ for d in "examples/${name}" "examples/${name}_android" "examples/${name}_mac"; d
     fi
 done
 
-mkdir -p "examples/${name}" "examples/${name}_android" "examples/${name}_mac"
+mkdir -p "examples/${name}" "examples/${name}_android/res/drawable" "examples/${name}_mac"
 
 cat > "examples/${name}/package.blood" <<EOF
 Package {
@@ -49,6 +49,7 @@ Package {
         Dep { name: "game_render", allow_ffi: true },
         Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
+        Dep { name: "game_platform", allow_ffi: true },
         Dep { name: "fletch_physics3d" },
     ]
 }
@@ -59,6 +60,7 @@ namespace ${name}
 
 const MAX_BODIES: u64 = 160u64
 const MESH_CYLINDER: u32 = game_render.FIRST_CUSTOM_MESH
+const SAVE_SLOT: str = "${name}_prefs"
 
 @derive(Copy)
 pub struct BodyRec {
@@ -71,11 +73,14 @@ pub struct BodyRec {
 @derive(Copy)
 pub enum Msg {
     TogglePause,
+    Resume,
     Reset,
+    GoTitle,
     ToggleMenu,
     ToggleShadows,
     ToggleSound,
     DropMore,
+    TriggerBack,
     PtrDown { x: f32, y: f32 },
     PtrMove { x: f32, y: f32 },
     PtrUp,
@@ -96,13 +101,17 @@ pub struct Model {
     pub vp_w: f32 = 430.0f32
     pub vp_h: f32 = 860.0f32
     pub safe_area: game_hud.SafeArea = game_hud.SafeArea {}
-    pub paused: bool = false
+    pub flow: game_hud.ScreenFlow = game_hud.ScreenFlow.new(.Playing)
     pub menu_open: bool = false
     pub shadows: bool = true
     pub dragging: bool = false
     pub drag_x: f32 = 0.0f32
     pub drag_y: f32 = 0.0f32
     pub mesh_uploaded: bool = false
+    pub platform_ready: bool = false
+    pub prefs_dirty: bool = false
+    pub last_keep_screen_on: bool = false
+    pub last_back_intercept: bool = false
     pub prev_buttons: u32 = 0u32
     pub spawn_seq: u32 = 0u32
 }
@@ -119,6 +128,62 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
     }
     rebuild(mut m)
     move m
+}
+
+pub fn Model.is_paused(m: Model) -> bool {
+    !(m.flow.current is .Playing)
+}
+
+fn load_prefs(mut m: Model) needs { game_platform.PlatformHost } {
+    let store = game_platform.SaveStore.load(SAVE_SLOT)
+    if store.get_bool("shadows") is .Some(v) { m.shadows = v }
+    if store.get_bool("muted") is .Some(v) { m.mixer.muted = v }
+}
+
+fn save_prefs(m: Model) needs { game_platform.PlatformHost } {
+    let store = game_platform.SaveStore.new()
+    store.set_bool("shadows", m.shadows)
+    store.set_bool("muted", m.mixer.muted)
+    let _ = store.save(SAVE_SLOT)
+}
+
+fn handle_back(mut m: Model) needs { game_platform.PlatformHost } {
+    if m.menu_open {
+        m.menu_open = false
+        game_platform.haptic(.Tap, 0.5f32)
+        return
+    }
+    if m.flow.handle_back() {
+        game_platform.haptic(.Tap, 0.5f32)
+    }
+}
+
+pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
+    let want_awake = m.flow.current is .Playing
+    let want_back = !(m.flow.current is .Title) || m.menu_open
+    if !m.platform_ready {
+        m.platform_ready = true
+        load_prefs(mut m)
+        m.last_keep_screen_on = want_awake
+        game_platform.set_keep_screen_on(want_awake)
+        m.last_back_intercept = want_back
+        game_platform.set_back_intercept(want_back)
+    }
+    if m.prefs_dirty {
+        m.prefs_dirty = false
+        save_prefs(m)
+    }
+    if want_awake != m.last_keep_screen_on {
+        m.last_keep_screen_on = want_awake
+        game_platform.set_keep_screen_on(want_awake)
+    }
+    if want_back != m.last_back_intercept {
+        m.last_back_intercept = want_back
+        game_platform.set_back_intercept(want_back)
+    }
+    if game_platform.poll_back_pressed() {
+        handle_back(mut m)
+    }
 }
 
 fn spawn_body(mut m: Model, pos: math.Vec3) {
@@ -176,7 +241,7 @@ pub fn rebuild(mut m: Model) {
     }
 }
 
-pub fn apply_host_input(mut m: Model, hin: game_render.HostInput) {
+pub fn apply_host_input(mut m: Model, hin: game_render.HostInput) needs { game_platform.PlatformHost } {
     if hin.pan_x.abs() > 0.01f32 || hin.pan_y.abs() > 0.01f32 {
         m.orbit.pan(hin.pan_x, hin.pan_y, m.zoom)
         m.dragging = false
@@ -195,14 +260,16 @@ pub fn apply_host_input(mut m: Model, hin: game_render.HostInput) {
             spawn_body(mut m, math.Vec3.new(m.dice.spread(2.0f32), 6.0f32 + m.dice.unit() * 2.0f32, m.dice.spread(2.0f32)))
         }
         m.mixer.trigger_pop(1.0f32)
+        game_platform.haptic(.Light, 0.7f32)
     }
     if (rising & game_render.BTN_START) != 0u32 {
-        m.paused = !m.paused
+        m.flow.toggle_pause()
+        game_platform.haptic(.Tap, 0.5f32)
     }
 }
 
 pub fn step_physics(mut m: Model, now_ns: u64) {
-    let steps = m.clock.advance(now_ns, m.paused)
+    let steps = m.clock.advance(now_ns, m.is_paused())
     for _ in 0u32..steps {
         let _ = m.world.step(m.clock.fixed_dt, 4u32)
     }
@@ -261,62 +328,93 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
 
 pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let st = game_hud.styles(mut v)
+    let paused = m.is_paused()
     let fps_i = m.clock.fps_smooth.round().to_u32()
-    let status = if m.paused { "Paused" } else { "\${fps_i} fps" }
+    let status = if paused { "Paused" } else { "\${fps_i} fps" }
     let subtitle = "\${m.recs.len()} bodies · \${status}"
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
-        game_hud.top_bar(
-            mut v, st, "${label}", subtitle, m.paused, m.menu_open,
-            .TogglePause, .Reset, .ToggleMenu,
-        )
-        if m.menu_open {
-            v.col("menu_panel", ui.Box { w: .Fill, gap: 10.0f32, style: st.panel }) { mut v =>
-                game_hud.toggle_row(mut v, st, "shadows", "Shadows", m.shadows, .ToggleShadows)
-                game_hud.toggle_row(mut v, st, "sound", "Sound", !m.mixer.muted, .ToggleSound)
-            }
-        }
-        v.spacer("viewport", .Fill, .Fill)
-        v.on_input { move ev =>
-            let sx = ev.rect.x + ev.x
-            let sy = ev.rect.y + ev.y
-            match ev.kind {
-                .Down { .. } => ui.Reply.Send(Msg.PtrDown { x: sx, y: sy })
-                .Move => ui.Reply.Send(Msg.PtrMove { x: sx, y: sy })
-                .Up { .. } => ui.Reply.Send(Msg.PtrUp)
-                .Cancel => ui.Reply.Send(Msg.PtrUp)
-                .Wheel { dy, .. } => {
-                    let raw = 1.0f32 - dy * 0.0025f32
-                    let f = if raw < 0.85f32 { 0.85f32 } else if raw > 1.15f32 { 1.15f32 } else { raw }
-                    ui.Reply.Send(Msg.ZoomDelta(f))
+    v.stack("hud_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
+            game_hud.top_bar(
+                mut v, st, "${label}", subtitle, paused, m.menu_open,
+                .TogglePause, .Reset, .ToggleMenu,
+            )
+            if m.menu_open {
+                v.col("menu_panel", ui.Box { w: .Fill, gap: 10.0f32, style: st.panel }) { mut v =>
+                    game_hud.toggle_row(mut v, st, "shadows", "Shadows", m.shadows, .ToggleShadows)
+                    game_hud.toggle_row(mut v, st, "sound", "Sound", !m.mixer.muted, .ToggleSound)
                 }
-                _ => ui.Reply.Pass
+            }
+            v.spacer("viewport", .Fill, .Fill)
+            v.on_input { move ev =>
+                let sx = ev.rect.x + ev.x
+                let sy = ev.rect.y + ev.y
+                match ev.kind {
+                    .Down { .. } => ui.Reply.Send(Msg.PtrDown { x: sx, y: sy })
+                    .Move => ui.Reply.Send(Msg.PtrMove { x: sx, y: sy })
+                    .Up { .. } => ui.Reply.Send(Msg.PtrUp)
+                    .Cancel => ui.Reply.Send(Msg.PtrUp)
+                    .Wheel { dy, .. } => {
+                        let raw = 1.0f32 - dy * 0.0025f32
+                        let f = if raw < 0.85f32 { 0.85f32 } else if raw > 1.15f32 { 1.15f32 } else { raw }
+                        ui.Reply.Send(Msg.ZoomDelta(f))
+                    }
+                    _ => ui.Reply.Pass
+                }
+            }
+            v.row("bottom", ui.Box { w: .Fill, style: st.panel }) { mut v =>
+                v.spacer("b_gap", .Fill, .Fixed { pt: 1.0f32 })
+                ui.kit.button(mut v, "drop", "+6 Bodies", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .DropMore)
             }
         }
-        v.row("bottom", ui.Box { w: .Fill, style: st.panel }) { mut v =>
-            v.spacer("b_gap", .Fill, .Fixed { pt: 1.0f32 })
-            ui.kit.button(mut v, "drop", "+6 Bodies", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .DropMore)
+        match m.flow.current {
+            .Paused => game_hud.pause_overlay(mut v, st, "${label}", .Resume, .Reset, .GoTitle)
+            .Title => game_hud.title_overlay(mut v, st, "${label}", "Drag to orbit · Pinch to zoom", m.flow.best_score, .Resume, .Reset)
+            _ => {}
         }
     }
 }
 
-pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { game_platform.PlatformHost } {
     match move msg {
-        .TogglePause => { m.paused = !m.paused }
+        .TogglePause => {
+            m.flow.toggle_pause()
+            game_platform.haptic(.Tap, 0.5f32)
+        }
+        .Resume => {
+            m.flow.start_play(0u32)
+            game_platform.haptic(.Tap, 0.5f32)
+        }
         .Reset => {
+            m.flow.start_play(0u32)
+            m.menu_open = false
             rebuild(mut m)
             m.mixer.trigger_pop(0.9f32)
+            game_platform.haptic(.Medium, 0.8f32)
+        }
+        .GoTitle => {
+            m.menu_open = false
+            m.flow.go_title()
+            game_platform.haptic(.Tap, 0.5f32)
         }
         .ToggleMenu => { m.menu_open = !m.menu_open }
-        .ToggleShadows => { m.shadows = !m.shadows }
-        .ToggleSound => { m.mixer.muted = !m.mixer.muted }
+        .ToggleShadows => {
+            m.shadows = !m.shadows
+            m.prefs_dirty = true
+        }
+        .ToggleSound => {
+            m.mixer.muted = !m.mixer.muted
+            m.prefs_dirty = true
+        }
         .DropMore => {
             m.world.wake_all()
             for _ in 0u32..6u32 {
                 spawn_body(mut m, math.Vec3.new(m.dice.spread(2.2f32), 6.0f32 + m.dice.unit() * 2.5f32, m.dice.spread(2.2f32)))
             }
             m.mixer.trigger_pop(1.1f32)
+            game_platform.haptic(.Light, 0.7f32)
         }
+        .TriggerBack => { handle_back(mut m) }
         .PtrDown { x, y } => {
             m.dragging = true
             m.drag_x = x
@@ -349,6 +447,7 @@ Package {
         Dep { name: "game_render", allow_ffi: true },
         Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
+        Dep { name: "game_platform", allow_ffi: true },
         Dep {
             name: "ui"
             source: .Blood
@@ -378,6 +477,54 @@ APP_VERSION="0.1.0"
 APP_VERSION_CODE="1"
 APP_OUT_NAME="${out_name}"
 APP_THEME="@style/GameKit"
+APP_HAPTICS="true"
+# Per-app resource & asset overlays:
+# Files under examples/${name}_android/res/ and examples/${name}_android/assets/
+# automatically overlay on top of android/res/ and android/assets/ at build time,
+# inheriting @style/GameKit, mipmap-anydpi-v26/ic_launcher.xml, and kit fonts.
+# Edit examples/${name}_android/res/drawable/ic_launcher_*.xml to customize the icon.
+EOF
+
+cat > "examples/${name}_android/res/drawable/ic_launcher_background.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-app launcher background (automatically overlaid onto kit android/res/). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+
+    <path
+        android:strokeColor="#1E293B"
+        android:strokeWidth="0.75"
+        android:strokeAlpha="0.7"
+        android:pathData="M18,0 L18,108 M36,0 L36,108 M54,0 L54,108 M72,0 L72,108 M90,0 L90,108 M0,18 L108,18 M0,36 L108,36 M0,54 L108,54 M0,72 L108,72 M0,90 L108,90" />
+</vector>
+EOF
+
+cat > "examples/${name}_android/res/drawable/ic_launcher_foreground.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-app launcher foreground (keep artwork inside the 66dp center safe zone). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M54,29 L75.65,41.5 L54,54 L32.35,41.5 Z" />
+    <path
+        android:fillColor="#DC2626"
+        android:pathData="M32.35,41.5 L54,54 L54,79 L32.35,66.5 Z" />
+    <path
+        android:fillColor="#5B9DFF"
+        android:pathData="M54,54 L75.65,41.5 L75.65,66.5 L54,79 Z" />
+</vector>
 EOF
 
 cat > "examples/${name}_android/main.blood" <<EOF
@@ -417,7 +564,7 @@ pub fn blood_android_event(
     now_ns: u64,
     reduce_motion: bool,
     _text: [u8],
-) -> u32 needs { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut } {
+) -> u32 needs { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut, game_platform.PlatformHost } {
     let _ = reduce_motion
     let req: u32 = 0u32
     let claimed = std.hot.try_box_take<AppState>(handle)
@@ -434,6 +581,7 @@ pub fn blood_android_event(
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route_with(mut state.surface.inner.window, mut state.model, ev, ${name}.draw, ${name}.on)
             if kind == ui.engine.EV_TICK {
+                ${name}.sync_platform(mut state.model)
                 state.model.safe_area = game_android.safe_area()
                 let hin = game_render.HostInput {}
                 game_render.Scene3D.poll_input(mut hin)
@@ -471,6 +619,7 @@ Package {
         Dep { name: "game_render", allow_ffi: true },
         Dep { name: "game_audio", allow_ffi: true },
         Dep { name: "game_hud" },
+        Dep { name: "game_platform", allow_ffi: true },
         Dep {
             name: "ui"
             source: .Blood
@@ -499,15 +648,16 @@ fn draw_desktop(s: DesktopState, mut v: ui.View<${name}.Msg>) {
         v.key(.Space, ui.Mods {}, .TogglePause)
         v.key(.Char { ch: 'r' }, ui.Mods {}, .Reset)
         v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMenu)
+        v.key(.Escape, ui.Mods {}, .TriggerBack)
     }
 }
 
-fn on_desktop(mut s: DesktopState, move msg: ${name}.Msg, move cmds: ui.Cmds<${name}.Msg>) -> ui.Cmds<${name}.Msg> {
+fn on_desktop(mut s: DesktopState, move msg: ${name}.Msg, move cmds: ui.Cmds<${name}.Msg>) -> ui.Cmds<${name}.Msg> needs { game_platform.PlatformHost } {
     ${name}.on(mut s.model, move msg, move cmds)
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost } {
+    provide { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         let init_w = 430.0f32
         let init_h = 860.0f32
         let sh = ui.Window.open(init_w, init_h, "${label}", .Dark, .Standard)
@@ -538,6 +688,7 @@ pub fn main() -> u8 {
             let rh = if ps.h > 16u32 { ps.h } else { state.model.vp_h.round().to_u32() }
 
             let now_ns = std.perf.now_ns()
+            ${name}.sync_platform(mut state.model)
             ${name}.step_physics(mut state.model, now_ns)
             ${name}.pump_audio(mut state.model)
             ${name}.upload_scene(mut state.model)

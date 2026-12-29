@@ -14,6 +14,7 @@ layout(location = 3) in vec4 in_inst_pos_shape;
 layout(location = 4) in vec4 in_inst_quat;
 layout(location = 5) in vec4 in_inst_scale_col;
 layout(location = 6) in vec4 in_inst_mat;
+layout(location = 7) in vec4 in_inst_uv_rect;
 
 vec3 quat_rotate(vec4 q, vec3 v) {
     vec3 t = 2.0 * cross(q.xyz, v);

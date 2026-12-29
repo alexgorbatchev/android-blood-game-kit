@@ -126,9 +126,9 @@ priv fn push_escaped(mut out: Vec<u8>, text: str) {
     }
 }
 
-/// Encodes all entries deterministically as line-oriented `key=value\n` text
-/// with `\\`, `\n`, `\r`, and `\=` escaping.
-pub fn SaveStore.encode(s: SaveStore) -> str {
+/// Encodes all entries deterministically as UTF-8 bytes in line-oriented `key=value\n`
+/// format with `\\`, `\n`, `\r`, and `\=` escaping.
+pub fn SaveStore.encode_bytes(s: SaveStore) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.entries.len() * 32u64)
     for i in 0u64..s.entries.len() {
         if s.entries[i].key.len() == 0u64 { continue }
@@ -137,7 +137,13 @@ pub fn SaveStore.encode(s: SaveStore) -> str {
         push_escaped(mut out, s.entries[i].value)
         out.push('\n')
     }
-    std.text.from_utf8(out) ?? ""
+    out
+}
+
+/// Encodes all entries deterministically as line-oriented `key=value\n` text
+/// with `\\`, `\n`, `\r`, and `\=` escaping.
+pub fn SaveStore.encode(s: SaveStore) -> str {
+    std.text.from_utf8(s.encode_bytes()) ?? ""
 }
 
 priv fn decode_escape(b: u8) -> Option<u8> {
@@ -220,18 +226,16 @@ priv fn parse_line(bytes: [u8], start: u64, end_in: u64) -> Option<SaveEntry> {
     .Some(SaveEntry { key, value })
 }
 
-/// Decodes line-oriented `key=value` save text, skipping blank lines, `#` comments,
-/// and corrupt/malformed lines without panicking.
-pub fn SaveStore.decode(text: str) -> SaveStore {
+/// Decodes line-oriented `key=value` save bytes, skipping blank lines, `#` comments,
+/// invalid UTF-8 lines, and corrupt/malformed lines without panicking.
+pub fn SaveStore.decode_bytes(bytes: [u8]) -> SaveStore {
     let store = SaveStore.new()
-    let bytes = std.bytes.of_str(text)
-    let slice = bytes.view_of()
-    let n = slice.len()
+    let n = bytes.len()
     let line_start: u64 = 0u64
     let i: u64 = 0u64
     while i <= n {
-        if i == n || slice[i] == '\n' {
-            if parse_line(slice, line_start, i) is .Some(entry) {
+        if i == n || bytes[i] == '\n' {
+            if parse_line(bytes, line_start, i) is .Some(entry) {
                 store.set_str(entry.key, entry.value)
             }
             line_start = i + 1u64
@@ -239,6 +243,27 @@ pub fn SaveStore.decode(text: str) -> SaveStore {
         i += 1u64
     }
     store
+}
+
+/// Decodes line-oriented `key=value` save text, skipping blank lines, `#` comments,
+/// and corrupt/malformed lines without panicking.
+pub fn SaveStore.decode(text: str) -> SaveStore {
+    let bytes = std.bytes.of_str(text)
+    SaveStore.decode_bytes(bytes.view_of())
+}
+
+/// Writes encoded snapshot bytes into an Android `blood_android_snapshot` output buffer
+/// and returns the number of bytes written, or `0` if the buffer is empty or too small
+/// (never overflows or writes partial data).
+pub fn SaveStore.write_snapshot(s: SaveStore, mut out: [u8]) -> u64 {
+    if out.len() == 0u64 { return 0u64 }
+    let bytes = s.encode_bytes()
+    let n = bytes.len()
+    if n == 0u64 || n > out.len() { return 0u64 }
+    for i in 0u64..n {
+        out[i] = bytes[i]
+    }
+    n
 }
 
 pub fn SaveStore.load(slot: str) -> SaveStore needs { PlatformHost } {
