@@ -19,7 +19,8 @@ Usage:
   blood-game-kit install [android.env | game] [serial]
       Build, install via ADB, and launch on a connected Android device/emulator.
   blood-game-kit release <notes.md> [android.env | game] [--base-url URL] [--key KEY] [--previous APK ...]
-      Build signed APK and write dist/update.json (+ patches/encrypted files) via android-updater-kit.
+      Build signed APK and write its update manifest to dist/ (+ patches/encrypted files) via android-updater-kit.
+      The manifest is named after APP_MANIFEST_URL, or update.json without one.
   blood-game-kit upgrade [rev]
       Update pinned android-blood-game-kit rev in this project and re-lock.
   blood-game-kit version
@@ -1290,7 +1291,10 @@ cmd_release() {
 
     local updater_dir
     updater_dir=$(ensure_updater_checkout)
-    local manifest_args=(--notes "$notes" --base-url "$base_url" --output "dist/update.json")
+    # Installed copies read the file that the manifest URL names. Apps can share one release that way.
+    local manifest="${APP_MANIFEST_URL:-update.json}"
+    manifest="dist/${manifest##*/}"
+    local manifest_args=(--notes "$notes" --base-url "$base_url" --output "$manifest")
     if [[ -n "$key_file" ]]; then
         manifest_args+=(--key "$key_file")
     fi

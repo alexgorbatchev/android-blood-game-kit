@@ -34,7 +34,7 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk` (compiles `android-updater-kit` Java classes into `classes.dex` when `APP_MANIFEST_URL` is set)
 - `just install [GAME] [SERIAL]` — build, install via ADB, and launch on a connected arm64 Android device or emulator
-- `blood-game-kit release <notes.md> [ENV|GAME]` — build signed APK and generate `dist/update.json` (+ patches/encrypted assets) via `android-updater-kit`
+- `blood-game-kit release <notes.md> [ENV|GAME]` — build signed APK and generate its update manifest in `dist/`, named after `APP_MANIFEST_URL` (+ patches/encrypted assets), via `android-updater-kit`
 - `just new-game <name> [label]` — scaffold a new cross-platform 3D game inside this repo under `examples/<name>{,_android,_mac}`
 - `just install-cli` — install the standalone `blood-game-kit` CLI into `~/.local/bin` and link bundled assets into `~/.local/share/blood-game-kit`
 - `just clean` — remove `.tmp/` and `dist/`
