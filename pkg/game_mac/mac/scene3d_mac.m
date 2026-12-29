@@ -3199,12 +3199,16 @@ fragment float4 ssr_fs(
         float3 Ps = reconstruct_world_pos(q_uv, scene_d, ubo);
         float delta = length(Q - eye) - length(Ps - eye);
         float thickness = clamp(0.06f + 0.032f * t, 0.06f, 0.45f);
-        if (delta > 0.008f && delta < thickness) {
+        // A step can be longer than the thickness, so accept anything it may have crossed and let
+        // the refinement decide. Testing the thickness here leaves holes in the reflection.
+        float reach = max(thickness, (t - t_prev) * 1.2f);
+        if (delta > 0.008f && delta < reach) {
             // 4-step binary refinement between t_prev and t
             float lo = t_prev;
             float hi = t;
             float2 best_uv = q_uv;
             float best_t = t;
+            float best_delta = delta;
             for (int b = 0; b < 4; b++) {
                 float mid = 0.5f * (lo + hi);
                 float3 Qm = origin + R * mid;
@@ -3222,16 +3226,21 @@ fragment float4 ssr_fs(
                 if (md < 0.9999f) {
                     float3 Psm = reconstruct_world_pos(m_uv, md, ubo);
                     float dm = length(Qm - eye) - length(Psm - eye);
-                    if (dm > 0.004f && dm < thickness * 1.15f) {
+                    if (dm > 0.004f && dm < reach * 1.15f) {
                         hi = mid;
                         best_uv = m_uv;
                         best_t = mid;
+                        best_delta = dm;
                     } else {
                         lo = mid;
                     }
                 } else {
                     lo = mid;
                 }
+            }
+            if (best_delta > thickness * 1.25f) {
+                t_prev = t;
+                continue;
             }
             hit = true;
             t_hit = best_t;

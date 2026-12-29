@@ -134,12 +134,16 @@ void main() {
         vec3 Ps = reconstruct_world(q_uv, scene_d, rot);
         float delta = length(Q - eye) - length(Ps - eye);
         float thickness = clamp(0.06 + 0.032 * t, 0.06, 0.45);
-        if (delta > 0.008 && delta < thickness) {
+        // A step can be longer than the thickness, so accept anything it may have crossed and let
+        // the refinement decide. Testing the thickness here leaves holes in the reflection.
+        float reach = max(thickness, (t - t_prev) * 1.2);
+        if (delta > 0.008 && delta < reach) {
             // 4-step binary refinement between t_prev and t
             float lo = t_prev;
             float hi = t;
             vec2 best_uv = q_uv;
             float best_t = t;
+            float best_delta = delta;
             for (int b = 0; b < 4; b++) {
                 float mid = 0.5 * (lo + hi);
                 vec3 Qm = origin + R * mid;
@@ -157,16 +161,21 @@ void main() {
                 if (md < 0.9999) {
                     vec3 Psm = reconstruct_world(m_uv, md, rot);
                     float dm = length(Qm - eye) - length(Psm - eye);
-                    if (dm > 0.004 && dm < thickness * 1.15) {
+                    if (dm > 0.004 && dm < reach * 1.15) {
                         hi = mid;
                         best_uv = m_uv;
                         best_t = mid;
+                        best_delta = dm;
                     } else {
                         lo = mid;
                     }
                 } else {
                     lo = mid;
                 }
+            }
+            if (best_delta > thickness * 1.25) {
+                t_prev = t;
+                continue;
             }
             hit = true;
             t_hit = best_t;
