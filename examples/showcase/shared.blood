@@ -3,6 +3,11 @@ namespace showcase
 pub const MESH_CYLINDER: u32 = game_render.FIRST_CUSTOM_MESH
 pub const MESH_DIAMOND: u32 = game_render.FIRST_CUSTOM_MESH + 1u32
 pub const MESH_STAR: u32 = game_render.FIRST_CUSTOM_MESH + 2u32
+pub const MESH_BEVEL_BOX: u32 = game_render.FIRST_CUSTOM_MESH + 3u32
+pub const MESH_FLUTED_COL: u32 = game_render.FIRST_CUSTOM_MESH + 4u32
+pub const MESH_ARCH_VAULT: u32 = game_render.FIRST_CUSTOM_MESH + 5u32
+pub const MESH_LANTERN_CAGE: u32 = game_render.FIRST_CUSTOM_MESH + 6u32
+pub const MESH_CYPRESS: u32 = game_render.FIRST_CUSTOM_MESH + 7u32
 pub const TEX_CRATE: u32 = 1u32
 pub const TEX_SPRITES: u32 = 2u32
 

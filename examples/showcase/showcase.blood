@@ -783,6 +783,21 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
     let (dverts, dinds) = build_diamond_mesh()
     let _ = game_render.Scene3D.upload_mesh(MESH_DIAMOND, dverts.view_of(), dinds.view_of())
 
+    let (bb_verts, bb_inds) = game_render.build_beveled_box_mesh(0.08f32)
+    let _ = game_render.Scene3D.upload_mesh(MESH_BEVEL_BOX, bb_verts.view_of(), bb_inds.view_of())
+
+    let (fc_verts, fc_inds) = game_render.build_fluted_column_mesh(16u32)
+    let _ = game_render.Scene3D.upload_mesh(MESH_FLUTED_COL, fc_verts.view_of(), fc_inds.view_of())
+
+    let (av_verts, av_inds) = game_render.build_arch_vault_mesh(24u32)
+    let _ = game_render.Scene3D.upload_mesh(MESH_ARCH_VAULT, av_verts.view_of(), av_inds.view_of())
+
+    let (lc_verts, lc_inds) = game_render.build_lantern_housing_mesh()
+    let _ = game_render.Scene3D.upload_mesh(MESH_LANTERN_CAGE, lc_verts.view_of(), lc_inds.view_of())
+
+    let (cy_verts, cy_inds) = game_render.build_cypress_tree_mesh()
+    let _ = game_render.Scene3D.upload_mesh(MESH_CYPRESS, cy_verts.view_of(), cy_inds.view_of())
+
     if game_platform.load_asset_bytes("models/star.obj") is .Some(obj_raw) {
         if game_render.load_model_scene_meshes(obj_raw.view_of()) is .Some(parts) {
             if parts.len() > 0u64 {

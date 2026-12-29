@@ -4,11 +4,14 @@ const WORLD_CLIP_IDLE: u32 = 0u32
 const WORLD_CLIP_WALK: u32 = 1u32
 const WORLD_CLIP_JUMP: u32 = 2u32
 
-const WORLD_FOUNTAIN_BOUND: f32 = 2.15f32
+const WORLD_FOUNTAIN_BOUND: f32 = 2.95f32
+const WORLD_FOUNTAIN_STEP_BOUND: f32 = 2.55f32
+const WORLD_FOUNTAIN_STEP_HEIGHT: f32 = 0.28f32
 
-/// Hyper-Realistic Time-of-Day PBR outdoor courtyard scene showcasing data-driven
-/// `LevelData`, live `TimeOfDay` atmosphere/skybox/clouds/stars/lanterns, hierarchical
-/// 7-joint `Skeleton` + `AnimPlayer` crossfading, `CharacterController3D`, and `TriggerWorld`.
+/// Villa Solis Photorealistic Mediterranean Courtyard scene showcasing data-driven
+/// `LevelData`, live `TimeOfDay` atmosphere/skybox/clouds/stars/lanterns, sculpted
+/// Roman architecture & procedural PBR materials, hierarchical 7-joint `Skeleton`
+/// + `AnimPlayer` crossfading, `CharacterController3D`, and `TriggerWorld`.
 pub struct WorldDemo {
     pub level: game_core.LevelData
     pub level_loaded: bool = false
@@ -17,19 +20,19 @@ pub struct WorldDemo {
         hour: 17.85f32,
         cycle_speed: 0.75f32,
         auto_cycle: false,
-        cloud_coverage: 0.48f32,
+        cloud_coverage: 0.52f32,
         cloud_time: 0.0f32,
-        exposure: 0.92f32,
-        bloom: 0.42f32,
+        exposure: 1.02f32,
+        bloom: 0.55f32,
     }
 
     pub skel: game_core.Skeleton
     pub anim: game_core.AnimPlayer
 
     pub ctrl: game_core.CharacterController3D = game_core.CharacterController3D {
-        pos: math.Vec3 { x: 1.85f32, y: 0.0f32, z: 3.65f32 },
+        pos: math.Vec3 { x: 8.2f32, y: 0.0f32, z: 5.2f32 },
         vel: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
-        yaw: -0.55f32,
+        yaw: -2.35f32,
         radius: 0.45f32,
         height: 1.6f32,
         grounded: true,
@@ -44,17 +47,17 @@ pub struct WorldDemo {
     pub triggers: game_core.TriggerWorld
     pub checkpoints_hit: u32 = 0u32
     pub last_zone: str = ""
-    pub auto_patrol: bool = true
+    pub auto_patrol: bool = false
     pub patrol_idx: u32 = 0u32
-    pub patrol_wait: f32 = 0.0f32
+    pub patrol_wait: f32 = 0.46f32
     pub manual_idle_t: f32 = 0.0f32
 
     pub orbit: game_core.Orbit = game_core.Orbit {
-        yaw: 0.46f32,
-        pitch: 0.16f32,
-        distance: 13.6f32,
-        focus: math.Vec3 { x: 0.0f32, y: 2.15f32, z: -0.4f32 },
-        fov_y: 0.88f32,
+        yaw: 1.46f32,
+        pitch: 0.07f32,
+        distance: 11.4f32,
+        focus: math.Vec3 { x: -1.4f32, y: 2.35f32, z: 0.0f32 },
+        fov_y: 0.94f32,
     }
 }
 
@@ -106,11 +109,11 @@ priv fn world_add_entity(
     })
 }
 
-/// Embedded fallback matching `android/assets/levels/plaza.lvl` so headless and
-/// pre-load states render the exact same courtyard architecture and checkpoints.
+/// Embedded fallback matching `android/assets/levels/plaza.lvl` 1:1 so headless and
+/// pre-load states render the exact same Villa Solis Courtyard architecture and checkpoints.
 priv fn world_build_fallback_level() -> game_core.LevelData {
     let lvl = game_core.LevelData.new()
-    lvl.name = "Sunlit Plaza"
+    lvl.name = "Villa Solis Courtyard"
     lvl.default_hour = 17.85f32
     lvl.tile_w = 12u32
     lvl.tile_h = 12u32
@@ -118,11 +121,11 @@ priv fn world_build_fallback_level() -> game_core.LevelData {
 
     for ry in 0u32..12u32 {
         for rx in 0u32..12u32 {
-            let edge_x = rx == 0u32 || rx == 11u32
-            let edge_y = ry == 0u32 || ry == 11u32
-            let cell: u8 = if edge_x && edge_y {
+            let west = rx == 0u32
+            let north_or_south = ry == 0u32 || ry == 11u32
+            let cell: u8 = if west && north_or_south {
                 2u8
-            } else if edge_x || edge_y {
+            } else if west || (north_or_south && rx <= 8u32) {
                 1u8
             } else {
                 0u8
@@ -131,56 +134,82 @@ priv fn world_build_fallback_level() -> game_core.LevelData {
         }
     }
 
-    // Player spawn point on the south promenade
-    world_add_entity(mut lvl, "spawn", "South Promenade", 0.0f32, 0.0f32, 8.2f32, 1.0f32, 1.0f32, 1.0f32, 3.14159f32, "player")
+    // Player spawn point on the far SE terrace, cleanly out of the hero camera frame
+    world_add_entity(mut lvl, "spawn", "SE Terrace", 8.2f32, 0.0f32, 5.2f32, 1.0f32, 1.0f32, 1.0f32, -2.35f32, "player")
 
-    // Central Chrome Fountain monument
-    world_add_entity(mut lvl, "pillar", "Fountain Plinth", 0.0f32, 0.45f32, 0.0f32, 1.75f32, 0.45f32, 1.75f32, 0.0f32, "fountain")
-    world_add_entity(mut lvl, "chrome_orb", "Chrome Fountain Orb", 0.0f32, 2.15f32, 0.0f32, 1.1f32, 1.1f32, 1.1f32, 0.0f32, "reflective")
+    // Central Mirror Fountain
+    world_add_entity(mut lvl, "fountain", "Mirror Fountain Basin", 0.0f32, 0.0f32, 0.0f32, 2.55f32, 0.54f32, 2.55f32, 0.0f32, "fountain")
+    world_add_entity(mut lvl, "chrome_orb", "Mirror Fountain Orb", 0.0f32, 2.25f32, 0.0f32, 0.84f32, 0.84f32, 0.84f32, 0.0f32, "reflective")
 
-    // North Archway
-    world_add_entity(mut lvl, "pillar", "North Arch West Column", -2.4f32, 2.2f32, -7.6f32, 0.55f32, 2.2f32, 0.55f32, 0.0f32, "arch")
-    world_add_entity(mut lvl, "pillar", "North Arch East Column", 2.4f32, 2.2f32, -7.6f32, 0.55f32, 2.2f32, 0.55f32, 0.0f32, "arch")
-    world_add_entity(mut lvl, "pillar", "North Arch Lintel", 0.0f32, 4.8f32, -7.6f32, 3.05f32, 0.42f32, 0.65f32, 0.0f32, "arch")
+    // Grand Triple-Bay West Roman Arcade (x = -7.6, facing East +X)
+    world_add_entity(mut lvl, "arch", "Central Roman Arch", -7.6f32, 2.75f32, 0.0f32, 2.4f32, 2.15f32, 0.85f32, 1.5708f32, "arcade")
+    world_add_entity(mut lvl, "arch", "North Side Arch", -7.6f32, 2.75f32, -5.2f32, 2.05f32, 2.15f32, 0.85f32, 1.5708f32, "arcade")
+    world_add_entity(mut lvl, "arch", "South Side Arch", -7.6f32, 2.75f32, 5.2f32, 2.05f32, 2.15f32, 0.85f32, 1.5708f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Center N", -7.6f32, 1.375f32, -2.0f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Center S", -7.6f32, 1.375f32, 2.0f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Inner N", -7.6f32, 1.375f32, -3.5f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Inner S", -7.6f32, 1.375f32, 3.5f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Outer N", -7.6f32, 1.375f32, -6.9f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "col", "Arcade Col Outer S", -7.6f32, 1.375f32, 6.9f32, 0.36f32, 1.375f32, 0.36f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "Arcade Impost N", -7.6f32, 2.74f32, -2.75f32, 0.48f32, 0.10f32, 0.86f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "Arcade Impost S", -7.6f32, 2.74f32, 2.75f32, 0.48f32, 0.10f32, 0.86f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "Arcade Pilaster N", -7.6f32, 3.86f32, -2.775f32, 0.48f32, 1.16f32, 0.46f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "Arcade Pilaster S", -7.6f32, 3.86f32, 2.775f32, 0.48f32, 1.16f32, 0.46f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "West Arcade Entablature", -7.6f32, 5.16f32, 0.0f32, 0.56f32, 0.28f32, 7.55f32, 0.0f32, "arcade")
+    world_add_entity(mut lvl, "pillar", "West Arcade Cornice", -7.6f32, 5.52f32, 0.0f32, 0.68f32, 0.10f32, 7.78f32, 0.0f32, "arcade")
 
-    // Colonnade stone pillars
-    world_add_entity(mut lvl, "pillar", "West Colonnade North", -7.6f32, 2.1f32, -4.2f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
-    world_add_entity(mut lvl, "pillar", "West Colonnade South", -7.6f32, 2.1f32, 3.4f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
-    world_add_entity(mut lvl, "pillar", "East Colonnade North", 7.6f32, 2.1f32, -4.2f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
-    world_add_entity(mut lvl, "pillar", "East Colonnade South", 7.6f32, 2.1f32, 3.4f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
+    // North & South Colonnade Pillars (z = +-7.2, East x > +5.5 wide open)
+    world_add_entity(mut lvl, "col", "North Colonnade W", -4.2f32, 1.85f32, -7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "col", "North Colonnade M", 0.4f32, 1.85f32, -7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "col", "North Colonnade E", 4.8f32, 1.85f32, -7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "pillar", "North Colonnade Lintel", 0.3f32, 3.92f32, -7.2f32, 5.05f32, 0.24f32, 0.46f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "col", "South Colonnade W", -4.2f32, 1.85f32, 7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "col", "South Colonnade M", 0.4f32, 1.85f32, 7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "col", "South Colonnade E", 4.8f32, 1.85f32, 7.2f32, 0.35f32, 1.85f32, 0.35f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "pillar", "South Colonnade Lintel", 0.3f32, 3.92f32, 7.2f32, 5.05f32, 0.24f32, 0.46f32, 0.0f32, "colonnade")
 
-    // Reflective gold monuments & pedestal sphere
-    world_add_entity(mut lvl, "gold_pillar", "West Sun Obelisk", -5.4f32, 1.85f32, -0.4f32, 0.48f32, 1.85f32, 0.48f32, 0.3927f32, "monument")
-    world_add_entity(mut lvl, "gold_pillar", "East Sun Obelisk", 5.4f32, 1.85f32, -0.4f32, 0.48f32, 1.85f32, 0.48f32, -0.3927f32, "monument")
-    world_add_entity(mut lvl, "chrome_orb", "North Pedestal Sphere", -5.4f32, 4.25f32, -0.4f32, 0.55f32, 0.55f32, 0.55f32, 0.0f32, "reflective")
+    // Four sculpted wrought-iron street lanterns framing the fountain and arcade
+    world_add_entity(mut lvl, "lantern", "NW Courtyard Lantern", -3.8f32, 0.0f32, -3.0f32, 0.10f32, 3.55f32, 0.10f32, 0.7854f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "SW Courtyard Lantern", -3.8f32, 0.0f32, 3.0f32, 0.10f32, 3.55f32, 0.10f32, 2.3562f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "NE Courtyard Lantern", 3.8f32, 0.0f32, -4.4f32, 0.10f32, 3.55f32, 0.10f32, -0.7854f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "SE Courtyard Lantern", 3.8f32, 0.0f32, 4.4f32, 0.10f32, 3.55f32, 0.10f32, -2.3562f32, "dusk_light")
 
-    // Textured supply crates
-    world_add_entity(mut lvl, "crate", "Supply Crate A", -4.6f32, 0.55f32, 5.6f32, 0.55f32, 0.55f32, 0.55f32, 0.22f32, "cargo")
-    world_add_entity(mut lvl, "crate", "Supply Crate B", -3.35f32, 0.55f32, 6.1f32, 0.55f32, 0.55f32, 0.55f32, -0.18f32, "cargo")
-    world_add_entity(mut lvl, "crate", "Supply Crate Top", -4.0f32, 1.65f32, 5.85f32, 0.52f32, 0.52f32, 0.52f32, 0.48f32, "cargo")
-    world_add_entity(mut lvl, "crate", "Terrace Crate East", 6.4f32, 0.55f32, 5.8f32, 0.55f32, 0.55f32, 0.55f32, -0.32f32, "cargo")
+    // Two brushed-gold ceremonial columns / obelisks with polished chrome finials
+    world_add_entity(mut lvl, "gold_pillar", "North Gold Obelisk", -5.2f32, 1.55f32, -2.5f32, 0.34f32, 1.55f32, 0.34f32, 0.3927f32, "monument")
+    world_add_entity(mut lvl, "gold_pillar", "South Gold Obelisk", -5.2f32, 1.55f32, 2.5f32, 0.34f32, 1.55f32, 0.34f32, -0.3927f32, "monument")
+    world_add_entity(mut lvl, "chrome_orb", "North Obelisk Finial", -5.2f32, 3.36f32, -2.5f32, 0.28f32, 0.28f32, 0.28f32, 0.0f32, "reflective")
+    world_add_entity(mut lvl, "chrome_orb", "South Obelisk Finial", -5.2f32, 3.36f32, 2.5f32, 0.28f32, 0.28f32, 0.28f32, 0.0f32, "reflective")
 
-    // Four courtyard street lanterns
-    world_add_entity(mut lvl, "lantern", "NW Courtyard Lantern", -5.8f32, 0.0f32, -5.8f32, 0.16f32, 3.4f32, 0.16f32, 0.7854f32, "dusk_light")
-    world_add_entity(mut lvl, "lantern", "NE Courtyard Lantern", 5.8f32, 0.0f32, -5.8f32, 0.16f32, 3.4f32, 0.16f32, -0.7854f32, "dusk_light")
-    world_add_entity(mut lvl, "lantern", "SW Courtyard Lantern", -5.8f32, 0.0f32, 5.8f32, 0.16f32, 3.4f32, 0.16f32, 2.3562f32, "dusk_light")
-    world_add_entity(mut lvl, "lantern", "SE Courtyard Lantern", 5.8f32, 0.0f32, 5.8f32, 0.16f32, 3.4f32, 0.16f32, -2.3562f32, "dusk_light")
+    // Four terracotta planters with sculpted Mediterranean cypress trees
+    world_add_entity(mut lvl, "cypress", "West Cypress N", -9.2f32, 0.0f32, -3.8f32, 1.0f32, 1.0f32, 1.0f32, 0.35f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "West Cypress S", -9.2f32, 0.0f32, 3.8f32, 1.0f32, 1.06f32, 1.0f32, -0.55f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "Courtyard Cypress N", -6.4f32, 0.0f32, -6.4f32, 0.96f32, 0.94f32, 0.96f32, 1.15f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "Courtyard Cypress S", -6.4f32, 0.0f32, 6.4f32, 0.96f32, 0.98f32, 0.96f32, -1.20f32, "foliage")
 
-    // Three named checkpoint trigger pads
-    world_add_entity(mut lvl, "checkpoint", "North Arch", 0.0f32, 0.0f32, -7.6f32, 1.9f32, 1.6f32, 1.9f32, 0.0f32, "cp_1")
-    world_add_entity(mut lvl, "checkpoint", "Chrome Fountain", 0.0f32, 0.0f32, 2.8f32, 2.1f32, 1.6f32, 2.1f32, 0.0f32, "cp_2")
-    world_add_entity(mut lvl, "checkpoint", "East Terrace", 7.4f32, 0.0f32, -0.4f32, 1.8f32, 1.6f32, 2.2f32, 0.0f32, "cp_3")
+    // Two carved cedar courtyard benches facing the fountain
+    world_add_entity(mut lvl, "bench", "North Courtyard Bench", -1.6f32, 0.0f32, -5.8f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, "seating")
+    world_add_entity(mut lvl, "bench", "South Courtyard Bench", -1.6f32, 0.0f32, 5.8f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, "seating")
+
+    // Three textured wooden cargo crates tucked along the South colonnade
+    world_add_entity(mut lvl, "crate", "Supply Crate A", 2.2f32, 0.48f32, 6.35f32, 0.48f32, 0.48f32, 0.48f32, 0.24f32, "cargo")
+    world_add_entity(mut lvl, "crate", "Supply Crate B", 3.28f32, 0.48f32, 6.55f32, 0.48f32, 0.48f32, 0.48f32, -0.16f32, "cargo")
+    world_add_entity(mut lvl, "crate", "Supply Crate Top", 2.72f32, 1.42f32, 6.45f32, 0.46f32, 0.46f32, 0.46f32, 0.45f32, "cargo")
+
+    // Three named recessed bronze checkpoint waymarkers
+    world_add_entity(mut lvl, "checkpoint", "West Arcade", -4.8f32, 0.0f32, 0.0f32, 1.8f32, 1.6f32, 1.8f32, 0.0f32, "cp_1")
+    world_add_entity(mut lvl, "checkpoint", "Mirror Fountain", 4.05f32, 0.0f32, 0.0f32, 1.8f32, 1.6f32, 1.8f32, 0.0f32, "cp_2")
+    world_add_entity(mut lvl, "checkpoint", "North Terrace", -0.4f32, 0.0f32, -5.2f32, 1.8f32, 1.6f32, 1.8f32, 0.0f32, "cp_3")
 
     lvl
 }
 
 priv fn world_build_robot_skeleton() -> game_core.Skeleton {
     let skel = game_core.Skeleton.new()
-    let pelvis = skel.add_joint("pelvis", game_core.JOINT_NONE, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
+    let pelvis = skel.add_joint("pelvis", game_core.JOINT_NONE, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
     let torso = skel.add_joint("torso", pelvis, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.IDENTITY))
     let _head = skel.add_joint("head", torso, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.IDENTITY))
-    let _arm_l = skel.add_joint("arm_l", torso, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), math.Quat.IDENTITY))
-    let _arm_r = skel.add_joint("arm_r", torso, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), math.Quat.IDENTITY))
+    let _arm_l = skel.add_joint("arm_l", torso, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), math.Quat.IDENTITY))
+    let _arm_r = skel.add_joint("arm_r", torso, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), math.Quat.IDENTITY))
     let _leg_l = skel.add_joint("leg_l", pelvis, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.IDENTITY))
     let _leg_r = skel.add_joint("leg_r", pelvis, world_pose(math.Vec3.new(0.16f32, -0.44f32, 0.0f32), math.Quat.IDENTITY))
     skel
@@ -189,11 +218,11 @@ priv fn world_build_robot_skeleton() -> game_core.Skeleton {
 priv fn world_build_robot_anim() -> game_core.AnimPlayer {
     let player = game_core.AnimPlayer.new()
 
-    // Clip 0: Idle (2.0s looping) — gentle breathing bob, subtle head scan, relaxed arm sway
+    // Clip 0: Idle (2.0s looping) — feet planted at y=0, gentle torso breathing bob, head scan, arm sway
     let idle = game_core.AnimClip.new("Idle", 2.0f32, true)
-    idle.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
-    idle.add_key(1.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.945f32, 0.0f32), math.Quat.IDENTITY))
-    idle.add_key(2.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
+    idle.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
+    idle.add_key(1.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
+    idle.add_key(2.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
 
     idle.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(0.02f32)))
     idle.add_key(1.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.03f32)))
@@ -204,23 +233,23 @@ priv fn world_build_robot_anim() -> game_core.AnimPlayer {
     idle.add_key(1.35f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(-0.22f32)))
     idle.add_key(2.0f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(0.0f32)))
 
-    idle.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
-    idle.add_key(1.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, -0.11f32)))
-    idle.add_key(2.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
+    idle.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
+    idle.add_key(1.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, -0.11f32)))
+    idle.add_key(2.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
 
-    idle.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
-    idle.add_key(1.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, 0.11f32)))
-    idle.add_key(2.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
+    idle.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
+    idle.add_key(1.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, 0.11f32)))
+    idle.add_key(2.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
 
     let _ = player.add_clip(move idle)
 
-    // Clip 1: Walk (0.72s looping) — brisk alternating stride, counter-swinging arms, pelvis bounce & torso twist
+    // Clip 1: Walk (0.72s looping) — brisk alternating stride, counter-swinging arms, grounded pelvis bounce & torso twist
     let walk = game_core.AnimClip.new("Walk", 0.72f32, true)
-    walk.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
-    walk.add_key(0.18f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.97f32, 0.0f32), math.Quat.IDENTITY))
-    walk.add_key(0.36f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(0.04f32)))
-    walk.add_key(0.54f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.97f32, 0.0f32), math.Quat.IDENTITY))
-    walk.add_key(0.72f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
+    walk.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.80f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
+    walk.add_key(0.18f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
+    walk.add_key(0.36f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.80f32, 0.0f32), math.Quat.from_rotation_z(0.04f32)))
+    walk.add_key(0.54f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.84f32, 0.0f32), math.Quat.IDENTITY))
+    walk.add_key(0.72f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.80f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
 
     walk.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), world_euler_xyz(0.08f32, 0.10f32, 0.0f32)))
     walk.add_key(0.36f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), world_euler_xyz(0.08f32, -0.10f32, 0.0f32)))
@@ -230,13 +259,13 @@ priv fn world_build_robot_anim() -> game_core.AnimPlayer {
     walk.add_key(0.36f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), world_euler_xyz(-0.05f32, 0.06f32, 0.0f32)))
     walk.add_key(0.72f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), world_euler_xyz(-0.05f32, -0.06f32, 0.0f32)))
 
-    walk.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
-    walk.add_key(0.36f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, -0.08f32)))
-    walk.add_key(0.72f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
+    walk.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
+    walk.add_key(0.36f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, -0.08f32)))
+    walk.add_key(0.72f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
 
-    walk.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
-    walk.add_key(0.36f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.08f32)))
-    walk.add_key(0.72f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
+    walk.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
+    walk.add_key(0.36f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.08f32)))
+    walk.add_key(0.72f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
 
     walk.add_key(0.0f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(0.62f32)))
     walk.add_key(0.36f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.62f32)))
@@ -250,9 +279,9 @@ priv fn world_build_robot_anim() -> game_core.AnimPlayer {
 
     // Clip 2: Jump (0.60s non-looping) — arms raised, legs tucked, head tilted up
     let jump = game_core.AnimClip.new("Jump", 0.60f32, false)
-    jump.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.96f32, 0.0f32), math.Quat.IDENTITY))
-    jump.add_key(0.24f32, 0u32, world_pose(math.Vec3.new(0.0f32, 1.02f32, 0.0f32), math.Quat.from_rotation_x(-0.08f32)))
-    jump.add_key(0.60f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.95f32, 0.0f32), math.Quat.IDENTITY))
+    jump.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.88f32, 0.0f32), math.Quat.IDENTITY))
+    jump.add_key(0.24f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.94f32, 0.0f32), math.Quat.from_rotation_x(-0.08f32)))
+    jump.add_key(0.60f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.87f32, 0.0f32), math.Quat.IDENTITY))
 
     jump.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(-0.06f32)))
     jump.add_key(0.24f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Quat.from_rotation_x(-0.14f32)))
@@ -262,13 +291,13 @@ priv fn world_build_robot_anim() -> game_core.AnimPlayer {
     jump.add_key(0.24f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Quat.from_rotation_x(-0.28f32)))
     jump.add_key(0.60f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.14f32)))
 
-    jump.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.20f32)))
-    jump.add_key(0.22f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.20f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, -0.28f32)))
-    jump.add_key(0.60f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.18f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, -0.22f32)))
+    jump.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.20f32)))
+    jump.add_key(0.22f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.02f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, -0.28f32)))
+    jump.add_key(0.60f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.00f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, -0.22f32)))
 
-    jump.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.20f32)))
-    jump.add_key(0.22f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.20f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, 0.28f32)))
-    jump.add_key(0.60f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.18f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, 0.22f32)))
+    jump.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, -0.02f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.20f32)))
+    jump.add_key(0.22f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.02f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, 0.28f32)))
+    jump.add_key(0.60f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.00f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, 0.22f32)))
 
     jump.add_key(0.0f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.40f32, 0.0f32), math.Quat.from_rotation_x(-0.32f32)))
     jump.add_key(0.24f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.34f32, 0.0f32), math.Quat.from_rotation_x(-0.58f32)))
@@ -288,16 +317,28 @@ priv fn world_rebuild_triggers(mut w: WorldDemo) {
         let e = w.level.entities[i]
         if e.kind == "checkpoint" {
             let center = e.pos.add(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
-            let _ = tw.add_box(e.name, center, e.scale)
+            // Match trigger XZ half-extents to the physical 0.92m bronze medallion radius.
+            let half = math.Vec3.new(e.scale.x * 0.5f32, e.scale.y, e.scale.z * 0.5f32)
+            let _ = tw.add_box(e.name, center, half)
         }
     }
     w.triggers = move tw
 }
 
 priv fn world_place_robot_foreground(mut w: WorldDemo) {
-    w.ctrl.pos = math.Vec3.new(1.85f32, 0.0f32, 3.65f32)
+    let spawn_pos = math.Vec3.new(8.2f32, 0.0f32, 5.2f32)
+    let spawn_yaw = -2.35f32
+    for i in 0u64..w.level.entities.len() {
+        let e = w.level.entities[i]
+        if e.kind == "spawn" {
+            spawn_pos = e.pos
+            spawn_yaw = e.yaw
+            break
+        }
+    }
+    w.ctrl.pos = spawn_pos
     w.ctrl.vel = math.Vec3.ZERO
-    w.ctrl.yaw = -0.55f32
+    w.ctrl.yaw = spawn_yaw
     w.ctrl.grounded = true
     w.ctrl.coyote_timer = 0.0f32
     w.ctrl.jump_buffer = 0.0f32
@@ -305,10 +346,10 @@ priv fn world_place_robot_foreground(mut w: WorldDemo) {
 
 priv fn world_patrol_waypoint(idx: u32) -> (f32, f32) {
     match idx % 4u32 {
-        0u32 => (0.0f32, 2.8f32)
-        1u32 => (7.2f32, -0.4f32)
-        2u32 => (0.0f32, -7.2f32)
-        _ => (-2.5f32, 4.2f32)
+        0u32 => (0.6f32, 4.2f32)
+        1u32 => (-4.8f32, 0.0f32)
+        2u32 => (-0.4f32, -5.2f32)
+        _ => (4.05f32, 0.0f32)
     }
 }
 
@@ -341,20 +382,22 @@ pub fn WorldDemo.new() -> WorldDemo {
 
 pub fn WorldDemo.reset(mut w: WorldDemo) {
     w.orbit = game_core.Orbit {
-        yaw: 0.46f32,
-        pitch: 0.16f32,
-        distance: 13.6f32,
-        focus: math.Vec3 { x: 0.0f32, y: 2.15f32, z: -0.4f32 },
-        fov_y: 0.88f32,
+        yaw: 1.46f32,
+        pitch: 0.07f32,
+        distance: 11.4f32,
+        focus: math.Vec3 { x: -1.4f32, y: 2.35f32, z: 0.0f32 },
+        fov_y: 0.94f32,
     }
     w.tod.set_hour(w.level.default_hour)
     w.tod.auto_cycle = false
-    w.tod.cloud_coverage = 0.48f32
+    w.tod.exposure = 1.02f32
+    w.tod.bloom = 0.55f32
+    w.tod.cloud_coverage = 0.52f32
     w.checkpoints_hit = 0u32
     w.last_zone = ""
-    w.auto_patrol = true
+    w.auto_patrol = false
     w.patrol_idx = 0u32
-    w.patrol_wait = 0.0f32
+    w.patrol_wait = 0.46f32
     w.manual_idle_t = 0.0f32
     world_rebuild_triggers(mut w)
     world_place_robot_foreground(mut w)
@@ -456,9 +499,6 @@ pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u
     } else {
         if !w.auto_patrol {
             w.manual_idle_t = w.manual_idle_t + dt
-            if w.manual_idle_t > 4.0f32 {
-                w.auto_patrol = true
-            }
         }
         if w.auto_patrol {
             if w.patrol_wait > 0.0f32 {
@@ -477,22 +517,21 @@ pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u
                 } else {
                     let dir_x = dx / dist
                     let dir_z = dz / dist
-                    // Smoothly deflect around the central fountain plinth when crossing near origin.
+                    // Smoothly deflect around the central fountain basin when crossing near origin.
                     let rx = w.ctrl.pos.x
                     let rz = w.ctrl.pos.z
                     let r2 = rx * rx + rz * rz
-                    if r2 < 9.5f32 && r2 > 1e-4f32 {
+                    if r2 < 11.5f32 && r2 > 1e-4f32 {
                         let r = r2.sqrt()
                         let nx = rx / r
                         let nz = rz / r
                         let inward = -(dir_x * nx + dir_z * nz)
                         if inward > 0.0f32 {
-                            // Tangential slide around the fountain perimeter.
                             let tang_x = -nz
                             let tang_z = nx
                             let sign = if (dir_x * tang_x + dir_z * tang_z) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-                            dir_x = dir_x + (nx * inward + tang_x * sign * 0.65f32)
-                            dir_z = dir_z + (nz * inward + tang_z * sign * 0.65f32)
+                            dir_x = dir_x + (nx * inward + tang_x * sign * 0.68f32)
+                            dir_z = dir_z + (nz * inward + tang_z * sign * 0.68f32)
                             let dlen = (dir_x * dir_x + dir_z * dir_z).sqrt()
                             if dlen > 1e-4f32 {
                                 dir_x = dir_x / dlen
@@ -507,7 +546,9 @@ pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u
         }
     }
 
-    let jumped = w.ctrl.step(dt, wx, wz, 0.0f32)
+    let on_step = w.ctrl.pos.x.abs() <= WORLD_FOUNTAIN_STEP_BOUND && w.ctrl.pos.z.abs() <= WORLD_FOUNTAIN_STEP_BOUND
+    let floor_y = if on_step { WORLD_FOUNTAIN_STEP_HEIGHT } else { 0.0f32 }
+    let jumped = w.ctrl.step(dt, wx, wz, floor_y)
     world_resolve_fountain_plinth(mut w.ctrl)
 
     let horiz_speed = (w.ctrl.vel.x * w.ctrl.vel.x + w.ctrl.vel.z * w.ctrl.vel.z).sqrt()
@@ -561,6 +602,143 @@ priv fn world_push_joint(
     })
 }
 
+priv fn world_push_fountain(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    shadow_flag: u32,
+) {
+    let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
+    let gold_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD)
+    let water_box = game_render.shape_with_mat(game_render.SHAPE_BOX, game_render.MAT_WATER)
+
+    let stone_rgba = game_core.rgba_from_rgb(0xded4c3u32)
+    let rim_rgba = game_core.rgba_from_rgb(0xe4dac9u32)
+    let stone_mat: [f32; 4] = [0.58f32, 0.02f32, 0.0f32, 1.0f32]
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    // Wide lower beveled travertine step (spans y in [0.0, 0.28])
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.14f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [2.55f32, 0.14f32, 2.55f32],
+        color_rgba: stone_rgba,
+        material: stone_mat,
+    })
+
+    // Four beveled travertine basin rim walls enclosing [-2.15, +2.15] up to y = 0.54
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.38f32, cz - 2.03f32],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [2.15f32, 0.16f32, 0.12f32],
+        color_rgba: rim_rgba,
+        material: stone_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.38f32, cz + 2.03f32],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [2.15f32, 0.16f32, 0.12f32],
+        color_rgba: rim_rgba,
+        material: stone_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx - 2.03f32, cy + 0.38f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.12f32, 0.16f32, 1.92f32],
+        color_rgba: rim_rgba,
+        material: stone_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx + 2.03f32, cy + 0.38f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.12f32, 0.16f32, 1.92f32],
+        color_rgba: rim_rgba,
+        material: stone_mat,
+    })
+
+    // Animated rippling emerald-teal water surface
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.44f32, cz],
+        shape: water_box,
+        quat: id_q,
+        scale: [2.05f32, 0.04f32, 2.05f32],
+        color_rgba: game_core.rgba_from_rgb(0x143e48u32),
+        material: [0.025f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+
+    // Central sculpted fluted travertine pedestal
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.92f32, cz],
+        shape: travertine_col,
+        quat: id_q,
+        scale: [0.58f32, 0.52f32, 0.58f32],
+        color_rgba: rim_rgba,
+        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+
+    // Brushed gold collar cradling the hero mirror chrome orb
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 1.46f32, cz],
+        shape: gold_cyl,
+        quat: id_q,
+        scale: [0.64f32, 0.06f32, 0.64f32],
+        color_rgba: game_core.rgba_from_rgb(0xf5b842u32),
+        material: [0.18f32, 0.94f32, 0.0f32, 1.0f32],
+    })
+}
+
+priv fn world_push_distant_hills(mut insts: Vec<game_render.Scene3DInstance>) {
+    let ridge_shape = game_render.shape_with_mat(MESH_BEVEL_BOX, game_render.MAT_TRAVERTINE)
+    let ridge_mat: [f32; 4] = [0.90f32, 0.0f32, 0.0f32, 1.0f32]
+
+    let q1 = math.Quat.from_rotation_y(0.16f32)
+    insts.push(game_render.Scene3DInstance {
+        pos: [-60.0f32, 4.5f32, -34.0f32],
+        shape: ridge_shape,
+        quat: [q1.x, q1.y, q1.z, q1.w],
+        scale: [11.0f32, 5.2f32, 30.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x8e867eu32),
+        material: ridge_mat,
+    })
+
+    let q2 = math.Quat.from_rotation_y(-0.09f32)
+    insts.push(game_render.Scene3DInstance {
+        pos: [-68.0f32, 3.4f32, -8.0f32],
+        shape: ridge_shape,
+        quat: [q2.x, q2.y, q2.z, q2.w],
+        scale: [13.0f32, 3.8f32, 28.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x857f7au32),
+        material: ridge_mat,
+    })
+
+    let q3 = math.Quat.from_rotation_y(0.11f32)
+    insts.push(game_render.Scene3DInstance {
+        pos: [-64.0f32, 3.0f32, 16.0f32],
+        shape: ridge_shape,
+        quat: [q3.x, q3.y, q3.z, q3.w],
+        scale: [12.0f32, 3.4f32, 26.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x8b837cu32),
+        material: ridge_mat,
+    })
+
+    let q4 = math.Quat.from_rotation_y(-0.15f32)
+    insts.push(game_render.Scene3DInstance {
+        pos: [-72.0f32, 5.8f32, 38.0f32],
+        shape: ridge_shape,
+        quat: [q4.x, q4.y, q4.z, q4.w],
+        scale: [14.0f32, 6.2f32, 34.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x7e7a78u32),
+        material: ridge_mat,
+    })
+}
+
 pub fn WorldDemo.build_scene(
     w: WorldDemo,
     shake: game_core.ScreenShake,
@@ -575,79 +753,278 @@ pub fn WorldDemo.build_scene(
     let atmo = w.atmosphere()
     let lights: Vec<game_render.PointLight> = Vec.with_capacity(4u64)
     let shadow_flag: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
 
-    // 1. Stone courtyard floor
+    // 1. Warm sun-baked Mediterranean limestone courtyard floor
     insts.push(game_render.Scene3DInstance {
         pos: [0.0f32, -0.3f32, 0.0f32],
-        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
-        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        shape: game_render.shape_with_mat(game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID, game_render.MAT_FLAGSTONE),
+        quat: id_q,
         scale: [16.0f32, 0.3f32, 16.0f32],
-        color_rgba: game_core.rgba_from_rgb(0x6b7280u32),
-        material: [0.74f32, 0.04f32, 0.0f32, 1.0f32],
+        color_rgba: game_core.rgba_from_rgb(0xc2b8a6u32),
+        material: [0.68f32, 0.03f32, 0.0f32, 1.0f32],
     })
 
-    // 2. Low courtyard garden parapet walls from level tile grid (never block horizon)
+    // 2. Low beveled travertine garden parapet walls around North/West/South perimeter
+    //    (skipping East side so camera view is 100% unobstructed)
     if w.level.tile_w > 0u32 && w.level.tile_h > 0u32 {
         let ts = if w.level.tile_size > 1e-4f32 { w.level.tile_size } else { 2.0f32 }
         let ox = -0.5f32 * w.level.tile_w.to_f32() * ts
         let oz = -0.5f32 * w.level.tile_h.to_f32() * ts
+        let east_col = w.level.tile_w - 1u32
+        let parapet_shape = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
         for ry in 0u32..w.level.tile_h {
             let row_base = ry.to_u64() * w.level.tile_w.to_u64()
             for rx in 0u32..w.level.tile_w {
+                if rx == east_col { continue }
                 let idx = row_base + rx.to_u64()
                 if idx >= w.level.tiles.len() { continue }
                 let tile = w.level.tiles[idx]
                 if tile == 0u8 { continue }
-                let h = if tile == 2u8 { 0.95f32 } else { 0.45f32 }
+                let h = if tile == 2u8 { 0.96f32 } else { 0.46f32 }
                 let hh = h * 0.5f32
                 let half_xz = if tile == 2u8 { ts * 0.50f32 } else { ts * 0.48f32 }
                 let px = ox + (rx.to_f32() + 0.5f32) * ts
                 let pz = oz + (ry.to_f32() + 0.5f32) * ts
                 insts.push(game_render.Scene3DInstance {
                     pos: [px, hh, pz],
-                    shape: game_render.SHAPE_BOX | shadow_flag,
-                    quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    shape: parapet_shape,
+                    quat: id_q,
                     scale: [half_xz, hh, half_xz],
-                    color_rgba: game_core.rgba_from_rgb(0xc6beaeu32),
-                    material: [0.64f32, 0.03f32, 0.0f32, 1.0f32],
+                    color_rgba: game_core.rgba_from_rgb(0xd4cab8u32),
+                    material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
                 })
             }
         }
     }
 
-    // 3. Data-driven courtyard entities & twilight lanterns
+    // 3. Keep West horizon open through the Roman archway so golden sky, clouds & moon frame cleanly.
+
+    // 4. Data-driven Villa Solis architectural entities, planters, benches & twilight lanterns
     let cp_cursor: u64 = 0u64
+    let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_arch = game_render.shape_with_mat(MESH_ARCH_VAULT | shadow_flag, game_render.MAT_TRAVERTINE)
+
     for i in 0u64..w.level.entities.len() {
         let e = w.level.entities[i]
         let q = math.Quat.from_rotation_y(e.yaw)
         let q_arr = [q.x, q.y, q.z, q.w]
 
-        if e.kind == "pillar" {
+        if e.kind == "fountain" {
+            world_push_fountain(mut insts, e.pos.x, e.pos.y, e.pos.z, shadow_flag)
+        } else if e.kind == "arch" {
             insts.push(game_render.Scene3DInstance {
                 pos: [e.pos.x, e.pos.y, e.pos.z],
-                shape: game_render.SHAPE_BOX | shadow_flag,
+                shape: travertine_arch,
                 quat: q_arr,
                 scale: [e.scale.x, e.scale.y, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0xdad2c4u32),
+                color_rgba: game_core.rgba_from_rgb(0xded4c3u32),
+                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "col" {
+            let base_y = e.pos.y - e.scale.y
+            let total_h = e.scale.y * 2.0f32
+            let plinth_h = if total_h * 0.14f32 < 0.36f32 { total_h * 0.14f32 } else { 0.36f32 }
+            let plinth_hh = plinth_h * 0.5f32
+            let shaft_hh = (total_h - plinth_h) * 0.5f32
+            // Beveled square travertine plinth base
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, base_y + plinth_hh, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 1.44f32, plinth_hh, e.scale.z * 1.44f32],
+                color_rgba: game_core.rgba_from_rgb(0xd5cbb9u32),
+                material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Sculpted fluted classical marble column
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, base_y + plinth_h + shaft_hh, e.pos.z],
+                shape: travertine_col,
+                quat: q_arr,
+                scale: [e.scale.x, shaft_hh, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xe3d9c8u32),
+                material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "pillar" {
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x, e.scale.y, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xdcd2c1u32),
                 material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
             })
         } else if e.kind == "chrome_orb" {
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y, e.pos.z],
-                shape: game_render.SHAPE_SPHERE | shadow_flag,
-                quat: q_arr,
-                scale: [e.scale.x, e.scale.y, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0xf2f7ffu32),
-                material: [0.045f32, 1.0f32, 0.0f32, 1.0f32],
-            })
+            let is_hero_orb = e.pos.x.abs() < 1.0f32 && e.pos.z.abs() < 1.0f32
+            if is_hero_orb {
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, e.pos.y, e.pos.z],
+                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_DEFAULT),
+                    quat: q_arr,
+                    scale: [e.scale.x, e.scale.y, e.scale.z],
+                    color_rgba: game_core.rgba_from_rgb(0xf6f8ffu32),
+                    material: [0.035f32, 1.0f32, 0.0f32, 1.0f32],
+                })
+            } else {
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, e.pos.y, e.pos.z],
+                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_BRUSHED_GOLD),
+                    quat: q_arr,
+                    scale: [e.scale.x, e.scale.y, e.scale.z],
+                    color_rgba: game_core.rgba_from_rgb(0xebb446u32),
+                    material: [0.24f32, 0.94f32, 0.0f32, 1.0f32],
+                })
+            }
         } else if e.kind == "gold_pillar" {
             insts.push(game_render.Scene3DInstance {
                 pos: [e.pos.x, e.pos.y, e.pos.z],
-                shape: MESH_CYLINDER | shadow_flag,
+                shape: game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_BRUSHED_GOLD),
                 quat: q_arr,
                 scale: [e.scale.x, e.scale.y, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0xf4c542u32),
-                material: [0.16f32, 0.94f32, 0.0f32, 1.0f32],
+                color_rgba: game_core.rgba_from_rgb(0xf5b842u32),
+                material: [0.18f32, 0.94f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "lantern" {
+            // Beveled travertine stone base
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.24f32, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [0.34f32, 0.24f32, 0.34f32],
+                color_rgba: game_core.rgba_from_rgb(0xd6ccbau32),
+                material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Slender wrought-iron post
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 1.75f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
+                quat: q_arr,
+                scale: [0.10f32, 1.45f32, 0.10f32],
+                color_rgba: game_core.rgba_from_rgb(0x282e36u32),
+                material: [0.34f32, 0.86f32, 0.0f32, 1.0f32],
+            })
+            // Sculpted wrought-iron lantern cage & pyramidal bronze roof
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 3.55f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_LANTERN_CAGE | shadow_flag, game_render.MAT_WROUGHT_IRON),
+                quat: q_arr,
+                scale: [0.64f32, 0.68f32, 0.64f32],
+                color_rgba: game_core.rgba_from_rgb(0x2e333bu32),
+                material: [0.30f32, 0.88f32, 0.0f32, 1.0f32],
+            })
+            // Frosted glass orb: cool clear unlit glass by day, warm blazing amber at dusk/night
+            // (NO FLAG_CAST_SHADOW so it never occludes its own light)
+            let glass_em = s.lantern_factor * 4.2f32
+            let lit_t = world_clamp((s.lantern_factor - 0.05f32) / 0.95f32, 0.0f32, 1.0f32)
+            let gr = (216.0f32 + (255.0f32 - 216.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
+            let gg = (228.0f32 + (188.0f32 - 228.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
+            let gb = (240.0f32 + (88.0f32 - 240.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
+            let glass_rgb = (gr << 16u32) | (gg << 8u32) | gb
+            let glass_rough = 0.08f32 + (0.15f32 - 0.08f32) * lit_t
+            let glass_metal = 0.10f32 + (0.02f32 - 0.10f32) * lit_t
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 3.46f32, e.pos.z],
+                shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE, game_render.MAT_FROSTED_GLASS),
+                quat: id_q,
+                scale: [0.19f32, 0.21f32, 0.19f32],
+                color_rgba: game_core.rgba_from_rgb(glass_rgb),
+                material: [glass_rough, glass_metal, glass_em, 1.0f32],
+            })
+            if lights.len() < 4u64 {
+                let is_front = e.pos.x < 0.0f32
+                let radius = if is_front { 6.6f32 } else { 6.2f32 }
+                let intensity = s.lantern_factor * (if is_front { 8.2f32 } else { 4.5f32 })
+                lights.push(game_render.PointLight.new(
+                    e.pos.x,
+                    e.pos.y + 3.46f32,
+                    e.pos.z,
+                    radius,
+                    1.0f32,
+                    0.62f32,
+                    0.24f32,
+                    intensity,
+                ))
+            }
+        } else if e.kind == "cypress" {
+            let sx = if e.scale.x > 0.1f32 { e.scale.x } else { 1.0f32 }
+            let sy = if e.scale.y > 0.1f32 { e.scale.y } else { 1.0f32 }
+            let sz = if e.scale.z > 0.1f32 { e.scale.z } else { 1.0f32 }
+            let terra_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA)
+            // Weathered aged sienna terracotta planter body
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.42f32, e.pos.z],
+                shape: terra_cyl,
+                quat: q_arr,
+                scale: [0.58f32, 0.42f32, 0.58f32],
+                color_rgba: game_core.rgba_from_rgb(0x763e26u32),
+                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Aged sienna terracotta top rim lip
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.80f32, e.pos.z],
+                shape: terra_cyl,
+                quat: q_arr,
+                scale: [0.65f32, 0.08f32, 0.65f32],
+                color_rgba: game_core.rgba_from_rgb(0x7e442bu32),
+                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Dark soil disc
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.83f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER, game_render.MAT_DEFAULT),
+                quat: id_q,
+                scale: [0.55f32, 0.03f32, 0.55f32],
+                color_rgba: game_core.rgba_from_rgb(0x2b2018u32),
+                material: [0.92f32, 0.0f32, 0.0f32, 1.0f32],
+            })
+            // Sculpted wooden trunk
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 1.05f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WOOD),
+                quat: q_arr,
+                scale: [0.14f32, 0.30f32, 0.14f32],
+                color_rgba: game_core.rgba_from_rgb(0x593d28u32),
+                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Deep natural Mediterranean dark cypress olive-pine canopy
+            let cypress_rgb = if (i % 2u64) == 0u64 { 0x1f2f1au32 } else { 0x25361fu32 }
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.85f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYPRESS | shadow_flag, game_render.MAT_FOLIAGE),
+                quat: q_arr,
+                scale: [1.15f32 * sx, 2.35f32 * sy, 1.15f32 * sz],
+                color_rgba: game_core.rgba_from_rgb(cypress_rgb),
+                material: [0.78f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "bench" {
+            let leg_l = e.pos.add(q.mul_vec3(math.Vec3.new(-0.72f32, 0.22f32, 0.0f32)))
+            let leg_r = e.pos.add(q.mul_vec3(math.Vec3.new(0.72f32, 0.22f32, 0.0f32)))
+            // Twin beveled travertine legs
+            insts.push(game_render.Scene3DInstance {
+                pos: [leg_l.x, leg_l.y, leg_l.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [0.14f32, 0.22f32, 0.30f32],
+                color_rgba: game_core.rgba_from_rgb(0xd8cebcu32),
+                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [leg_r.x, leg_r.y, leg_r.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [0.14f32, 0.22f32, 0.30f32],
+                color_rgba: game_core.rgba_from_rgb(0xd8cebcu32),
+                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Carved beveled cedar plank seat
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.48f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_WOOD),
+                quat: q_arr,
+                scale: [1.05f32, 0.06f32, 0.34f32],
+                color_rgba: game_core.rgba_from_rgb(0x7a5134u32),
+                material: [0.62f32, 0.04f32, 0.0f32, 1.0f32],
             })
         } else if e.kind == "crate" {
             insts.push(game_render.Scene3DInstance {
@@ -658,37 +1035,6 @@ pub fn WorldDemo.build_scene(
                 color_rgba: game_core.rgba_from_rgb(0xffffffu32),
                 material: [0.64f32, 0.04f32, 0.0f32, 1.0f32],
             })
-        } else if e.kind == "lantern" {
-            let post_hh = e.scale.y * 0.5f32
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + post_hh, e.pos.z],
-                shape: MESH_CYLINDER | shadow_flag,
-                quat: q_arr,
-                scale: [e.scale.x, post_hh, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0x28303au32),
-                material: [0.35f32, 0.85f32, 0.0f32, 1.0f32],
-            })
-            let globe_y = e.pos.y + e.scale.y + 0.25f32
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, globe_y, e.pos.z],
-                shape: game_render.SHAPE_SPHERE,
-                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
-                scale: [0.28f32, 0.28f32, 0.28f32],
-                color_rgba: game_core.rgba_from_rgb(0xffbc62u32),
-                material: [0.18f32, 0.05f32, 0.12f32 + s.lantern_factor * 2.8f32, 1.0f32],
-            })
-            if lights.len() < 4u64 {
-                lights.push(game_render.PointLight.new(
-                    e.pos.x,
-                    e.pos.y + e.scale.y + 0.15f32,
-                    e.pos.z,
-                    12.0f32,
-                    1.0f32,
-                    0.70f32,
-                    0.34f32,
-                    s.lantern_factor * 5.8f32,
-                ))
-            }
         } else if e.kind == "checkpoint" {
             let inside = if cp_cursor < w.triggers.zones.len() {
                 w.triggers.zones[cp_cursor].inside
@@ -696,19 +1042,56 @@ pub fn WorldDemo.build_scene(
                 false
             }
             cp_cursor += 1u64
-            let em = 0.35f32 + (if inside { 0.8f32 } else { 0.15f32 })
+            let em = if inside { 0.45f32 } else { 0.0f32 }
+            // Flush recessed antique bronze outer bezel ring
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.035f32, e.pos.z],
-                shape: MESH_CYLINDER,
-                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
-                scale: [1.15f32, 0.035f32, 1.15f32],
-                color_rgba: game_core.rgba_from_rgb(0x3de0b0u32),
-                material: [0.22f32, 0.15f32, em, 1.0f32],
+                pos: [e.pos.x, e.pos.y + 0.009f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
+                quat: id_q,
+                scale: [0.92f32, 0.009f32, 0.92f32],
+                color_rgba: game_core.rgba_from_rgb(0x5c4a34u32),
+                material: [0.44f32, 0.72f32, 0.0f32, 1.0f32],
+            })
+            // Solid honed dark basalt stone inlay disc (mineral-grained, zero ashlar/flagstone grout lines)
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.010f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA),
+                quat: id_q,
+                scale: [0.85f32, 0.010f32, 0.85f32],
+                color_rgba: game_core.rgba_from_rgb(0x5a544cu32),
+                material: [0.48f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Subtle inner antique bronze compass ring
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.0115f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
+                quat: id_q,
+                scale: [0.54f32, 0.0115f32, 0.54f32],
+                color_rgba: game_core.rgba_from_rgb(if inside { 0xffd166u32 } else { 0x7a6240u32 }),
+                material: [0.40f32, 0.78f32, em, 1.0f32],
+            })
+            // Inner honed dark basalt compass inlay core
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.0125f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA),
+                quat: id_q,
+                scale: [0.46f32, 0.0125f32, 0.46f32],
+                color_rgba: game_core.rgba_from_rgb(0x5a544cu32),
+                material: [0.48f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            // Central antique bronze compass boss
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.014f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
+                quat: id_q,
+                scale: [0.10f32, 0.014f32, 0.10f32],
+                color_rgba: game_core.rgba_from_rgb(if inside { 0xffd166u32 } else { 0x7a6240u32 }),
+                material: [0.38f32, 0.82f32, em, 1.0f32],
             })
         }
     }
 
-    // 4. Articulated 7-joint stylized explorer robot
+    // 5. Articulated 7-joint Villa Solis explorer automaton (brushed bronze / ivory ceramic / titanium)
     let root_pose = game_core.JointPose {
         pos: w.ctrl.pos,
         rot: math.Quat.from_rotation_y(w.ctrl.yaw),
@@ -716,94 +1099,96 @@ pub fn WorldDemo.build_scene(
     }
     let poses = w.anim.evaluate_world(w.skel, root_pose)
     if poses.len() >= 7u64 {
-        // Pelvis (0)
+        // Pelvis (0) — beveled warm slate alloy
         world_push_joint(
             mut insts,
             poses[0u64],
-            game_render.SHAPE_BOX | shadow_flag,
+            game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_WROUGHT_IRON),
             0.24f32,
             0.14f32,
             0.18f32,
-            0x364152u32,
-            [0.30f32, 0.72f32, 0.0f32, 1.0f32],
+            0x4e596cu32,
+            [0.36f32, 0.50f32, 0.0f32, 1.0f32],
         )
-        // Torso (1)
+        // Torso (1) — beveled warm brushed bronze/terracotta armor cuirass
         world_push_joint(
             mut insts,
             poses[1u64],
-            game_render.SHAPE_BOX | shadow_flag,
+            game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_BRUSHED_GOLD),
             0.30f32,
             0.28f32,
             0.22f32,
-            0xe0524bu32,
-            [0.24f32, 0.45f32, 0.05f32, 1.0f32],
+            0xc86d3bu32,
+            [0.34f32, 0.35f32, 0.0f32, 1.0f32],
         )
-        // Head (2) + glowing cyan visor offset slightly forward (+0.16 local Z)
+        // Head (2) — ivory ceramic helmet + flush dark polished-obsidian visor band
         let head = poses[2u64]
         world_push_joint(
             mut insts,
             head,
-            game_render.SHAPE_SPHERE | shadow_flag,
+            game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_DEFAULT),
             0.22f32,
             0.22f32,
             0.22f32,
-            0xeef2f7u32,
-            [0.14f32, 0.12f32, 0.05f32, 1.0f32],
+            0xf4efe6u32,
+            [0.14f32, 0.06f32, 0.0f32, 1.0f32],
         )
-        let visor_pos = head.pos.add(head.rot.mul_vec3(math.Vec3.new(0.0f32, 0.02f32, 0.16f32)))
+        let visor_pos = head.pos.add(head.rot.mul_vec3(math.Vec3.new(0.0f32, 0.02f32, 0.06f32)))
         insts.push(game_render.Scene3DInstance {
             pos: [visor_pos.x, visor_pos.y, visor_pos.z],
-            shape: game_render.SHAPE_BOX,
+            shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE, game_render.MAT_DEFAULT),
             quat: [head.rot.x, head.rot.y, head.rot.z, head.rot.w],
-            scale: [0.16f32, 0.055f32, 0.08f32],
-            color_rgba: game_core.rgba_from_rgb(0x4ff0ffu32),
-            material: [0.10f32, 0.10f32, 1.4f32, 1.0f32],
+            scale: [0.185f32, 0.055f32, 0.165f32],
+            color_rgba: game_core.rgba_from_rgb(0x111824u32),
+            material: [0.08f32, 0.85f32, 0.0f32, 1.0f32],
         })
-        // Arms (3, 4)
+        // Arms (3, 4) — brushed titanium hanging cleanly from shoulder height
+        let arm_shape = game_render.shape_with_mat(game_render.SHAPE_CAPSULE | shadow_flag, game_render.MAT_WROUGHT_IRON)
         world_push_joint(
             mut insts,
             poses[3u64],
-            game_render.SHAPE_CAPSULE | shadow_flag,
+            arm_shape,
             0.085f32,
             0.26f32,
             0.085f32,
-            0x8c9bb0u32,
-            [0.25f32, 0.80f32, 0.0f32, 1.0f32],
+            0x7c8899u32,
+            [0.24f32, 0.86f32, 0.0f32, 1.0f32],
         )
         world_push_joint(
             mut insts,
             poses[4u64],
-            game_render.SHAPE_CAPSULE | shadow_flag,
+            arm_shape,
             0.085f32,
             0.26f32,
             0.085f32,
-            0x8c9bb0u32,
-            [0.25f32, 0.80f32, 0.0f32, 1.0f32],
+            0x7c8899u32,
+            [0.24f32, 0.86f32, 0.0f32, 1.0f32],
         )
-        // Legs (5, 6)
+        // Legs (5, 6) — medium warm slate alloy
+        let leg_shape = game_render.shape_with_mat(game_render.SHAPE_CAPSULE | shadow_flag, game_render.MAT_WROUGHT_IRON)
         world_push_joint(
             mut insts,
             poses[5u64],
-            game_render.SHAPE_CAPSULE | shadow_flag,
+            leg_shape,
             0.10f32,
             0.30f32,
             0.10f32,
-            0x4b586eu32,
-            [0.32f32, 0.70f32, 0.0f32, 1.0f32],
+            0x5a6578u32,
+            [0.38f32, 0.45f32, 0.0f32, 1.0f32],
         )
         world_push_joint(
             mut insts,
             poses[6u64],
-            game_render.SHAPE_CAPSULE | shadow_flag,
+            leg_shape,
             0.10f32,
             0.30f32,
             0.10f32,
-            0x4b586eu32,
-            [0.32f32, 0.70f32, 0.0f32, 1.0f32],
+            0x5a6578u32,
+            [0.38f32, 0.45f32, 0.0f32, 1.0f32],
         )
     }
 
-    // 5. Camera & active directional shadow light
+    // 6. Camera & active directional shadow light
     let shifted = w.orbit
     if shake.is_active() {
         shifted.focus = shifted.focus.add(shake.offset)

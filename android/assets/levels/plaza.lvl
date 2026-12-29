@@ -1,61 +1,90 @@
-# Sunlit Plaza — Showcase v3 Data-Driven 3D Courtyard
+# Villa Solis Courtyard — Showcase v4 Photorealistic Mediterranean Courtyard
 # Coordinates: Y-up, floor at y=0, courtyard bounds [-12, 12] in X and Z.
+# Oriented West-East: open East terrace looks West (-X) across the central
+# Mirror Fountain and Grand Triple-Bay West Roman Arcade toward sunset & moon.
 # Format: entity=kind|name|x,y,z|sx,sy,sz|yaw|tag
 
-name=Sunlit Plaza
+name=Villa Solis Courtyard
 hour=17.85
 grid=12,12,2.0
 
-# 12x12 centered perimeter grid (1=courtyard wall, 2=corner bastion, 0=open plaza)
-row=2,1,1,1,1,1,1,1,1,1,1,2
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=1,0,0,0,0,0,0,0,0,0,0,1
-row=2,1,1,1,1,1,1,1,1,1,1,2
+# 12x12 centered perimeter grid (1=travertine parapet, 2=corner bastion, 0=open)
+# East side (rx >= 9) is left open for unobstructed West-facing terrace framing.
+row=2,1,1,1,1,1,1,1,1,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=1,0,0,0,0,0,0,0,0,0,0,0
+row=2,1,1,1,1,1,1,1,1,0,0,0
 
-# Player spawn point on the south promenade facing north toward the fountain
-entity=spawn|South Promenade|0,0,8.2|1,1,1|3.14159|player
+# Player spawn point on the far SE terrace, cleanly out of the hero camera frame
+entity=spawn|SE Terrace|8.2,0,5.2|1,1,1|-2.35|player
 
-# Central Chrome Fountain monument (stepped stone plinth + reflective chrome orb)
-entity=pillar|Fountain Plinth|0,0.45,0|1.75,0.45,1.75|0|fountain
-entity=chrome_orb|Chrome Fountain Orb|0,2.15,0|1.1,1.1,1.1|0|reflective
+# Central Mirror Fountain (stepped travertine basin + water + fluted pedestal + chrome probe orb)
+entity=fountain|Mirror Fountain Basin|0,0,0|2.55,0.54,2.55|0|fountain
+entity=chrome_orb|Mirror Fountain Orb|0,2.25,0|0.84,0.84,0.84|0|reflective
 
-# North Archway (twin stone columns + crowning lintel)
-entity=pillar|North Arch West Column|-2.4,2.2,-7.6|0.55,2.2,0.55|0|arch
-entity=pillar|North Arch East Column|2.4,2.2,-7.6|0.55,2.2,0.55|0|arch
-entity=pillar|North Arch Lintel|0,4.8,-7.6|3.05,0.42,0.65|0|arch
+# Grand Triple-Bay West Roman Arcade (x = -7.6, facing East +X)
+entity=arch|Central Roman Arch|-7.6,2.75,0.0|2.4,2.15,0.85|1.5708|arcade
+entity=arch|North Side Arch|-7.6,2.75,-5.2|2.05,2.15,0.85|1.5708|arcade
+entity=arch|South Side Arch|-7.6,2.75,5.2|2.05,2.15,0.85|1.5708|arcade
+entity=col|Arcade Col Center N|-7.6,1.375,-2.0|0.36,1.375,0.36|0|arcade
+entity=col|Arcade Col Center S|-7.6,1.375,2.0|0.36,1.375,0.36|0|arcade
+entity=col|Arcade Col Inner N|-7.6,1.375,-3.5|0.36,1.375,0.36|0|arcade
+entity=col|Arcade Col Inner S|-7.6,1.375,3.5|0.36,1.375,0.36|0|arcade
+entity=col|Arcade Col Outer N|-7.6,1.375,-6.9|0.36,1.375,0.36|0|arcade
+entity=col|Arcade Col Outer S|-7.6,1.375,6.9|0.36,1.375,0.36|0|arcade
+entity=pillar|Arcade Impost N|-7.6,2.74,-2.75|0.48,0.10,0.86|0|arcade
+entity=pillar|Arcade Impost S|-7.6,2.74,2.75|0.48,0.10,0.86|0|arcade
+entity=pillar|Arcade Pilaster N|-7.6,3.86,-2.775|0.48,1.16,0.46|0|arcade
+entity=pillar|Arcade Pilaster S|-7.6,3.86,2.775|0.48,1.16,0.46|0|arcade
+entity=pillar|West Arcade Entablature|-7.6,5.16,0.0|0.56,0.28,7.55|0|arcade
+entity=pillar|West Arcade Cornice|-7.6,5.52,0.0|0.68,0.10,7.78|0|arcade
 
-# Colonnade stone pillars framing the west and east walkways
-entity=pillar|West Colonnade North|-7.6,2.1,-4.2|0.52,2.1,0.52|0|colonnade
-entity=pillar|West Colonnade South|-7.6,2.1,3.4|0.52,2.1,0.52|0|colonnade
-entity=pillar|East Colonnade North|7.6,2.1,-4.2|0.52,2.1,0.52|0|colonnade
-entity=pillar|East Colonnade South|7.6,2.1,3.4|0.52,2.1,0.52|0|colonnade
+# North & South Colonnade Pillars (z = +-7.2, East x > +5.5 wide open)
+entity=col|North Colonnade W|-4.2,1.85,-7.2|0.35,1.85,0.35|0|colonnade
+entity=col|North Colonnade M|0.4,1.85,-7.2|0.35,1.85,0.35|0|colonnade
+entity=col|North Colonnade E|4.8,1.85,-7.2|0.35,1.85,0.35|0|colonnade
+entity=pillar|North Colonnade Lintel|0.3,3.92,-7.2|5.05,0.24,0.46|0|colonnade
+entity=col|South Colonnade W|-4.2,1.85,7.2|0.35,1.85,0.35|0|colonnade
+entity=col|South Colonnade M|0.4,1.85,7.2|0.35,1.85,0.35|0|colonnade
+entity=col|South Colonnade E|4.8,1.85,7.2|0.35,1.85,0.35|0|colonnade
+entity=pillar|South Colonnade Lintel|0.3,3.92,7.2|5.05,0.24,0.46|0|colonnade
 
-# Reflective gold monuments flanking the courtyard
-entity=gold_pillar|West Sun Obelisk|-5.4,1.85,-0.4|0.48,1.85,0.48|0.3927|monument
-entity=gold_pillar|East Sun Obelisk|5.4,1.85,-0.4|0.48,1.85,0.48|-0.3927|monument
-entity=chrome_orb|North Pedestal Sphere|-5.4,4.25,-0.4|0.55,0.55,0.55|0|reflective
+# Four sculpted wrought-iron street lanterns framing the fountain and arcade
+entity=lantern|NW Courtyard Lantern|-3.8,0.0,-3.0|0.10,3.55,0.10|0.7854|dusk_light
+entity=lantern|SW Courtyard Lantern|-3.8,0.0,3.0|0.10,3.55,0.10|2.3562|dusk_light
+entity=lantern|NE Courtyard Lantern|3.8,0,-4.4|0.10,3.55,0.10|-0.7854|dusk_light
+entity=lantern|SE Courtyard Lantern|3.8,0,4.4|0.10,3.55,0.10|-2.3562|dusk_light
 
-# Textured supply crates clustered along the west and southeast alcoves
-entity=crate|Supply Crate A|-4.6,0.55,5.6|0.55,0.55,0.55|0.22|cargo
-entity=crate|Supply Crate B|-3.35,0.55,6.1|0.55,0.55,0.55|-0.18|cargo
-entity=crate|Supply Crate Top|-4.0,1.65,5.85|0.52,0.52,0.52|0.48|cargo
-entity=crate|Terrace Crate East|6.4,0.55,5.8|0.55,0.55,0.55|-0.32|cargo
+# Two brushed-gold ceremonial columns / obelisks with polished chrome finials
+entity=gold_pillar|North Gold Obelisk|-5.2,1.55,-2.5|0.34,1.55,0.34|0.3927|monument
+entity=gold_pillar|South Gold Obelisk|-5.2,1.55,2.5|0.34,1.55,0.34|-0.3927|monument
+entity=chrome_orb|North Obelisk Finial|-5.2,3.36,-2.5|0.28,0.28,0.28|0|reflective
+entity=chrome_orb|South Obelisk Finial|-5.2,3.36,2.5|0.28,0.28,0.28|0|reflective
 
-# Four courtyard street lanterns (auto-light at dusk)
-entity=lantern|NW Courtyard Lantern|-5.8,0,-5.8|0.16,3.4,0.16|0.7854|dusk_light
-entity=lantern|NE Courtyard Lantern|5.8,0,-5.8|0.16,3.4,0.16|-0.7854|dusk_light
-entity=lantern|SW Courtyard Lantern|-5.8,0,5.8|0.16,3.4,0.16|2.3562|dusk_light
-entity=lantern|SE Courtyard Lantern|5.8,0,5.8|0.16,3.4,0.16|-2.3562|dusk_light
+# Four terracotta planters with sculpted Mediterranean cypress trees
+entity=cypress|West Cypress N|-9.2,0,-3.8|1.0,1.0,1.0|0.35|foliage
+entity=cypress|West Cypress S|-9.2,0,3.8|1.0,1.06,1.0|-0.55|foliage
+entity=cypress|Courtyard Cypress N|-6.4,0,-6.4|0.96,0.94,0.96|1.15|foliage
+entity=cypress|Courtyard Cypress S|-6.4,0,6.4|0.96,0.98,0.96|-1.20|foliage
 
-# Three named checkpoint trigger pads
-entity=checkpoint|North Arch|0,0,-7.6|1.9,1.6,1.9|0|cp_1
-entity=checkpoint|Chrome Fountain|0,0,2.8|2.1,1.6,2.1|0|cp_2
-entity=checkpoint|East Terrace|7.4,0,-0.4|1.8,1.6,2.2|0|cp_3
+# Two carved cedar courtyard benches facing the fountain
+entity=bench|North Courtyard Bench|-1.6,0,-5.8|1.0,1.0,1.0|0|seating
+entity=bench|South Courtyard Bench|-1.6,0,5.8|1.0,1.0,1.0|0|seating
+
+# Three textured wooden cargo crates tucked along the South colonnade
+entity=crate|Supply Crate A|2.2,0.48,6.35|0.48,0.48,0.48|0.24|cargo
+entity=crate|Supply Crate B|3.28,0.48,6.55|0.48,0.48,0.48|-0.16|cargo
+entity=crate|Supply Crate Top|2.72,1.42,6.45|0.46,0.46,0.46|0.45|cargo
+
+# Three named recessed bronze checkpoint waymarkers
+entity=checkpoint|West Arcade|-4.8,0,0.0|1.8,1.6,1.8|0|cp_1
+entity=checkpoint|Mirror Fountain|4.05,0,0.0|1.8,1.6,1.8|0|cp_2
+entity=checkpoint|North Terrace|-0.4,0,-5.2|1.8,1.6,1.8|0|cp_3
