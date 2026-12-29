@@ -3697,7 +3697,8 @@ fragment float4 composite_fs(
     sampler pt_samp [[sampler(1)]]
 ) {
     float2 uv = in.uv;
-    float3 hdr = max(hdr_tex.sample(lin_samp, uv).rgb, float3(0.0f));
+    float4 scene = hdr_tex.sample(lin_samp, uv);
+    float3 hdr = max(scene.rgb, float3(0.0f));
     float depth = depth_tex.sample(pt_samp, uv);
     float2 ao_cs = ao_tex.sample(lin_samp, uv).rg;
     float3 bloom = max(bloom_tex.sample(lin_samp, uv).rgb, float3(0.0f));
@@ -3712,7 +3713,8 @@ fragment float4 composite_fs(
         float ao_curved = pow(clamp(ao_cs.r, 0.0f, 1.0f), 1.85f);
         float ao_weight = mix(0.92f, 0.06f, smoothstep(1.2f, 4.8f, lum));
         float cs_weight = mix(0.90f, 0.06f, smoothstep(1.4f, 5.0f, lum));
-        hdr *= mix(1.0f, ao_curved, ao_weight) * mix(1.0f, ao_cs.g, cs_weight);
+        // Both belong to the solid surface, so glass and sprites in front of it take only their share.
+        hdr *= mix(1.0f, mix(1.0f, ao_curved, ao_weight) * mix(1.0f, ao_cs.g, cs_weight), clamp(scene.a, 0.0f, 1.0f));
 
         float4 nr = gbuf_nr.sample(pt_samp, uv);
         float3 N = oct_decode(nr.rg);
@@ -4354,7 +4356,8 @@ static bool ensure_metal(void) {
     apd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     apd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     apd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-    apd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    // The target's alpha is how much of the solid surface still shows, for the final pass.
+    apd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     apd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     apd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
     apd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;

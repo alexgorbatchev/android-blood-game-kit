@@ -1318,7 +1318,8 @@ static bool s3d_create_scene_pipeline(
             .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
             .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             .colorBlendOp = VK_BLEND_OP_ADD,
-            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            // The target's alpha is how much of the solid surface still shows, for the final pass.
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
             .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             .alphaBlendOp = VK_BLEND_OP_ADD,
             .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
@@ -1356,6 +1357,7 @@ static bool s3d_create_scene_pipeline(
         // Water covers the bed by its own opacity but always owns the normal and the depth, so the
         // screen-space reflections see the surface and not what lies under it.
         VkPipelineColorBlendAttachmentState batts_water[2] = { batts_alpha[0], batts[1] };
+        batts_water[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;  // counts as solid: it owns the depth
         batts_water[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         VkPipelineColorBlendStateCreateInfo blend_water = blend;
         blend_water.pAttachments = batts_water;

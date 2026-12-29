@@ -136,7 +136,8 @@ void main() {
     uint flags = floatBitsToUint(ubo.eye_and_flags.w);
     uint rot = flags & 3u;
 
-    vec3 hdr = max(texture(u_hdr_color, v_uv).rgb, vec3(0.0));
+    vec4 scene = texture(u_hdr_color, v_uv);
+    vec3 hdr = max(scene.rgb, vec3(0.0));
     float depth = texture(u_depth, v_uv).r;
     vec2 ao_cs = texture(u_gtao, v_uv).rg;
     float ao = ao_cs.r;
@@ -153,7 +154,8 @@ void main() {
         float ao_curved = pow(clamp(ao, 0.0, 1.0), 1.85);
         float ao_weight = mix(0.92, 0.06, smoothstep(1.2, 4.8, luma));
         float cs_weight = mix(0.90, 0.06, smoothstep(1.4, 5.0, luma));
-        hdr *= mix(1.0, ao_curved, ao_weight) * mix(1.0, contact_vis, cs_weight);
+        // Both belong to the solid surface, so glass and sprites in front of it take only their share.
+        hdr *= mix(1.0, mix(1.0, ao_curved, ao_weight) * mix(1.0, contact_vis, cs_weight), clamp(scene.a, 0.0, 1.0));
 
         vec4 nr = texture(u_gbuf_nr, v_uv);
         vec3 N = oct_decode(nr.rg);
