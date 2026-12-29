@@ -91,7 +91,7 @@ pub struct Model {
     pub last_physics_ms: f32 = 0.0f32
     pub last_steps: u32 = 0u32
     pub updates: game_hud.Updates
-    pub app_version: str = "0.3.1"
+    pub app_version: str = "0.3.2"
 }
 
 pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
