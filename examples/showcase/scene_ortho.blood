@@ -1,0 +1,618 @@
+namespace showcase
+
+pub const ORTHO_TARGET_COUNT: u32 = 10u32
+const ORTHO_TWO_PI: f32 = 6.283185307179586f32
+
+@derive(Copy, Eq)
+pub enum OrthoTargetKind {
+    Crate,
+    Diamond,
+}
+
+@derive(Copy)
+pub struct OrthoTarget {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub vx: f32 = 0.0f32
+    pub vy: f32 = 0.0f32
+    pub radius: f32 = 0.58f32
+    pub spin: f32 = 0.0f32
+    pub spin_speed: f32 = 1.4f32
+    pub tilt_phase: f32 = 0.0f32
+    pub kind: OrthoTargetKind = .Crate
+    pub color_rgb: u32 = 0xffffffu32
+    pub pulse: f32 = 0.0f32
+    pub active: bool = true
+}
+
+@derive(Copy)
+pub struct OrthoRipple {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub age: f32 = 0.0f32
+    pub lifetime: f32 = 0.45f32
+    pub color_rgb: u32 = 0x5fd4f0u32
+}
+
+/// Self-contained 2D Orthographic Arcade Target Blaster showcasing `OrthoCamera2D`,
+/// `screen_to_world` hit-testing, textured crates (`TEX_CRATE`), spinning `MESH_DIAMOND`
+/// bonus targets, burst particles, `ScreenShake`, floating `CalloutPool` combos, and best-score persistence.
+pub struct OrthoDemo {
+    pub cam: game_core.OrthoCamera2D = game_core.OrthoCamera2D {
+        center: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        half_height: 8.0f32,
+        zoom: 1.0f32,
+        rotation: 0.0f32,
+    }
+    pub targets: Vec<OrthoTarget>
+    pub ripples: Vec<OrthoRipple>
+    pub dice: game_core.Dice = game_core.Dice { state: 0x51A7_C0DEu32 }
+    pub score: i64 = 0i64
+    pub best_score: i64 = 0i64
+    pub best_dirty: bool = false
+    pub combo: u32 = 0u32
+    pub max_combo: u32 = 0u32
+    pub combo_timer: f32 = 0.0f32
+    pub hits: u32 = 0u32
+    pub misses: u32 = 0u32
+    pub time: f32 = 0.0f32
+    pub arena_half_x: f32 = 3.35f32
+    pub arena_min_y: f32 = -4.55f32
+    pub arena_max_y: f32 = 4.15f32
+    pub spawn_seq: u32 = 0u32
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn crate_tint_rgb(seq: u32) -> u32 {
+    match seq % 4u32 {
+        0u32 => 0xffffffu32
+        1u32 => 0xfff0d4u32
+        2u32 => 0xdcf4ffu32
+        _ => 0xffe4e1u32
+    }
+}
+
+priv fn diamond_rgb(seq: u32) -> u32 {
+    match seq % 3u32 {
+        0u32 => 0xffc857u32
+        1u32 => 0x5fd4f0u32
+        _ => 0xd980fau32
+    }
+}
+
+priv fn burst_accent_rgb(seq: u32) -> u32 {
+    match seq % 5u32 {
+        0u32 => 0xffc857u32
+        1u32 => 0x5fd4f0u32
+        2u32 => 0x4fd1a5u32
+        3u32 => 0xff7a6bu32
+        _ => 0xb98cffu32
+    }
+}
+
+priv fn make_target(
+    mut o: OrthoDemo,
+    kind: OrthoTargetKind,
+    avoid_x: f32,
+    avoid_y: f32,
+    avoid_pt: bool,
+) -> OrthoTarget {
+    let seq = o.spawn_seq
+    o.spawn_seq += 1u32
+
+    let is_diamond = kind is .Diamond
+    let radius = if is_diamond {
+        0.48f32 + o.dice.unit() * 0.10f32
+    } else {
+        0.54f32 + o.dice.unit() * 0.14f32
+    }
+
+    let min_x = -o.arena_half_x + radius + 0.15f32
+    let max_x = o.arena_half_x - radius - 0.15f32
+    let min_y = o.arena_min_y + radius + 0.15f32
+    let max_y = o.arena_max_y - radius - 0.15f32
+
+    let px = min_x + o.dice.unit() * (max_x - min_x)
+    let py = min_y + o.dice.unit() * (max_y - min_y)
+
+    // Keep newly respawned targets away from the exact tap point so rapid taps feel fair.
+    if avoid_pt {
+        for _ in 0u32..6u32 {
+            let dx = px - avoid_x
+            let dy = py - avoid_y
+            if dx * dx + dy * dy >= 3.2f32 {
+                break
+            }
+            px = min_x + o.dice.unit() * (max_x - min_x)
+            py = min_y + o.dice.unit() * (max_y - min_y)
+        }
+    }
+
+    let angle = o.dice.unit() * ORTHO_TWO_PI
+    let base_speed = if is_diamond {
+        2.35f32 + o.dice.unit() * 1.15f32
+    } else {
+        1.15f32 + o.dice.unit() * 0.95f32
+    }
+    let (sa, ca) = angle.sin_cos()
+    let spin_dir = if (seq & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+    let spin_speed = if is_diamond {
+        spin_dir * (2.2f32 + o.dice.unit() * 1.1f32)
+    } else {
+        spin_dir * (0.7f32 + o.dice.unit() * 0.9f32)
+    }
+
+    OrthoTarget {
+        x: px,
+        y: py,
+        vx: ca * base_speed,
+        vy: sa * base_speed,
+        radius,
+        spin: o.dice.unit() * ORTHO_TWO_PI,
+        spin_speed,
+        tilt_phase: o.dice.unit() * ORTHO_TWO_PI,
+        kind,
+        color_rgb: if is_diamond { diamond_rgb(seq) } else { crate_tint_rgb(seq) },
+        pulse: 0.0f32,
+        active: true,
+    }
+}
+
+pub fn OrthoDemo.new(best_score: i64) -> OrthoDemo {
+    let targets: Vec<OrthoTarget> = Vec.with_capacity(16u64)
+    let ripples: Vec<OrthoRipple> = Vec.with_capacity(16u64)
+    let clamped_best = if best_score > 0i64 { best_score } else { 0i64 }
+    let demo = OrthoDemo {
+        targets: move targets,
+        ripples: move ripples,
+        best_score: clamped_best,
+    }
+    demo.reset()
+    demo
+}
+
+pub fn OrthoDemo.reset(mut o: OrthoDemo) {
+    o.targets.clear()
+    o.ripples.clear()
+    o.dice = game_core.Dice.seeded(0x51A7_C0DEu32)
+    o.score = 0i64
+    o.combo = 0u32
+    o.max_combo = 0u32
+    o.combo_timer = 0.0f32
+    o.hits = 0u32
+    o.misses = 0u32
+    o.time = 0.0f32
+    o.spawn_seq = 0u32
+
+    for i in 0u32..ORTHO_TARGET_COUNT {
+        let kind: OrthoTargetKind = if i % 3u32 == 2u32 { .Diamond } else { .Crate }
+        let t = make_target(mut o, kind, 0.0f32, 0.0f32, false)
+        // Initial wave appears already settled at full scale.
+        t.pulse = 1.0f32
+        o.targets.push(t)
+    }
+}
+
+pub fn OrthoDemo.set_zoom(mut o: OrthoDemo, z: f32) {
+    o.cam.zoom = clamp_f32(z, 0.65f32, 1.65f32)
+}
+
+pub fn OrthoDemo.subtitle(o: OrthoDemo) -> str {
+    if o.combo >= 2u32 {
+        "Score ${o.score} · Best ${o.best_score} · x${o.combo}"
+    } else {
+        "Score ${o.score} · Best ${o.best_score}"
+    }
+}
+
+/// Handles a screen tap/click using `OrthoCamera2D.screen_to_world` hit-testing.
+/// Returns a `game_platform.HapticKind` hint code in `0..5` (`0=Tap`, `1=Light`, `2=Medium`).
+pub fn OrthoDemo.tap(
+    mut o: OrthoDemo,
+    sx: f32,
+    sy: f32,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) -> u32 {
+    let world_pt = o.cam.screen_to_world(vp_w, vp_h, sx, sy)
+
+    // Find closest target under the tap point (generous touch radius for mobile ergonomics).
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_dist_sq: f32 = 1e9f32
+
+    for i in 0u64..o.targets.len() {
+        let t = o.targets[i]
+        if !t.active { continue }
+        let dx = world_pt.x - t.x
+        let dy = world_pt.y - t.y
+        let d2 = dx * dx + dy * dy
+        let hit_scale = if t.kind is .Diamond { 1.48f32 } else { 1.35f32 }
+        let hit_r = t.radius * hit_scale
+        if d2 <= hit_r * hit_r && d2 < best_dist_sq {
+            best_dist_sq = d2
+            best_idx = i
+            found = true
+        }
+    }
+
+    if found {
+        let hit = o.targets[best_idx]
+        let is_diamond = hit.kind is .Diamond
+
+        o.hits += 1u32
+        o.combo += 1u32
+        o.combo_timer = 2.8f32
+        if o.combo > o.max_combo {
+            o.max_combo = o.combo
+        }
+
+        let mult = if o.combo > 8u32 { 8u32 } else { o.combo }
+        let base_pts: i64 = if is_diamond { 60i64 } else { 25i64 }
+        let pts = base_pts * mult.to_i64()
+        o.score = o.score + pts
+        if o.score > o.best_score {
+            o.best_score = o.score
+            o.best_dirty = true
+        }
+
+        let origin = math.Vec3.new(hit.x, hit.y, 0.25f32)
+        let primary_rgb = if is_diamond { hit.color_rgb } else { 0xffa94du32 }
+        let accent_rgb = burst_accent_rgb(o.hits)
+        let burst_n: u32 = if is_diamond { 18u32 } else { 12u32 }
+        let accent_n: u32 = if is_diamond { 12u32 } else { 8u32 }
+        particles.emit_burst(origin, burst_n, if is_diamond { 6.8f32 } else { 5.2f32 }, primary_rgb, 0.16f32, 0.58f32, mut o.dice)
+        particles.emit_burst(origin, accent_n, 4.4f32, accent_rgb, 0.12f32, 0.46f32, mut o.dice)
+
+        let trauma = if is_diamond {
+            0.52f32
+        } else if o.combo >= 3u32 {
+            0.38f32
+        } else {
+            0.24f32
+        }
+        shake.add_trauma(trauma)
+
+        let pts_rgb = if is_diamond { 0xffc857u32 } else { 0x4fd1a5u32 }
+        callouts.spawn(
+            math.Vec3.new(hit.x, hit.y + 0.35f32, 0.4f32),
+            "+${pts}",
+            pts_rgb,
+            0.85f32,
+        )
+        if o.combo >= 2u32 {
+            let combo_rgb = if o.combo >= 5u32 {
+                0xff7a6bu32
+            } else if o.combo >= 3u32 {
+                0xffc857u32
+            } else {
+                0x5fd4f0u32
+            }
+            callouts.spawn(
+                math.Vec3.new(hit.x, hit.y + 1.05f32, 0.45f32),
+                "COMBO x${o.combo}!",
+                combo_rgb,
+                0.95f32,
+            )
+        }
+
+        let pan = clamp_f32(hit.x / o.arena_half_x, -0.8f32, 0.8f32)
+        let pitch_step = if o.combo > 9u32 { 9u32 } else { o.combo }
+        let pitch = 0.90f32 + pitch_step.to_f32() * 0.08f32
+        if chime is .Some(cid) {
+            mixer.trigger_clip(cid, if is_diamond { 0.85f32 } else { 0.65f32 }, pitch, pan)
+            mixer.trigger_pop(clamp_f32(pitch * 1.05f32, 0.7f32, 1.75f32))
+        } else {
+            mixer.trigger_pop(clamp_f32(pitch, 0.7f32, 1.75f32))
+        }
+        if is_diamond {
+            mixer.trigger_blast(0.35f32)
+        }
+
+        // Respawn replacement target of the same class away from the blast spot.
+        o.targets[best_idx] = make_target(mut o, hit.kind, hit.x, hit.y, true)
+
+        // Medium haptic for diamond bonus or streak >= 3; Light haptic for standard crate hit.
+        if is_diamond || o.combo >= 3u32 {
+            2u32
+        } else {
+            1u32
+        }
+    } else {
+        // Empty-space tap: spawn radial ripple trail and cleanly reset combo.
+        if o.combo >= 2u32 {
+            callouts.spawn(
+                math.Vec3.new(world_pt.x, world_pt.y + 0.3f32, 0.35f32),
+                "COMBO LOST",
+                0xff7a6bu32,
+                0.70f32,
+            )
+        }
+        o.combo = 0u32
+        o.combo_timer = 0.0f32
+        o.misses += 1u32
+
+        let ring_count: u32 = 8u32
+        for k in 0u32..ring_count {
+            let a = (k.to_f32() / ring_count.to_f32()) * ORTHO_TWO_PI
+            let (sa, ca) = a.sin_cos()
+            let pos = math.Vec3.new(world_pt.x + ca * 0.14f32, world_pt.y + sa * 0.14f32, 0.15f32)
+            let vel = math.Vec3.new(ca * 2.6f32, sa * 2.6f32, 0.0f32)
+            particles.emit_trail(pos, vel, 0x5fd4f0u32, 0.11f32, 0.36f32)
+        }
+
+        if o.ripples.len() >= 12u64 {
+            let _ = o.ripples.remove(0u64) ?? OrthoRipple {}
+        }
+        o.ripples.push(OrthoRipple {
+            x: world_pt.x,
+            y: world_pt.y,
+            age: 0.0f32,
+            lifetime: 0.42f32,
+            color_rgb: 0x5fd4f0u32,
+        })
+
+        mixer.trigger_pop(0.66f32)
+        0u32
+    }
+}
+
+pub fn OrthoDemo.step(mut o: OrthoDemo, dt: f32) {
+    if dt <= 0.0f32 { return }
+    o.time = o.time + dt
+
+    if o.combo > 0u32 {
+        o.combo_timer = o.combo_timer - dt
+        if o.combo_timer <= 0.0f32 {
+            o.combo = 0u32
+            o.combo_timer = 0.0f32
+        }
+    }
+
+    for i in 0u64..o.targets.len() {
+        if !o.targets[i].active { continue }
+        let r = o.targets[i].radius
+        let min_x = -o.arena_half_x + r
+        let max_x = o.arena_half_x - r
+        let min_y = o.arena_min_y + r
+        let max_y = o.arena_max_y - r
+
+        let nx = o.targets[i].x + o.targets[i].vx * dt
+        let ny = o.targets[i].y + o.targets[i].vy * dt
+        let vx = o.targets[i].vx
+        let vy = o.targets[i].vy
+
+        if nx < min_x {
+            nx = min_x
+            vx = vx.abs()
+        } else if nx > max_x {
+            nx = max_x
+            vx = -vx.abs()
+        }
+        if ny < min_y {
+            ny = min_y
+            vy = vy.abs()
+        } else if ny > max_y {
+            ny = max_y
+            vy = -vy.abs()
+        }
+
+        o.targets[i].x = nx
+        o.targets[i].y = ny
+        o.targets[i].vx = vx
+        o.targets[i].vy = vy
+        o.targets[i].spin = o.targets[i].spin + o.targets[i].spin_speed * dt
+        o.targets[i].tilt_phase = o.targets[i].tilt_phase + dt * 2.1f32
+
+        if o.targets[i].pulse < 1.0f32 {
+            let next_p = o.targets[i].pulse + dt * 4.5f32
+            o.targets[i].pulse = if next_p > 1.0f32 { 1.0f32 } else { next_p }
+        }
+    }
+
+    for i in 0u64..o.ripples.len() {
+        o.ripples[i].age = o.ripples[i].age + dt
+    }
+    o.ripples.retain({ r => r.age < r.lifetime })
+}
+
+pub fn OrthoDemo.build_scene(
+    o: OrthoDemo,
+    shake: game_core.ScreenShake,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4) {
+    insts.clear()
+
+    let center_y = (o.arena_min_y + o.arena_max_y) * 0.5f32
+    let half_y = (o.arena_max_y - o.arena_min_y) * 0.5f32
+    let pad = 0.25f32
+    let frame_hx = o.arena_half_x + pad
+    let frame_hy = half_y + pad
+
+    // 2D arena backplate at z = -2.2
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, center_y, -2.2f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [frame_hx, frame_hy, 0.12f32],
+        color_rgba: game_core.rgba_from_rgb(0x121826u32),
+        material: [0.90f32, 0.0f32, 0.0f32, 1.0f32],
+    })
+
+    // Subtle orthographic grid lines on the arena backdrop
+    let grid_rgb = 0x222d44u32
+    let grid_mat: [f32; 4] = [0.85f32, 0.0f32, 0.08f32, 1.0f32]
+    for gx in 0u32..5u32 {
+        let x = -2.4f32 + gx.to_f32() * 1.2f32
+        insts.push(game_render.Scene3DInstance {
+            pos: [x, center_y, -2.02f32],
+            shape: game_render.SHAPE_BOX,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [0.022f32, frame_hy - 0.08f32, 0.02f32],
+            color_rgba: game_core.rgba_from_rgb(grid_rgb),
+            material: grid_mat,
+        })
+    }
+    for gy in 0u32..7u32 {
+        let y = center_y - 3.6f32 + gy.to_f32() * 1.2f32
+        insts.push(game_render.Scene3DInstance {
+            pos: [0.0f32, y, -2.02f32],
+            shape: game_render.SHAPE_BOX,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [frame_hx - 0.08f32, 0.022f32, 0.02f32],
+            color_rgba: game_core.rgba_from_rgb(grid_rgb),
+            material: grid_mat,
+        })
+    }
+
+    // Glowing arena border rails (intensify on active combo streaks)
+    let rail_rgb = if o.combo >= 5u32 {
+        0xffc857u32
+    } else if o.combo >= 3u32 {
+        0x5fd4f0u32
+    } else {
+        0x3b4d70u32
+    }
+    let rail_emissive = if o.combo >= 3u32 { 0.42f32 } else { 0.14f32 }
+    let rail_mat: [f32; 4] = [0.35f32, 0.20f32, rail_emissive, 1.0f32]
+    let rail_t = 0.055f32
+
+    insts.push(game_render.Scene3DInstance {
+        pos: [-frame_hx, center_y, -1.85f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [rail_t, frame_hy + rail_t, 0.06f32],
+        color_rgba: game_core.rgba_from_rgb(rail_rgb),
+        material: rail_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [frame_hx, center_y, -1.85f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [rail_t, frame_hy + rail_t, 0.06f32],
+        color_rgba: game_core.rgba_from_rgb(rail_rgb),
+        material: rail_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, center_y + frame_hy, -1.85f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [frame_hx + rail_t, rail_t, 0.06f32],
+        color_rgba: game_core.rgba_from_rgb(rail_rgb),
+        material: rail_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, center_y - frame_hy, -1.85f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [frame_hx + rail_t, rail_t, 0.06f32],
+        color_rgba: game_core.rgba_from_rgb(rail_rgb),
+        material: rail_mat,
+    })
+
+    // Empty-tap expanding ripple rings
+    for i in 0u64..o.ripples.len() {
+        let rp = o.ripples[i]
+        let t = clamp_f32(rp.age / rp.lifetime, 0.0f32, 1.0f32)
+        let rad = 0.18f32 + t * 1.15f32
+        let dot_s = 0.09f32 * (1.0f32 - t * 0.85f32)
+        if dot_s > 0.012f32 {
+            for k in 0u32..8u32 {
+                let a = (k.to_f32() / 8.0f32) * ORTHO_TWO_PI + t * 0.9f32
+                let (sa, ca) = a.sin_cos()
+                insts.push(game_render.Scene3DInstance {
+                    pos: [rp.x + ca * rad, rp.y + sa * rad, -0.45f32],
+                    shape: game_render.SHAPE_SPHERE,
+                    quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    scale: [dot_s, dot_s, dot_s],
+                    color_rgba: game_core.rgba_from_rgb(rp.color_rgb),
+                    material: [0.2f32, 0.0f32, 0.75f32 * (1.0f32 - t), 1.0f32],
+                })
+            }
+        }
+    }
+
+    // Floating textured crates and spinning diamond bonus targets
+    for i in 0u64..o.targets.len() {
+        let t = o.targets[i]
+        if !t.active { continue }
+        let pop = 0.25f32 + 0.75f32 * t.pulse
+        let r = t.radius * pop
+
+        let layer_z = (i.to_f32() - 4.5f32) * 0.24f32
+        match t.kind {
+            .Crate => {
+                let wobble_x = (t.tilt_phase).sin() * 0.26f32
+                let wobble_y = (t.tilt_phase * 0.75f32).cos() * 0.26f32
+                let q = math.Quat.mul(
+                    math.Quat.from_rotation_z(t.spin),
+                    math.Quat.mul(
+                        math.Quat.from_rotation_y(wobble_y),
+                        math.Quat.from_rotation_x(wobble_x),
+                    ),
+                )
+                let base_shape = if shadows {
+                    game_render.SHAPE_BOX | game_render.FLAG_CAST_SHADOW
+                } else {
+                    game_render.SHAPE_BOX
+                }
+                insts.push(game_render.Scene3DInstance {
+                    pos: [t.x, t.y, layer_z],
+                    shape: game_render.shape_with_tex(base_shape, TEX_CRATE),
+                    quat: [q.x, q.y, q.z, q.w],
+                    scale: [r, r, r * 0.45f32],
+                    color_rgba: game_core.rgba_from_rgb(t.color_rgb),
+                    material: [0.54f32, 0.04f32, 0.06f32, 1.0f32],
+                })
+            }
+            .Diamond => {
+                let bob_z = (t.tilt_phase * 1.4f32).sin() * 0.22f32
+                let q = math.Quat.mul(
+                    math.Quat.from_rotation_z(bob_z),
+                    math.Quat.mul(
+                        math.Quat.from_rotation_y(t.spin * 1.5f32),
+                        math.Quat.from_rotation_x(0.24f32),
+                    ),
+                )
+                let d_shape = if shadows {
+                    MESH_DIAMOND | game_render.FLAG_CAST_SHADOW
+                } else {
+                    MESH_DIAMOND
+                }
+                insts.push(game_render.Scene3DInstance {
+                    pos: [t.x, t.y, layer_z + 1.6f32],
+                    shape: d_shape,
+                    quat: [q.x, q.y, q.z, q.w],
+                    scale: [r * 0.92f32, r * 1.24f32, r * 0.92f32],
+                    color_rgba: game_core.rgba_from_rgb(t.color_rgb),
+                    material: [0.16f32, 0.56f32, 0.30f32, 1.0f32],
+                })
+            }
+        }
+    }
+
+    let cam = o.cam
+    if shake.is_active() {
+        cam.center = math.Vec2.new(
+            cam.center.x + shake.offset.x * 0.9f32,
+            cam.center.y + shake.offset.y * 0.9f32,
+        )
+        cam.rotation = cam.rotation + shake.roll * 0.55f32
+    }
+
+    let vp = cam.build_view_proj(vp_w, vp_h, -12.0f32, 12.0f32)
+    let eye = math.Vec3.new(cam.center.x, cam.center.y, 14.0f32)
+    let scene_cam = make_camera(vp, eye, shadows, [0.007f32, 0.010f32, 0.020f32, 1.0f32])
+    (scene_cam, vp)
+}

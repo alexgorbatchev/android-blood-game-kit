@@ -17,6 +17,10 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `examples/pile3d_headless` | Deterministic headless Metal screenshot runner (`just screenshots`) writing PNG frames directly via `image.png_encode` without opening a window. |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |
 | `examples/pile3d_mac` | Thin macOS desktop runner for `pile3d`. |
+| `examples/showcase` | Unified multi-scene **Blood Kit Showcase** app (`Pile 3D`, `Tilt Roll`, `2D Ortho`, `Kit Lab`) exercising every kit subsystem interactively. |
+| `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 4 Showcase scenes into `.tmp/screenshots/`. |
+| `examples/showcase_android` | Thin Android entrypoint + `android.env` (`io.github.alexgorbatchev.bloodkitshowcase`) for `showcase`. |
+| `examples/showcase_mac` | Thin macOS desktop runner for `showcase` (number keys `1`–`4` switch scenes). |
 | `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` for Blood `0.0.25`). |
 
 ## Commands
@@ -24,7 +28,7 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 - `just setup` — fetch Blood package dependencies
 - `just check` — type- and ownership-check the full workspace
 - `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`, `game_hud`, `game_platform`)
-- `just screenshots` — render deterministic headless Metal 3D PNG frames (`pile_settled.png`, `pile_blast.png`) into `.tmp/screenshots/` without opening a window
+- `just screenshots [GAME]` — render deterministic headless Metal 3D PNG frames (`pile3d` or `showcase`) into `.tmp/screenshots/` without opening a window
 - `just shaders` — recompile GLSL 3D & shadow shaders into `pkg/game_android/android/host/shaders_scene3d_spv.h` via `glslc`
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk` (compiles `android-updater-kit` Java classes into `classes.dex` when `APP_MANIFEST_URL` is set)

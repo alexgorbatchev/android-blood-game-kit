@@ -1,0 +1,630 @@
+namespace showcase
+
+pub const PILE_FLOOR_HALF: f32 = 18.0f32
+pub const PILE_MAX_BODIES: u64 = 320u64
+
+@derive(Copy)
+pub struct PileBodyRec {
+    pub id: fletch_physics3d.Body3DId
+    pub shape: u32
+    pub textured: bool
+    pub scale: math.Vec3
+    pub color_slot: u32
+}
+
+/// Self-contained 3D Physics Sandbox state showcasing spheres, textured crates,
+/// capsules, custom cylinders, and faceted diamond crystals.
+pub struct PileDemo {
+    pub world: fletch_physics3d.PhysicsWorld3D
+    pub recs: Vec<PileBodyRec>
+    pub dice: game_core.Dice = game_core.Dice {}
+    pub spawn_seq: u32 = 1000u32
+    pub prev_contacts: u64 = 0u64
+    pub thud_cooldown: f32 = 0.0f32
+
+    pub orbit: game_core.Orbit = game_core.Orbit {}
+    pub zoom: f32 = 1.0f32
+
+    pub target_bodies: u32 = 80u32
+    pub gravity: f32 = 9.8f32
+    pub bounce: f32 = 0.25f32
+    pub sleeping: bool = true
+    pub tool: game_core.GameTool = .Grab
+    pub paint: game_core.PaintMode = .Palette
+
+    pub hold: game_core.HoldMode = .None
+    pub last_x: f32 = 0.0f32
+    pub last_y: f32 = 0.0f32
+    pub last_vp_w: f32 = 412.0f32
+    pub last_vp_h: f32 = 892.0f32
+    pub grab_id: fletch_physics3d.Body3DId = fletch_physics3d.Body3DId { id: 0u32, gen: 0u32 }
+    pub grab_dist: f32 = 10.0f32
+    pub prev_buttons: u32 = 0u32
+}
+
+pub fn PileDemo.new() -> PileDemo {
+    let world = fletch_physics3d.PhysicsWorld3D.new(
+        math.Vec3.new(0.0f32, -9.8f32, 0.0f32),
+        PILE_MAX_BODIES,
+        4096u64,
+    )
+    let recs: Vec<PileBodyRec> = Vec.with_capacity(PILE_MAX_BODIES)
+    let p = PileDemo {
+        world: move world,
+        recs: move recs,
+    }
+    p.reset()
+    p
+}
+
+priv fn pile_spawn_body(
+    mut world: fletch_physics3d.PhysicsWorld3D,
+    mut dice: game_core.Dice,
+    k: u32,
+    pos: math.Vec3,
+    bounce: f32,
+) -> PileBodyRec {
+    let step = (dice.unit() * 4.0f32).floor()
+    let size = 0.30f32 + step * 0.07f32
+    let kind = k % 5u32
+    let rot = math.Quat.mul(
+        math.Quat.from_rotation_x(dice.spread(3.0f32)),
+        math.Quat.from_rotation_z(dice.spread(3.0f32)),
+    )
+    if kind == 0u32 {
+        let def = fletch_physics3d.Body3DDef.sphere(pos, size, 1.0f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.6f32
+        let id = world.spawn(def)
+        return PileBodyRec {
+            id,
+            shape: game_render.SHAPE_SPHERE,
+            textured: false,
+            scale: math.Vec3.new(size, size, size),
+            color_slot: k,
+        }
+    }
+    if kind == 1u32 {
+        let textured = (k % 2u32) == 1u32
+        let he = if textured {
+            math.Vec3.new(size, size, size)
+        } else {
+            math.Vec3.new(size, size * 0.8f32, size * 0.9f32)
+        }
+        let def = fletch_physics3d.Body3DDef.box_dyn(pos, he, 1.2f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.65f32
+        let id = world.spawn(def)
+        return PileBodyRec {
+            id,
+            shape: game_render.SHAPE_BOX,
+            textured,
+            scale: he,
+            color_slot: k,
+        }
+    }
+    if kind == 2u32 {
+        let rad = size * 0.8f32
+        let hh = size * 0.7f32
+        let def = fletch_physics3d.Body3DDef.capsule(pos, rad, hh, 1.1f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.6f32
+        let id = world.spawn(def)
+        return PileBodyRec {
+            id,
+            shape: game_render.SHAPE_CAPSULE,
+            textured: false,
+            scale: math.Vec3.new(rad, hh, rad),
+            color_slot: k,
+        }
+    }
+    if kind == 3u32 {
+        let rad = size * 0.82f32
+        let hh = size * 0.72f32
+        let def = fletch_physics3d.Body3DDef.cylinder(pos, rad, hh, 1.15f32)
+        def.rot = rot
+        def.restitution = bounce
+        def.friction = 0.65f32
+        let id = world.spawn(def)
+        return PileBodyRec {
+            id,
+            shape: MESH_CYLINDER,
+            textured: false,
+            scale: math.Vec3.new(rad, hh, rad),
+            color_slot: k,
+        }
+    }
+    let he = math.Vec3.new(size * 0.72f32, size * 0.86f32, size * 0.72f32)
+    let def = fletch_physics3d.Body3DDef.box_dyn(pos, he, 1.05f32)
+    def.rot = rot
+    def.restitution = bounce
+    def.friction = 0.55f32
+    let id = world.spawn(def)
+    PileBodyRec {
+        id,
+        shape: MESH_DIAMOND,
+        textured: false,
+        scale: math.Vec3.new(size * 0.94f32, size * 1.04f32, size * 0.94f32),
+        color_slot: k,
+    }
+}
+
+priv fn pile_is_dynamic_rec(recs: [PileBodyRec], id: fletch_physics3d.Body3DId) -> bool {
+    for r in recs {
+        if r.id == id { return true }
+    }
+    false
+}
+
+pub fn PileDemo.reset(mut p: PileDemo) {
+    p.hold = .None
+    p.prev_contacts = 0u64
+    p.thud_cooldown = 0.0f32
+    p.world.clear()
+    p.recs.clear()
+    p.world.set_gravity(math.Vec3.new(0.0f32, -p.gravity, 0.0f32))
+    p.world.set_sleep_enabled(p.sleeping)
+    p.world.set_tgs_solver_enabled(true)
+
+    let floor_def = fletch_physics3d.Body3DDef.static_box(
+        math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        math.Vec3.new(PILE_FLOOR_HALF, 0.5f32, PILE_FLOOR_HALF),
+    )
+    floor_def.restitution = p.bounce
+    floor_def.friction = 0.75f32
+    let _ = p.world.spawn(floor_def)
+
+    p.dice.state = 0x9E37_79B9u32
+    let n = if p.target_bodies.to_u64() > PILE_MAX_BODIES - 16u64 {
+        (PILE_MAX_BODIES - 16u64).to_u32()
+    } else {
+        p.target_bodies
+    }
+    for k in 0u32..n {
+        let angle = k.to_f32() * 2.4f32
+        let radius = 0.6f32 + p.dice.unit() * 2.4f32
+        let px = angle.cos() * radius
+        let pz = angle.sin() * radius
+        let py = 2.0f32 + k.to_f32() * 0.16f32
+        let rec = pile_spawn_body(
+            mut p.world,
+            mut p.dice,
+            k,
+            math.Vec3.new(px, py, pz),
+            p.bounce,
+        )
+        p.recs.push(rec)
+    }
+    p.spawn_seq = n + 1u32
+}
+
+pub fn PileDemo.set_bodies(mut p: PileDemo, val: f32) -> bool {
+    let next = val.round().to_u32()
+    let clamped = if next < 20u32 { 20u32 } else if next > 200u32 { 200u32 } else { next }
+    if clamped == p.target_bodies { return false }
+    p.target_bodies = clamped
+    p.reset()
+    true
+}
+
+pub fn PileDemo.set_gravity(mut p: PileDemo, g: f32) {
+    let clamped = if g < 0.0f32 { 0.0f32 } else if g > 25.0f32 { 25.0f32 } else { g }
+    p.gravity = clamped
+    p.world.set_gravity(math.Vec3.new(0.0f32, -clamped, 0.0f32))
+    p.world.wake_all()
+}
+
+pub fn PileDemo.set_bounce(mut p: PileDemo, b: f32) -> bool {
+    let clamped = if b < 0.0f32 { 0.0f32 } else if b > 0.95f32 { 0.95f32 } else { b }
+    if (clamped - p.bounce).abs() <= 0.001f32 { return false }
+    p.bounce = clamped
+    p.reset()
+    true
+}
+
+pub fn PileDemo.set_sleeping(mut p: PileDemo, sleeping: bool) {
+    p.sleeping = sleeping
+    p.world.set_sleep_enabled(sleeping)
+    if !sleeping { p.world.wake_all() }
+}
+
+pub fn PileDemo.set_zoom(mut p: PileDemo, z: f32) {
+    p.zoom = game_core.clamp_zoom(z)
+}
+
+pub fn PileDemo.zoom_delta(mut p: PileDemo, factor: f32) {
+    p.zoom = game_core.clamp_zoom(p.zoom * factor)
+}
+
+priv fn pile_spawn_at_screen(
+    mut p: PileDemo,
+    sx: f32,
+    sy: f32,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+) {
+    if p.recs.len() >= PILE_MAX_BODIES - 4u64 { return }
+    let ray = game_core.screen_ray(p.orbit, p.zoom, vp_w, vp_h, sx, sy)
+    let hit = p.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let pt = if hit.hit {
+        hit.point.add(math.Vec3.new(0.0f32, 1.4f32, 0.0f32))
+    } else {
+        match game_core.ray_plane_y(ray, 3.0f32) {
+            .Some(pos) => pos
+            .None => math.Vec3.new(0.0f32, 5.0f32, 0.0f32)
+        }
+    }
+    let rec = pile_spawn_body(mut p.world, mut p.dice, p.spawn_seq, pt, p.bounce)
+    p.spawn_seq += 1u32
+    p.recs.push(rec)
+    particles.emit_burst(pt, 6u32, 3.8f32, 0x5fd4f0u32, 0.10f32, 0.42f32, mut p.dice)
+    mixer.trigger_pop(0.85f32 + (p.spawn_seq % 5u32).to_f32() * 0.12f32)
+}
+
+pub fn PileDemo.drop_ten(
+    mut p: PileDemo,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+) {
+    p.world.wake_all()
+    if chime is .Some(cid) {
+        mixer.trigger_clip(cid, 0.65f32, 1.15f32, 0.0f32)
+    } else {
+        mixer.trigger_pop(1.05f32)
+    }
+    particles.emit_burst(
+        math.Vec3.new(0.0f32, 7.5f32, 0.0f32),
+        14u32,
+        5.0f32,
+        0x4fd1a5u32,
+        0.12f32,
+        0.55f32,
+        mut p.dice,
+    )
+    callouts.spawn(math.Vec3.new(0.0f32, 7.2f32, 0.0f32), "+10", 0x4fd1a5u32, 0.85f32)
+    for i in 0u32..10u32 {
+        if p.recs.len() >= PILE_MAX_BODIES - 4u64 { break }
+        let px = p.dice.spread(2.2f32)
+        let pz = p.dice.spread(2.2f32)
+        let py = 6.5f32 + i.to_f32() * 0.45f32
+        let rec = pile_spawn_body(
+            mut p.world,
+            mut p.dice,
+            p.spawn_seq,
+            math.Vec3.new(px, py, pz),
+            p.bounce,
+        )
+        p.spawn_seq += 1u32
+        p.recs.push(rec)
+    }
+}
+
+pub fn PileDemo.blast_world(
+    mut p: PileDemo,
+    center: math.Vec3,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) {
+    let radius = 9.0f32
+    mixer.trigger_blast(0.95f32)
+    particles.emit_burst(center, 28u32, 9.5f32, 0xffa94du32, 0.16f32, 0.65f32, mut p.dice)
+    shake.add_trauma(0.65f32)
+    callouts.spawn(
+        center.add(math.Vec3.new(0.0f32, 0.8f32, 0.0f32)),
+        "BLAST!",
+        0xff7a6bu32,
+        0.90f32,
+    )
+    p.world.wake_all()
+    for r in p.recs {
+        if p.world.position(r.id) is .Some(pos) {
+            let delta = pos.sub(center)
+            let dist = delta.length()
+            if dist < radius {
+                let falloff = 1.0f32 - (dist / radius)
+                let dir = if dist > 0.05f32 { delta.scale(1.0f32 / dist) } else { math.Vec3.Y }
+                let imp = dir
+                    .scale(16.0f32 * falloff)
+                    .add(math.Vec3.new(0.0f32, 9.5f32 * falloff, 0.0f32))
+                p.world.apply_impulse(r.id, imp)
+            }
+        }
+    }
+}
+
+pub fn PileDemo.blast_at_screen(
+    mut p: PileDemo,
+    sx: f32,
+    sy: f32,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) {
+    let ray = game_core.screen_ray(p.orbit, p.zoom, vp_w, vp_h, sx, sy)
+    let hit = p.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+    let center = if hit.hit {
+        hit.point
+    } else {
+        match game_core.ray_plane_y(ray, 0.5f32) {
+            .Some(pos) => pos
+            .None => math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        }
+    }
+    p.blast_world(center, mut mixer, mut particles, mut callouts, mut shake)
+}
+
+/// Handles pointer-down interaction and returns a haptic hint:
+/// `0 = none`, `1 = tap`, `2 = light`, `3 = heavy`.
+pub fn PileDemo.ptr_down(
+    mut p: PileDemo,
+    x: f32,
+    y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) -> u32 {
+    p.last_x = x
+    p.last_y = y
+    p.last_vp_w = vp_w
+    p.last_vp_h = vp_h
+    match p.tool {
+        .Grab => {
+            let ray = game_core.screen_ray(p.orbit, p.zoom, vp_w, vp_h, x, y)
+            let hit = p.world.raycast(ray.origin, ray.dir, 80.0f32, 0xFFFF_FFFFu32)
+            if hit.hit && pile_is_dynamic_rec(p.recs.view_of(), hit.body) {
+                p.hold = .Body
+                p.grab_id = hit.body
+                p.grab_dist = hit.distance
+                p.world.wake_body(hit.body)
+                1u32
+            } else {
+                p.hold = .Orbit
+                0u32
+            }
+        }
+        .Spawn => {
+            pile_spawn_at_screen(mut p, x, y, vp_w, vp_h, mut mixer, mut particles)
+            p.hold = .Pour
+            2u32
+        }
+        .Blast => {
+            p.blast_at_screen(x, y, vp_w, vp_h, mut mixer, mut particles, mut callouts, mut shake)
+            p.hold = .Orbit
+            3u32
+        }
+    }
+}
+
+pub fn PileDemo.ptr_move(
+    mut p: PileDemo,
+    x: f32,
+    y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+) {
+    p.last_vp_w = vp_w
+    p.last_vp_h = vp_h
+    let dx = x - p.last_x
+    let dy = y - p.last_y
+    match p.hold {
+        .Orbit => {
+            p.orbit.turn(dx, dy)
+            p.last_x = x
+            p.last_y = y
+        }
+        .Body => {
+            p.last_x = x
+            p.last_y = y
+        }
+        .Pour => {
+            if dx * dx + dy * dy > 625.0f32 {
+                pile_spawn_at_screen(mut p, x, y, vp_w, vp_h, mut mixer, mut particles)
+                p.last_x = x
+                p.last_y = y
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn PileDemo.ptr_up(mut p: PileDemo) {
+    p.hold = .None
+}
+
+/// Applies two-finger pan/pinch and gamepad analog/button input; returns a haptic hint.
+pub fn PileDemo.apply_host_input(
+    mut p: PileDemo,
+    inp: game_render.HostInput,
+    vp_w: f32,
+    vp_h: f32,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) -> u32 {
+    p.last_vp_w = vp_w
+    p.last_vp_h = vp_h
+    if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
+        p.orbit.pan(inp.pan_x, inp.pan_y, p.zoom)
+    }
+    if (inp.pinch_scale - 1.0f32).abs() > 0.001f32 {
+        p.zoom = game_core.clamp_zoom(p.zoom * inp.pinch_scale)
+    }
+    if inp.left_x.abs() > 0.01f32 || inp.left_y.abs() > 0.01f32 {
+        p.orbit.pan(-inp.left_x * 6.0f32, -inp.left_y * 6.0f32, p.zoom)
+    }
+    if inp.right_x.abs() > 0.01f32 || inp.right_y.abs() > 0.01f32 {
+        p.orbit.turn(inp.right_x * 4.5f32, inp.right_y * 4.5f32)
+    }
+    if inp.r_trigger > 0.05f32 {
+        p.zoom = game_core.clamp_zoom(p.zoom * (1.0f32 + inp.r_trigger * 0.025f32))
+    }
+    if inp.l_trigger > 0.05f32 {
+        p.zoom = game_core.clamp_zoom(p.zoom * (1.0f32 - inp.l_trigger * 0.025f32))
+    }
+    let rising = inp.buttons & (~p.prev_buttons)
+    p.prev_buttons = inp.buttons
+    let haptic: u32 = 0u32
+    if (rising & game_render.BTN_X) != 0u32 {
+        p.reset()
+        haptic = 2u32
+    }
+    if (rising & game_render.BTN_B) != 0u32 {
+        p.blast_at_screen(
+            vp_w * 0.5f32,
+            vp_h * 0.55f32,
+            vp_w,
+            vp_h,
+            mut mixer,
+            mut particles,
+            mut callouts,
+            mut shake,
+        )
+        haptic = 3u32
+    }
+    if (rising & game_render.BTN_A) != 0u32 {
+        p.drop_ten(mut mixer, chime, mut particles, mut callouts)
+        if haptic == 0u32 { haptic = 2u32 }
+    }
+    haptic
+}
+
+pub fn PileDemo.step(mut p: PileDemo, dt: f32, mut mixer: game_audio.SfxMixer) {
+    if dt <= 0.0f32 { return }
+    if p.hold is .Body && p.world.is_alive(p.grab_id) {
+        let ray = game_core.screen_ray(p.orbit, p.zoom, p.last_vp_w, p.last_vp_h, p.last_x, p.last_y)
+        let target = ray.origin.add(ray.dir.scale(p.grab_dist))
+        let ty = if target.y < 0.45f32 { 0.45f32 } else { target.y }
+        if p.world.position(p.grab_id) is .Some(pos) {
+            let err = math.Vec3.new(target.x, ty, target.z).sub(pos)
+            p.world.wake_body(p.grab_id)
+            p.world.set_velocity(p.grab_id, err.scale(14.0f32))
+        }
+    }
+    let _ = p.world.step(dt, 4u32)
+    if p.thud_cooldown > 0.0f32 {
+        p.thud_cooldown = p.thud_cooldown - dt
+    }
+    let cc = p.world.contact_count()
+    if cc > p.prev_contacts + 3u64 && p.thud_cooldown <= 0.0f32 {
+        let delta = (cc - p.prev_contacts).to_f32()
+        let intensity = if delta > 18.0f32 { 0.85f32 } else { 0.22f32 + delta * 0.035f32 }
+        let pitch = 0.8f32 + p.dice.unit() * 0.45f32
+        mixer.trigger_thud(intensity, pitch, p.dice.spread(0.35f32))
+        p.thud_cooldown = 0.065f32
+    }
+    p.prev_contacts = cc
+}
+
+pub fn PileDemo.build_scene(
+    p: PileDemo,
+    shake: game_core.ScreenShake,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4) {
+    insts.clear()
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -0.5f32, 0.0f32],
+        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [PILE_FLOOR_HALF, 0.5f32, PILE_FLOOR_HALF],
+        color_rgba: game_core.rgba_from_rgb(0x3a4455u32),
+        material: [0.85f32, 0.0f32, 0.0f32, 1.0f32],
+    })
+
+    for rec in p.recs {
+        if p.world.position(rec.id) is .Some(pos) {
+            if p.world.rotation(rec.id) is .Some(rot) {
+                let rgb = match p.paint {
+                    .Palette => {
+                        if rec.textured {
+                            0xffffffu32
+                        } else {
+                            game_core.palette_rgb(rec.color_slot)
+                        }
+                    }
+                    .Speed => {
+                        let spd = match p.world.velocity(rec.id) {
+                            .Some(v) => v.length()
+                            .None => 0.0f32
+                        }
+                        game_core.heat_rgb(spd)
+                    }
+                    .Sleep => {
+                        if p.world.is_body_sleeping(rec.id) { 0x5b6475u32 } else { 0xffb454u32 }
+                    }
+                }
+                let shape_flags = if rec.textured {
+                    game_render.shape_with_tex(
+                        game_render.SHAPE_BOX | game_render.FLAG_CAST_SHADOW,
+                        TEX_CRATE,
+                    )
+                } else {
+                    rec.shape | game_render.FLAG_CAST_SHADOW
+                }
+                let mat = if rec.textured {
+                    [0.62f32, 0.02f32, 0.0f32, 1.0f32]
+                } else if rec.shape == MESH_CYLINDER {
+                    [0.28f32, 0.25f32, 0.0f32, 1.0f32]
+                } else if rec.shape == MESH_DIAMOND {
+                    [0.16f32, 0.40f32, 0.16f32, 1.0f32]
+                } else {
+                    game_render.default_material()
+                }
+                insts.push(game_render.Scene3DInstance {
+                    pos: [pos.x, pos.y, pos.z],
+                    shape: shape_flags,
+                    quat: [rot.x, rot.y, rot.z, rot.w],
+                    scale: [rec.scale.x, rec.scale.y, rec.scale.z],
+                    color_rgba: game_core.rgba_from_rgb(rgb),
+                    material: mat,
+                })
+            }
+        }
+    }
+
+    let shifted = p.orbit
+    if shake.is_active() {
+        shifted.focus = shifted.focus.add(shake.offset)
+    }
+    let (vp, eye) = game_core.build_view_proj(shifted, p.zoom, vp_w, vp_h, 0.2f32, 160.0f32)
+    let cam = make_camera(vp, eye, shadows, [0.00518f32, 0.00749f32, 0.01161f32, 1.0f32])
+    (cam, vp)
+}
+
+/// Returns `(bodies, awake, contacts, joints, islands)`.
+pub fn PileDemo.body_stats(p: PileDemo) -> (u32, u32, u64, u64, u32) {
+    let awake: u32 = 0u32
+    for rec in p.recs {
+        if !p.world.is_body_sleeping(rec.id) {
+            awake += 1u32
+        }
+    }
+    (
+        p.recs.len().to_u32(),
+        awake,
+        p.world.contact_count(),
+        p.world.joint_count(),
+        p.world.island_count(),
+    )
+}

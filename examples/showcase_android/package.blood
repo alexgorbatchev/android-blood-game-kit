@@ -1,0 +1,34 @@
+Package {
+    name: "showcase_android"
+    version: "0.1.0"
+    entry: "showcase_android.main"
+    deps: [
+        Dep { name: "showcase" },
+        Dep { name: "game_android", allow_ffi: true },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
+        Dep { name: "game_hud" },
+        Dep { name: "game_platform", allow_ffi: true },
+        Dep {
+            name: "android_updater_kit"
+            source: .Git { url: "https://github.com/alexgorbatchev/android-updater-kit.git", rev: "ba36ad4c54475590bd9fdc39a8fb9a1c277e0681", path: "blood" }
+            allow_ffi: true
+        },
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_android_open",
+            "blood_android_close",
+            "blood_android_event",
+            "blood_android_snapshot",
+        ]
+    }
+}

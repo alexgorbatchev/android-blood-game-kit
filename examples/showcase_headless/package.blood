@@ -1,0 +1,15 @@
+Package {
+    name: "showcase_headless"
+    version: "0.1.0"
+    entry: "showcase_headless.main"
+    deps: [
+        Dep { name: "showcase" },
+        Dep { name: "game_mac", allow_ffi: true },
+        Dep { name: "game_render", allow_ffi: true },
+        Dep { name: "game_audio", allow_ffi: true },
+        Dep { name: "game_hud" },
+        Dep { name: "game_platform", allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "math", source: .Blood },
+    ]
+}

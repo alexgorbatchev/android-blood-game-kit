@@ -14,8 +14,11 @@ check:
 test:
     blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/ pkg/game_hud/ pkg/game_platform/
 
-screenshots:
-    blood run pile3d_headless.main --release
+screenshots game="pile3d":
+    blood run {{game}}_headless.main --release
+
+screenshots-showcase:
+    blood run showcase_headless.main --release
 
 shaders:
     bash scripts/compile-shaders.sh

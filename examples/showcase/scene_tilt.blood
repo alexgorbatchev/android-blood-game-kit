@@ -1,0 +1,629 @@
+namespace showcase
+
+pub const TILT_ARENA_HALF: f32 = 10.0f32
+pub const TILT_BALL_RADIUS: f32 = 0.65f32
+pub const TILT_GEM_COUNT: u64 = 6u64
+pub const TILT_RUN_SECS: f32 = 30.0f32
+
+const TILT_GEM_RADIUS: f32 = 0.60f32
+const TILT_PILLAR_POS: f32 = 5.2f32
+const TILT_PILLAR_RADIUS: f32 = 0.72f32
+const TILT_PILLAR_HALF_H: f32 = 0.80f32
+
+@derive(Copy)
+pub struct TiltGem {
+    pub x: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub spin: f32 = 0.0f32
+    pub phase: f32 = 0.0f32
+    pub color_rgb: u32 = 0xffc857u32
+}
+
+/// Self-contained Tilt Roll + Chase Camera arcade mini-game showcasing
+/// `FollowCamera`, live accelerometer tilt with touch-drag and gamepad fallbacks,
+/// trail particles, floating `MESH_DIAMOND` collectibles, and `ScreenFlow`.
+pub struct TiltDemo {
+    pub flow: game_hud.ScreenFlow = game_hud.ScreenFlow { current: .Title }
+    pub cam: game_core.FollowCamera
+    pub dice: game_core.Dice = game_core.Dice { state: 0x51A7_C3E1u32 }
+    pub gems: Vec<TiltGem>
+
+    pub ball_pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.65f32, z: 0.0f32 }
+    pub ball_vel: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub ball_rot: math.Quat = math.Quat.IDENTITY
+
+    pub time_left: f32 = 30.0f32
+    pub score: i64 = 0i64
+    pub run_start_best: i64 = 0i64
+    pub gems_collected: u32 = 0u32
+    pub best_dirty: bool = false
+    pub anim_time: f32 = 0.0f32
+    pub trail_accum: f32 = 0.0f32
+    pub wall_cooldown: f32 = 0.0f32
+    pub run_seq: u32 = 1u32
+
+    pub drag_active: bool = false
+    pub drag_anchor_x: f32 = 0.0f32
+    pub drag_anchor_y: f32 = 0.0f32
+    pub drag_steer_x: f32 = 0.0f32
+    pub drag_steer_z: f32 = 0.0f32
+    pub last_steer_x: f32 = 0.0f32
+    pub last_steer_z: f32 = 0.0f32
+    pub tilt_calibrated: bool = false
+    pub tilt_cal_x: f32 = 0.0f32
+    pub tilt_cal_y: f32 = 0.0f32
+}
+
+priv fn tilt_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tilt_deadzone(v: f32, dz: f32) -> f32 {
+    if v.abs() < dz { 0.0f32 } else { v }
+}
+
+priv fn tilt_gem_color(idx: u32) -> u32 {
+    match idx % 6u32 {
+        0u32 => 0xffd166u32
+        1u32 => 0x4fd1a5u32
+        2u32 => 0x5fd4f0u32
+        3u32 => 0xff7a6bu32
+        4u32 => 0xb98cffu32
+        _ => 0xffa94du32
+    }
+}
+
+priv fn tilt_near_pillar(x: f32, z: f32, min_dist: f32) -> bool {
+    let md2 = min_dist * min_dist
+    let dxp = x - TILT_PILLAR_POS
+    let dxn = x + TILT_PILLAR_POS
+    let dzp = z - TILT_PILLAR_POS
+    let dzn = z + TILT_PILLAR_POS
+    if dxp * dxp + dzp * dzp < md2 { return true }
+    if dxp * dxp + dzn * dzn < md2 { return true }
+    if dxn * dxn + dzp * dzp < md2 { return true }
+    if dxn * dxn + dzn * dzn < md2 { return true }
+    false
+}
+
+priv fn tilt_pick_gem_pos(
+    mut dice: game_core.Dice,
+    avoid_ball: math.Vec3,
+    gems: [TiltGem],
+    skip_idx: u64,
+) -> (f32, f32) {
+    let best_x = 0.0f32
+    let best_z = -4.0f32
+    for _ in 0u32..28u32 {
+        let cx = dice.spread(TILT_ARENA_HALF - 1.8f32)
+        let cz = dice.spread(TILT_ARENA_HALF - 1.8f32)
+        best_x = cx
+        best_z = cz
+        let bx = cx - avoid_ball.x
+        let bz = cz - avoid_ball.z
+        if bx * bx + bz * bz < 6.25f32 { continue }
+        if tilt_near_pillar(cx, cz, TILT_PILLAR_RADIUS + 1.15f32) { continue }
+        let too_close = false
+        for j in 0u64..gems.len() {
+            if j == skip_idx { continue }
+            let gx = cx - gems[j].x
+            let gz = cz - gems[j].z
+            if gx * gx + gz * gz < 5.76f32 {
+                too_close = true
+                break
+            }
+        }
+        if !too_close {
+            return (cx, cz)
+        }
+    }
+    (best_x, best_z)
+}
+
+priv fn tilt_populate_gems(mut t: TiltDemo) {
+    t.gems.clear()
+    for i in 0u64..TILT_GEM_COUNT {
+        let (gx, gz) = tilt_pick_gem_pos(mut t.dice, t.ball_pos, t.gems.view_of(), TILT_GEM_COUNT)
+        t.gems.push(TiltGem {
+            x: gx,
+            z: gz,
+            spin: i.to_f32() * 1.05f32,
+            phase: i.to_f32() * 1.1f32,
+            color_rgb: tilt_gem_color(i.to_u32()),
+        })
+    }
+}
+
+priv fn tilt_resolve_pillar(
+    mut pos: math.Vec3,
+    mut vel: math.Vec3,
+    px: f32,
+    pz: f32,
+) -> f32 {
+    let dx = pos.x - px
+    let dz = pos.z - pz
+    let min_d = TILT_BALL_RADIUS + TILT_PILLAR_RADIUS
+    let d2 = dx * dx + dz * dz
+    if d2 >= min_d * min_d { return 0.0f32 }
+    let d = if d2 > 1e-6f32 { d2.pow(0.5f32) } else { 0.001f32 }
+    let nx = dx / d
+    let nz = dz / d
+    pos.x = px + nx * min_d
+    pos.z = pz + nz * min_d
+    let vn = vel.x * nx + vel.z * nz
+    if vn < 0.0f32 {
+        let bounce = 1.82f32 * vn
+        vel.x = vel.x - bounce * nx
+        vel.z = vel.z - bounce * nz
+        return -vn
+    }
+    0.0f32
+}
+
+pub fn TiltDemo.new(best_score: i64) -> TiltDemo {
+    let cam = game_core.FollowCamera.new(
+        math.Vec3.new(0.0f32, 9.5f32, 11.5f32),
+        0.40f32,
+        7.5f32,
+    )
+    cam.look_offset = math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let flow = game_hud.ScreenFlow {
+        current: .Title,
+        level: 0u32,
+        score: 0i64,
+        best_score,
+    }
+    let gems: Vec<TiltGem> = Vec.with_capacity(TILT_GEM_COUNT)
+    let t = TiltDemo {
+        flow,
+        cam: move cam,
+        gems: move gems,
+        run_start_best: best_score,
+    }
+    tilt_populate_gems(mut t)
+    t.cam.snap(t.ball_pos)
+    t
+}
+
+pub fn TiltDemo.start_run(mut t: TiltDemo) {
+    t.run_seq += 1u32
+    t.dice = game_core.Dice.seeded(0x51A7_C3E1u32 ^ ((t.run_seq & 0xFFFFu32) * 0x9E37u32))
+    t.ball_pos = math.Vec3.new(0.0f32, TILT_BALL_RADIUS, 0.0f32)
+    t.ball_vel = math.Vec3.ZERO
+    t.ball_rot = math.Quat.IDENTITY
+    t.time_left = TILT_RUN_SECS
+    t.score = 0i64
+    t.run_start_best = t.flow.best_score
+    t.gems_collected = 0u32
+    t.trail_accum = 0.0f32
+    t.wall_cooldown = 0.0f32
+    t.drag_active = false
+    t.drag_steer_x = 0.0f32
+    t.drag_steer_z = 0.0f32
+    t.last_steer_x = 0.0f32
+    t.last_steer_z = 0.0f32
+    t.tilt_calibrated = false
+    t.tilt_cal_x = 0.0f32
+    t.tilt_cal_y = 0.0f32
+    t.flow.start_play(0u32)
+    tilt_populate_gems(mut t)
+    t.cam.snap(t.ball_pos)
+}
+
+pub fn TiltDemo.reset_to_title(mut t: TiltDemo) {
+    t.ball_pos = math.Vec3.new(0.0f32, TILT_BALL_RADIUS, 0.0f32)
+    t.ball_vel = math.Vec3.ZERO
+    t.ball_rot = math.Quat.IDENTITY
+    t.time_left = TILT_RUN_SECS
+    t.drag_active = false
+    t.drag_steer_x = 0.0f32
+    t.drag_steer_z = 0.0f32
+    t.last_steer_x = 0.0f32
+    t.last_steer_z = 0.0f32
+    t.flow.go_title()
+    t.cam.snap(t.ball_pos)
+}
+
+pub fn TiltDemo.set_drag(
+    mut t: TiltDemo,
+    active: bool,
+    sx: f32,
+    sy: f32,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    if !active {
+        t.drag_active = false
+        t.drag_steer_x = 0.0f32
+        t.drag_steer_z = 0.0f32
+        return
+    }
+    if !t.drag_active {
+        t.drag_active = true
+        t.drag_anchor_x = sx
+        t.drag_anchor_y = sy
+        t.drag_steer_x = 0.0f32
+        t.drag_steer_z = 0.0f32
+        return
+    }
+    let min_dim = if vp_w < vp_h { vp_w } else { vp_h }
+    let radius = tilt_clamp(min_dim * 0.16f32, 48.0f32, 120.0f32)
+    let raw_x = (sx - t.drag_anchor_x) / radius
+    let raw_z = (sy - t.drag_anchor_y) / radius
+    let mag2 = raw_x * raw_x + raw_z * raw_z
+    if mag2 > 1.0f32 {
+        let inv = 1.0f32 / mag2.pow(0.5f32)
+        t.drag_steer_x = raw_x * inv
+        t.drag_steer_z = raw_z * inv
+    } else {
+        t.drag_steer_x = raw_x
+        t.drag_steer_z = raw_z
+    }
+}
+
+/// Steps the Tilt Roll mini-game and returns a haptic hint:
+/// `0 = none`, `2 = light`, `4 = success`, `5 = error`.
+/// Sets `t.best_dirty = true` whenever a new best score is reached.
+pub fn TiltDemo.step(
+    mut t: TiltDemo,
+    dt: f32,
+    sensors: game_platform.SensorState,
+    stick_x: f32,
+    stick_y: f32,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) -> u32 {
+    if dt <= 0.0f32 { return 0u32 }
+    if t.flow.current is .Paused { return 0u32 }
+
+    t.anim_time = t.anim_time + dt
+    for i in 0u64..t.gems.len() {
+        t.gems[i].spin = t.gems[i].spin + dt * 2.4f32
+    }
+
+    if !(t.flow.current is .Playing) {
+        t.cam.step(t.ball_pos, math.Vec3.ZERO, dt)
+        return 0u32
+    }
+
+    let haptic: u32 = 0u32
+
+    // Countdown timer
+    t.time_left = t.time_left - dt
+    if t.time_left <= 0.0f32 {
+        t.time_left = 0.0f32
+        t.flow.finish_run(t.score)
+        t.drag_active = false
+        t.drag_steer_x = 0.0f32
+        t.drag_steer_z = 0.0f32
+        t.last_steer_x = 0.0f32
+        t.last_steer_z = 0.0f32
+        if t.score > t.run_start_best {
+            t.best_dirty = true
+            if chime is .Some(cid) {
+                mixer.trigger_clip(cid, 0.85f32, 1.25f32, 0.0f32)
+            } else {
+                mixer.trigger_pop(1.45f32)
+            }
+            particles.emit_burst(
+                t.ball_pos.add(math.Vec3.new(0.0f32, 0.8f32, 0.0f32)),
+                24u32,
+                7.5f32,
+                0x4fd1a5u32,
+                0.14f32,
+                0.70f32,
+                mut t.dice,
+            )
+            callouts.spawn(
+                t.ball_pos.add(math.Vec3.new(0.0f32, 1.1f32, 0.0f32)),
+                "NEW BEST!",
+                0x4fd1a5u32,
+                1.20f32,
+            )
+            return 4u32
+        }
+        mixer.trigger_thud(0.65f32, 0.72f32, 0.0f32)
+        callouts.spawn(
+            t.ball_pos.add(math.Vec3.new(0.0f32, 1.1f32, 0.0f32)),
+            "TIME UP!",
+            0xff7a6bu32,
+            1.00f32,
+        )
+        return if t.score > 0i64 { 4u32 } else { 5u32 }
+    }
+
+    // Combine calibrated accelerometer tilt, gamepad left stick, and touch-drag steering.
+    let (raw_tx, raw_ty) = game_platform.tilt_xy(sensors)
+    if sensors.has_accel != 0u32 && !t.tilt_calibrated {
+        t.tilt_calibrated = true
+        t.tilt_cal_x = raw_tx
+        t.tilt_cal_y = raw_ty
+    }
+    let tx = if t.tilt_calibrated { raw_tx - t.tilt_cal_x } else { raw_tx }
+    let ty = if t.tilt_calibrated { raw_ty - t.tilt_cal_y } else { raw_ty }
+    let tilt_sx = tilt_deadzone(-tx, 0.06f32) * 1.85f32
+    let tilt_sz = tilt_deadzone(ty, 0.06f32) * 1.85f32
+    let pad_sx = tilt_deadzone(stick_x, 0.08f32)
+    let pad_sz = tilt_deadzone(stick_y, 0.08f32)
+    let drag_sx = if t.drag_active { t.drag_steer_x } else { 0.0f32 }
+    let drag_sz = if t.drag_active { t.drag_steer_z } else { 0.0f32 }
+
+    let sx = tilt_sx + pad_sx + drag_sx
+    let sz = tilt_sz + pad_sz + drag_sz
+    let smag2 = sx * sx + sz * sz
+    if smag2 > 1.0f32 {
+        let inv = 1.0f32 / smag2.pow(0.5f32)
+        sx = sx * inv
+        sz = sz * inv
+    }
+    t.last_steer_x = sx
+    t.last_steer_z = sz
+
+    // Integrate rolling ball velocity and position.
+    let accel = 28.0f32
+    let vx = t.ball_vel.x + sx * accel * dt
+    let vz = t.ball_vel.z + sz * accel * dt
+    let damp = (-2.35f32 * dt).exp()
+    vx = vx * damp
+    vz = vz * damp
+    let max_speed = 14.5f32
+    let spd2 = vx * vx + vz * vz
+    if spd2 > max_speed * max_speed {
+        let scale = max_speed / spd2.pow(0.5f32)
+        vx = vx * scale
+        vz = vz * scale
+    }
+    t.ball_vel = math.Vec3.new(vx, 0.0f32, vz)
+    let disp = math.Vec3.new(vx * dt, 0.0f32, vz * dt)
+    t.ball_pos = math.Vec3.new(t.ball_pos.x + disp.x, TILT_BALL_RADIUS, t.ball_pos.z + disp.z)
+
+    // True no-slip rolling quaternion integration.
+    let dist = disp.length()
+    if dist > 1e-5f32 {
+        let axis = math.Vec3.Y.cross(disp).normalize_or_zero()
+        if axis.length_sq() > 1e-6f32 {
+            let dq = math.Quat.from_axis_angle(axis, dist / TILT_BALL_RADIUS)
+            t.ball_rot = math.Quat.mul(dq, t.ball_rot).normalize_or_identity()
+        }
+    }
+
+    // Perimeter wall collisions (±10 m) and corner bumper pillars.
+    let impact = 0.0f32
+    let limit = TILT_ARENA_HALF - TILT_BALL_RADIUS
+    if t.ball_pos.x > limit {
+        t.ball_pos.x = limit
+        if t.ball_vel.x > 0.0f32 {
+            if t.ball_vel.x > impact { impact = t.ball_vel.x }
+            t.ball_vel.x = -t.ball_vel.x * 0.65f32
+        }
+    } else if t.ball_pos.x < -limit {
+        t.ball_pos.x = -limit
+        if t.ball_vel.x < 0.0f32 {
+            let mag = -t.ball_vel.x
+            if mag > impact { impact = mag }
+            t.ball_vel.x = -t.ball_vel.x * 0.65f32
+        }
+    }
+    if t.ball_pos.z > limit {
+        t.ball_pos.z = limit
+        if t.ball_vel.z > 0.0f32 {
+            if t.ball_vel.z > impact { impact = t.ball_vel.z }
+            t.ball_vel.z = -t.ball_vel.z * 0.65f32
+        }
+    } else if t.ball_pos.z < -limit {
+        t.ball_pos.z = -limit
+        if t.ball_vel.z < 0.0f32 {
+            let mag = -t.ball_vel.z
+            if mag > impact { impact = mag }
+            t.ball_vel.z = -t.ball_vel.z * 0.65f32
+        }
+    }
+
+    let p1 = tilt_resolve_pillar(mut t.ball_pos, mut t.ball_vel, TILT_PILLAR_POS, TILT_PILLAR_POS)
+    let p2 = tilt_resolve_pillar(mut t.ball_pos, mut t.ball_vel, TILT_PILLAR_POS, -TILT_PILLAR_POS)
+    let p3 = tilt_resolve_pillar(mut t.ball_pos, mut t.ball_vel, -TILT_PILLAR_POS, TILT_PILLAR_POS)
+    let p4 = tilt_resolve_pillar(mut t.ball_pos, mut t.ball_vel, -TILT_PILLAR_POS, -TILT_PILLAR_POS)
+    if p1 > impact { impact = p1 }
+    if p2 > impact { impact = p2 }
+    if p3 > impact { impact = p3 }
+    if p4 > impact { impact = p4 }
+
+    if t.wall_cooldown > 0.0f32 {
+        t.wall_cooldown = t.wall_cooldown - dt
+    }
+    if impact > 2.2f32 && t.wall_cooldown <= 0.0f32 {
+        t.wall_cooldown = 0.09f32
+        let intensity = tilt_clamp(impact / 12.0f32, 0.22f32, 0.85f32)
+        let pan = tilt_clamp(t.ball_pos.x / TILT_ARENA_HALF, -0.7f32, 0.7f32)
+        mixer.trigger_thud(intensity, 0.88f32 + t.dice.unit() * 0.35f32, pan)
+        shake.add_trauma(intensity * 0.26f32)
+        particles.emit_burst(t.ball_pos, 6u32, 4.2f32, 0xffc857u32, 0.08f32, 0.28f32, mut t.dice)
+        if impact > 5.5f32 { haptic = 2u32 }
+    }
+
+    // Continuous trail particles behind the rolling ball.
+    let cur_speed = t.ball_vel.length()
+    t.trail_accum = t.trail_accum + dt
+    if cur_speed > 0.9f32 && t.trail_accum >= 0.025f32 {
+        t.trail_accum = 0.0f32
+        let dir = t.ball_vel.scale(1.0f32 / cur_speed)
+        let trail_pos = math.Vec3.new(
+            t.ball_pos.x - dir.x * TILT_BALL_RADIUS * 0.65f32,
+            0.22f32,
+            t.ball_pos.z - dir.z * TILT_BALL_RADIUS * 0.65f32,
+        )
+        let trail_vel = math.Vec3.new(-dir.x * 0.6f32, 0.35f32, -dir.z * 0.6f32)
+        particles.emit_trail(trail_pos, trail_vel, 0x5fd4f0u32, 0.14f32, 0.36f32)
+    }
+
+    // Collectible floating diamond gems.
+    let collect_r = TILT_BALL_RADIUS + TILT_GEM_RADIUS
+    let collect_r2 = collect_r * collect_r
+    for i in 0u64..t.gems.len() {
+        let g = t.gems[i]
+        let dx = t.ball_pos.x - g.x
+        let dz = t.ball_pos.z - g.z
+        if dx * dx + dz * dz <= collect_r2 {
+            t.score = t.score + 100i64
+            t.flow.score = t.score
+            t.gems_collected += 1u32
+            if t.score > t.flow.best_score {
+                t.flow.best_score = t.score
+                t.best_dirty = true
+            }
+            let gem_pos = math.Vec3.new(g.x, 0.95f32, g.z)
+            particles.emit_burst(gem_pos, 16u32, 6.2f32, g.color_rgb, 0.12f32, 0.50f32, mut t.dice)
+            callouts.spawn(
+                gem_pos.add(math.Vec3.new(0.0f32, 0.55f32, 0.0f32)),
+                "+100",
+                0xffd166u32,
+                0.85f32,
+            )
+            let pan = tilt_clamp(g.x / TILT_ARENA_HALF, -0.7f32, 0.7f32)
+            if chime is .Some(cid) {
+                let pitch = 0.95f32 + (t.gems_collected % 6u32).to_f32() * 0.08f32
+                mixer.trigger_clip(cid, 0.72f32, pitch, pan)
+            } else {
+                let pitch = 1.05f32 + (t.gems_collected % 5u32).to_f32() * 0.10f32
+                mixer.trigger_pop(pitch)
+            }
+            shake.add_trauma(0.18f32)
+            haptic = 2u32
+
+            let (nx, nz) = tilt_pick_gem_pos(mut t.dice, t.ball_pos, t.gems.view_of(), i)
+            t.gems[i] = TiltGem {
+                x: nx,
+                z: nz,
+                spin: 0.0f32,
+                phase: g.phase,
+                color_rgb: tilt_gem_color(t.gems_collected + i.to_u32()),
+            }
+        }
+    }
+
+    t.cam.step(t.ball_pos, t.ball_vel, dt)
+    haptic
+}
+
+priv fn tilt_push_wall_crate(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    x: f32,
+    z: f32,
+    sx: f32,
+    sz: f32,
+) {
+    insts.push(game_render.Scene3DInstance {
+        pos: [x, 0.65f32, z],
+        shape: game_render.shape_with_tex(
+            game_render.SHAPE_BOX | game_render.FLAG_CAST_SHADOW,
+            TEX_CRATE,
+        ),
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [sx, 0.65f32, sz],
+        color_rgba: game_core.rgba_from_rgb(0xe8eef7u32),
+        material: [0.62f32, 0.04f32, 0.0f32, 1.0f32],
+    })
+}
+
+priv fn tilt_push_pillar(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    x: f32,
+    z: f32,
+    rad: f32,
+    hh: f32,
+    rgb: u32,
+) {
+    insts.push(game_render.Scene3DInstance {
+        pos: [x, hh, z],
+        shape: MESH_CYLINDER | game_render.FLAG_CAST_SHADOW,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [rad, hh, rad],
+        color_rgba: game_core.rgba_from_rgb(rgb),
+        material: [0.24f32, 0.35f32, 0.08f32, 1.0f32],
+    })
+}
+
+pub fn TiltDemo.build_scene(
+    t: TiltDemo,
+    shake: game_core.ScreenShake,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4) {
+    insts.clear()
+
+    // Arena floor (±10 m) with procedural grid.
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -0.5f32, 0.0f32],
+        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [TILT_ARENA_HALF, 0.5f32, TILT_ARENA_HALF],
+        color_rgba: game_core.rgba_from_rgb(0x2e3b4eu32),
+        material: [0.85f32, 0.0f32, 0.0f32, 1.0f32],
+    })
+
+    // Textured crate perimeter walls (10 proportional 2m blocks per side).
+    let wall_off = TILT_ARENA_HALF + 0.45f32
+    for i in 0u32..10u32 {
+        let span = -9.0f32 + i.to_f32() * 2.0f32
+        tilt_push_wall_crate(mut insts, span, -wall_off, 0.98f32, 0.45f32)
+        tilt_push_wall_crate(mut insts, span, wall_off, 0.98f32, 0.45f32)
+        tilt_push_wall_crate(mut insts, -wall_off, span, 0.45f32, 0.98f32)
+        tilt_push_wall_crate(mut insts, wall_off, span, 0.45f32, 0.98f32)
+    }
+
+    // Corner posts + 4 inner arena bumper pillars.
+    let corner = TILT_ARENA_HALF + 0.45f32
+    tilt_push_pillar(mut insts, corner, corner, 0.62f32, 0.95f32, 0x4b5c78u32)
+    tilt_push_pillar(mut insts, corner, -corner, 0.62f32, 0.95f32, 0x4b5c78u32)
+    tilt_push_pillar(mut insts, -corner, corner, 0.62f32, 0.95f32, 0x4b5c78u32)
+    tilt_push_pillar(mut insts, -corner, -corner, 0.62f32, 0.95f32, 0x4b5c78u32)
+
+    tilt_push_pillar(mut insts, TILT_PILLAR_POS, TILT_PILLAR_POS, TILT_PILLAR_RADIUS, TILT_PILLAR_HALF_H, 0x5fd4f0u32)
+    tilt_push_pillar(mut insts, TILT_PILLAR_POS, -TILT_PILLAR_POS, TILT_PILLAR_RADIUS, TILT_PILLAR_HALF_H, 0x5fd4f0u32)
+    tilt_push_pillar(mut insts, -TILT_PILLAR_POS, TILT_PILLAR_POS, TILT_PILLAR_RADIUS, TILT_PILLAR_HALF_H, 0x5fd4f0u32)
+    tilt_push_pillar(mut insts, -TILT_PILLAR_POS, -TILT_PILLAR_POS, TILT_PILLAR_RADIUS, TILT_PILLAR_HALF_H, 0x5fd4f0u32)
+
+    // Player rolling sphere + rotating equatorial accent band so spin reads clearly.
+    insts.push(game_render.Scene3DInstance {
+        pos: [t.ball_pos.x, t.ball_pos.y, t.ball_pos.z],
+        shape: game_render.SHAPE_SPHERE | game_render.FLAG_CAST_SHADOW,
+        quat: [t.ball_rot.x, t.ball_rot.y, t.ball_rot.z, t.ball_rot.w],
+        scale: [TILT_BALL_RADIUS, TILT_BALL_RADIUS, TILT_BALL_RADIUS],
+        color_rgba: game_core.rgba_from_rgb(0x5b9dffu32),
+        material: [0.18f32, 0.32f32, 0.10f32, 1.0f32],
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [t.ball_pos.x, t.ball_pos.y, t.ball_pos.z],
+        shape: MESH_CYLINDER,
+        quat: [t.ball_rot.x, t.ball_rot.y, t.ball_rot.z, t.ball_rot.w],
+        scale: [TILT_BALL_RADIUS * 1.03f32, TILT_BALL_RADIUS * 0.18f32, TILT_BALL_RADIUS * 1.03f32],
+        color_rgba: game_core.rgba_from_rgb(0xffd166u32),
+        material: [0.15f32, 0.40f32, 0.25f32, 1.0f32],
+    })
+
+    // 6 floating spinning custom MESH_DIAMOND collectible gems.
+    for g in t.gems {
+        let bob = (t.anim_time * 3.0f32 + g.phase).sin() * 0.18f32
+        let rot = math.Quat.mul(
+            math.Quat.from_rotation_y(g.spin),
+            math.Quat.from_rotation_z(0.22f32),
+        )
+        insts.push(game_render.Scene3DInstance {
+            pos: [g.x, 0.90f32 + bob, g.z],
+            shape: MESH_DIAMOND | game_render.FLAG_CAST_SHADOW,
+            quat: [rot.x, rot.y, rot.z, rot.w],
+            scale: [0.48f32, 0.66f32, 0.48f32],
+            color_rgba: game_core.rgba_from_rgb(g.color_rgb),
+            material: [0.12f32, 0.45f32, 0.32f32, 1.0f32],
+        })
+    }
+
+    let (vp, eye) = t.cam.build_view_proj_with_shake(shake, vp_w, vp_h, 0.2f32, 160.0f32)
+    let cam = make_camera(vp, eye, shadows, [0.00518f32, 0.00860f32, 0.01550f32, 1.0f32])
+    (cam, vp)
+}

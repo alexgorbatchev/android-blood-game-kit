@@ -1,0 +1,407 @@
+namespace showcase
+
+@derive(Copy, Eq)
+pub enum LabTab {
+    Feel,
+    Audio,
+    Storage,
+    System,
+}
+
+pub fn LabTab.to_index(t: LabTab) -> u64 {
+    match t {
+        .Feel => 0u64
+        .Audio => 1u64
+        .Storage => 2u64
+        .System => 3u64
+    }
+}
+
+pub fn LabTab.from_index(i: u64) -> LabTab {
+    match i {
+        0u64 => .Feel
+        1u64 => .Audio
+        2u64 => .Storage
+        _ => .System
+    }
+}
+
+pub fn LabTab.title(t: LabTab) -> str {
+    match t {
+        .Feel => "Feel"
+        .Audio => "Audio"
+        .Storage => "Storage"
+        .System => "System"
+    }
+}
+
+/// Self-contained Interactive Hardware & Kit Lab state and 3D visualization.
+/// Showcases textured crate (`TEX_CRATE`), custom `MESH_CYLINDER` and `MESH_DIAMOND`,
+/// a live 3D tilt slab driven by `SensorState` (`tilt_xy`), and state for the 4 lab tabs:
+/// Feel (haptics + sensors), Audio (procedural SFX, WAV chime, looping music, audio focus),
+/// Storage (atomic `SaveStore` counter + bundled asset inspector), and System (awake, Back, modals, updates).
+pub struct LabDemo {
+    pub tab: LabTab = .Feel
+    pub time: f32 = 0.0f32
+    pub spin: f32 = 0.0f32
+    pub tilt_x: f32 = 0.0f32
+    pub tilt_y: f32 = 0.0f32
+    pub pulse_flash: f32 = 0.0f32
+    pub orbit: game_core.Orbit = game_core.Orbit {
+        yaw: 0.36f32,
+        pitch: 0.38f32,
+        distance: 12.6f32,
+        focus: math.Vec3 { x: 0.0f32, y: -0.85f32, z: 0.0f32 },
+        fov_y: 0.85f32,
+    }
+
+    // Feel tab: haptics + live accelerometer/gyroscope telemetry
+    pub haptic_strength: f32 = 0.75f32
+    pub last_haptic: str = "None"
+    pub sensors_on: bool = true
+    pub sensors: game_platform.SensorState = game_platform.SensorState {
+        accel_x: 0.0f32,
+        accel_y: 0.0f32,
+        accel_z: 0.0f32,
+        gyro_x: 0.0f32,
+        gyro_y: 0.0f32,
+        gyro_z: 0.0f32,
+        has_accel: 0u32,
+        has_gyro: 0u32,
+    }
+
+    // Audio tab: procedural SFX, bundled WAV chime, looping ambience, and audio focus
+    pub chime_pitch: f32 = 1.0f32
+    pub music_volume: f32 = 0.60f32
+    pub music_playing: bool = false
+    pub audio_focus: bool = true
+    pub last_audio: str = "Idle"
+
+    // Storage tab: atomic SaveStore counter + verified bundled asset inspector
+    pub lab_counter: i64 = 0i64
+    pub save_status: str = "Ready"
+    pub crate_bytes: u64 = 0u64
+    pub crate_w: u32 = 0u32
+    pub crate_h: u32 = 0u32
+    pub chime_bytes: u64 = 0u64
+    pub chime_dur_ms: u32 = 0u32
+    pub ambience_bytes: u64 = 0u64
+    pub ambience_dur_ms: u32 = 0u32
+    pub ofl_bytes: u64 = 0u64
+    pub assets_loaded: bool = false
+
+    // System tab: keep screen on, Back intercept, modal preview + updater
+    pub keep_screen_on: bool = true
+    pub back_intercept: bool = true
+    pub back_press_count: u32 = 0u32
+}
+
+priv fn lab_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn fmt_signed_2(v: f32) -> str {
+    if !v.is_finite() { return "0.00" }
+    if v < -0.005f32 {
+        "-${game_core.fmt_2(-v)}"
+    } else if v < 0.005f32 {
+        "0.00"
+    } else {
+        game_core.fmt_2(v)
+    }
+}
+
+pub fn LabDemo.new() -> LabDemo {
+    LabDemo {}
+}
+
+pub fn LabDemo.trigger_pulse(mut l: LabDemo) {
+    l.pulse_flash = 1.0f32
+}
+
+pub fn LabDemo.set_haptic_strength(mut l: LabDemo, strength: f32) {
+    l.haptic_strength = lab_clamp(strength, 0.2f32, 1.0f32)
+}
+
+pub fn LabDemo.set_chime_pitch(mut l: LabDemo, pitch: f32) {
+    l.chime_pitch = lab_clamp(pitch, 0.6f32, 1.6f32)
+}
+
+pub fn LabDemo.set_music_volume(mut l: LabDemo, volume: f32) {
+    l.music_volume = lab_clamp(volume, 0.0f32, 1.0f32)
+}
+
+pub fn LabDemo.record_assets(
+    mut l: LabDemo,
+    crate_bytes: u64,
+    crate_w: u32,
+    crate_h: u32,
+    chime_bytes: u64,
+    chime_dur_ms: u32,
+    ambience_bytes: u64,
+    ambience_dur_ms: u32,
+    ofl_bytes: u64,
+) {
+    l.crate_bytes = crate_bytes
+    l.crate_w = crate_w
+    l.crate_h = crate_h
+    l.chime_bytes = chime_bytes
+    l.chime_dur_ms = chime_dur_ms
+    l.ambience_bytes = ambience_bytes
+    l.ambience_dur_ms = ambience_dur_ms
+    l.ofl_bytes = ofl_bytes
+    l.assets_loaded = true
+}
+
+pub fn LabDemo.subtitle(l: LabDemo) -> str {
+    "${l.tab.title()} · Counter ${l.lab_counter}"
+}
+
+pub fn LabDemo.audio_focus_label(l: LabDemo) -> str {
+    if l.audio_focus {
+        "Audio focus: Active"
+    } else {
+        "Audio focus: Ducked"
+    }
+}
+
+pub fn LabDemo.accel_line(l: LabDemo) -> str {
+    let ax = fmt_signed_2(l.sensors.accel_x)
+    let ay = fmt_signed_2(l.sensors.accel_y)
+    let az = fmt_signed_2(l.sensors.accel_z)
+    if l.sensors_on && l.sensors.has_accel != 0u32 {
+        "accel (${ax}, ${ay}, ${az}) m/s²"
+    } else if !l.sensors_on {
+        "accel (off)"
+    } else {
+        "accel (${ax}, ${ay}, ${az}) [idle]"
+    }
+}
+
+pub fn LabDemo.gyro_line(l: LabDemo) -> str {
+    let gx = fmt_signed_2(l.sensors.gyro_x)
+    let gy = fmt_signed_2(l.sensors.gyro_y)
+    let gz = fmt_signed_2(l.sensors.gyro_z)
+    if l.sensors_on && l.sensors.has_gyro != 0u32 {
+        "gyro (${gx}, ${gy}, ${gz}) rad/s"
+    } else if !l.sensors_on {
+        "gyro (off)"
+    } else {
+        "gyro (${gx}, ${gy}, ${gz}) [idle]"
+    }
+}
+
+pub fn LabDemo.tilt_line(l: LabDemo) -> str {
+    let tx = fmt_signed_2(l.tilt_x)
+    let ty = fmt_signed_2(l.tilt_y)
+    let src = if l.sensors_on && l.sensors.has_accel != 0u32 { "live" } else { "wobble" }
+    "tilt (${tx}, ${ty}) · ${src}"
+}
+
+/// Compact multi-line readout of accelerometer, gyroscope, and normalized tilt for the Feel tab.
+pub fn LabDemo.sensor_summary(l: LabDemo) -> str {
+    "${l.accel_line()}\n${l.gyro_line()}\n${l.tilt_line()}"
+}
+
+pub fn LabDemo.crate_asset_line(l: LabDemo) -> str {
+    if l.crate_bytes > 0u64 {
+        "textures/crate.png · ${l.crate_w}×${l.crate_h} (${l.crate_bytes} B)"
+    } else {
+        "textures/crate.png · not loaded"
+    }
+}
+
+pub fn LabDemo.chime_asset_line(l: LabDemo) -> str {
+    if l.chime_bytes > 0u64 {
+        "sfx/chime.wav · ${l.chime_dur_ms} ms (${l.chime_bytes} B)"
+    } else {
+        "sfx/chime.wav · not loaded"
+    }
+}
+
+pub fn LabDemo.ambience_asset_line(l: LabDemo) -> str {
+    if l.ambience_bytes > 0u64 {
+        "sfx/ambience.wav · ${l.ambience_dur_ms} ms (${l.ambience_bytes} B)"
+    } else {
+        "sfx/ambience.wav · not loaded"
+    }
+}
+
+pub fn LabDemo.ofl_asset_line(l: LabDemo) -> str {
+    if l.ofl_bytes > 0u64 {
+        "fonts/OFL.txt · ${l.ofl_bytes} B"
+    } else {
+        "fonts/OFL.txt · not loaded"
+    }
+}
+
+/// Verified bundled asset summary for the Storage tab.
+pub fn LabDemo.asset_summary(l: LabDemo) -> str {
+    "${l.crate_asset_line()}\n${l.chime_asset_line()}\n${l.ambience_asset_line()}\n${l.ofl_asset_line()}"
+}
+
+pub fn LabDemo.step(mut l: LabDemo, dt: f32, sensors: game_platform.SensorState) {
+    if dt <= 0.0f32 { return }
+    l.time = l.time + dt
+    l.spin = l.spin + dt * 0.95f32
+    l.sensors = sensors
+
+    if l.pulse_flash > 0.0f32 {
+        let next = l.pulse_flash - dt * 3.4f32
+        l.pulse_flash = if next < 0.0f32 { 0.0f32 } else { next }
+    }
+
+    let (target_tx, target_ty) = if l.sensors_on && sensors.has_accel != 0u32 {
+        game_platform.tilt_xy(sensors)
+    } else {
+        (
+            (l.time * 0.72f32).sin() * 0.28f32,
+            (l.time * 0.54f32).cos() * 0.24f32,
+        )
+    }
+
+    let blend = 1.0f32 - (-10.0f32 * dt).exp()
+    l.tilt_x = l.tilt_x + (target_tx - l.tilt_x) * blend
+    l.tilt_y = l.tilt_y + (target_ty - l.tilt_y) * blend
+}
+
+pub fn LabDemo.build_scene(
+    l: LabDemo,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4) {
+    insts.clear()
+
+    let shadow_flag = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
+
+    // Gridded lab floor
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -1.65f32, 0.0f32],
+        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [16.0f32, 0.35f32, 16.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x323c4eu32),
+        material: [0.85f32, 0.0f32, 0.0f32, 1.0f32],
+    })
+
+    // Gimbal pedestal beneath the tilt slab
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -0.92f32, 0.0f32],
+        shape: MESH_CYLINDER | shadow_flag,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [0.68f32, 0.36f32, 0.68f32],
+        color_rgba: game_core.rgba_from_rgb(0x232d40u32),
+        material: [0.34f32, 0.45f32, 0.02f32, 1.0f32],
+    })
+
+    // Live 3D tilt slab oriented from real-time SensorState (tilt_xy) or gentle idle wobble
+    let slab_center = math.Vec3.new(0.0f32, 0.05f32, 0.0f32)
+    let pitch = lab_clamp(l.tilt_y * 0.55f32, -0.60f32, 0.60f32)
+    let roll = lab_clamp(-l.tilt_x * 0.55f32, -0.60f32, 0.60f32)
+    let slab_rot = math.Quat.mul(
+        math.Quat.from_rotation_z(roll),
+        math.Quat.from_rotation_x(pitch),
+    )
+
+    insts.push(game_render.Scene3DInstance {
+        pos: [slab_center.x, slab_center.y, slab_center.z],
+        shape: game_render.SHAPE_BOX | shadow_flag,
+        quat: [slab_rot.x, slab_rot.y, slab_rot.z, slab_rot.w],
+        scale: [3.25f32, 0.16f32, 2.05f32],
+        color_rgba: game_core.rgba_from_rgb(0x31405au32),
+        material: [0.36f32, 0.30f32, 0.04f32, 1.0f32],
+    })
+
+    // Tilt axis indicator rail + rolling balance sphere resting on the slab surface
+    let bar_pos = slab_center.add(slab_rot.mul_vec3(math.Vec3.new(0.0f32, 0.18f32, 1.48f32)))
+    let live_sensors = l.sensors_on && l.sensors.has_accel != 0u32
+    let bar_rgb = if live_sensors { 0x4fd1a5u32 } else { 0x5b9dffu32 }
+    insts.push(game_render.Scene3DInstance {
+        pos: [bar_pos.x, bar_pos.y, bar_pos.z],
+        shape: game_render.SHAPE_BOX,
+        quat: [slab_rot.x, slab_rot.y, slab_rot.z, slab_rot.w],
+        scale: [2.75f32, 0.035f32, 0.05f32],
+        color_rgba: game_core.rgba_from_rgb(bar_rgb),
+        material: [0.22f32, 0.15f32, 0.45f32, 1.0f32],
+    })
+
+    let ball_local = math.Vec3.new(
+        lab_clamp(l.tilt_x * 2.2f32, -2.5f32, 2.5f32),
+        0.34f32,
+        lab_clamp(l.tilt_y * 1.15f32, -1.25f32, 1.25f32),
+    )
+    let ball_pos = slab_center.add(slab_rot.mul_vec3(ball_local))
+    insts.push(game_render.Scene3DInstance {
+        pos: [ball_pos.x, ball_pos.y, ball_pos.z],
+        shape: game_render.SHAPE_SPHERE | shadow_flag,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [0.18f32, 0.18f32, 0.18f32],
+        color_rgba: game_core.rgba_from_rgb(0xff7a6bu32),
+        material: [0.18f32, 0.25f32, 0.25f32 + l.pulse_flash * 0.4f32, 1.0f32],
+    })
+
+    let pop = 1.0f32 + l.pulse_flash * 0.14f32
+    let bob_c = (l.time * 1.7f32).sin() * 0.12f32
+    let bob_l = (l.time * 1.7f32 + 2.1f32).sin() * 0.12f32
+    let bob_r = (l.time * 1.7f32 + 4.2f32).sin() * 0.12f32
+
+    // Central rotating textured crate (`TEX_CRATE`)
+    let crate_pos = slab_center.add(slab_rot.mul_vec3(math.Vec3.new(0.0f32, 1.25f32 + bob_c, -0.15f32)))
+    let crate_q = math.Quat.mul(
+        slab_rot,
+        math.Quat.mul(
+            math.Quat.from_rotation_y(l.spin),
+            math.Quat.from_rotation_x(0.24f32 * (l.time * 0.9f32).sin()),
+        ),
+    )
+    insts.push(game_render.Scene3DInstance {
+        pos: [crate_pos.x, crate_pos.y, crate_pos.z],
+        shape: game_render.shape_with_tex(game_render.SHAPE_BOX | shadow_flag, TEX_CRATE),
+        quat: [crate_q.x, crate_q.y, crate_q.z, crate_q.w],
+        scale: [0.76f32 * pop, 0.76f32 * pop, 0.76f32 * pop],
+        color_rgba: game_core.rgba_from_rgb(0xffffffu32),
+        material: [0.46f32, 0.05f32, l.pulse_flash * 0.25f32, 1.0f32],
+    })
+
+    // Left flanking custom `MESH_CYLINDER`
+    let cyl_pos = slab_center.add(slab_rot.mul_vec3(math.Vec3.new(-2.05f32, 1.12f32 + bob_l, -0.10f32)))
+    let cyl_q = math.Quat.mul(
+        slab_rot,
+        math.Quat.mul(
+            math.Quat.from_rotation_z(0.28f32),
+            math.Quat.from_rotation_y(-l.spin * 1.2f32),
+        ),
+    )
+    insts.push(game_render.Scene3DInstance {
+        pos: [cyl_pos.x, cyl_pos.y, cyl_pos.z],
+        shape: MESH_CYLINDER | shadow_flag,
+        quat: [cyl_q.x, cyl_q.y, cyl_q.z, cyl_q.w],
+        scale: [0.50f32 * pop, 0.70f32 * pop, 0.50f32 * pop],
+        color_rgba: game_core.rgba_from_rgb(0x4fd1a5u32),
+        material: [0.24f32, 0.42f32, 0.08f32 + l.pulse_flash * 0.20f32, 1.0f32],
+    })
+
+    // Right flanking custom `MESH_DIAMOND`
+    let dia_pos = slab_center.add(slab_rot.mul_vec3(math.Vec3.new(2.05f32, 1.20f32 + bob_r, -0.10f32)))
+    let dia_q = math.Quat.mul(
+        slab_rot,
+        math.Quat.mul(
+            math.Quat.from_rotation_y(l.spin * 1.65f32),
+            math.Quat.from_rotation_x(0.18f32 * (l.time * 1.25f32).cos()),
+        ),
+    )
+    insts.push(game_render.Scene3DInstance {
+        pos: [dia_pos.x, dia_pos.y, dia_pos.z],
+        shape: MESH_DIAMOND | shadow_flag,
+        quat: [dia_q.x, dia_q.y, dia_q.z, dia_q.w],
+        scale: [0.60f32 * pop, 0.84f32 * pop, 0.60f32 * pop],
+        color_rgba: game_core.rgba_from_rgb(0xffc857u32),
+        material: [0.16f32, 0.58f32, 0.22f32 + l.pulse_flash * 0.26f32, 1.0f32],
+    })
+
+    let (vp, eye) = game_core.build_view_proj(l.orbit, 1.0f32, vp_w, vp_h, 0.2f32, 120.0f32)
+    let scene_cam = make_camera(vp, eye, shadows, [0.006f32, 0.009f32, 0.016f32, 1.0f32])
+    (scene_cam, vp)
+}

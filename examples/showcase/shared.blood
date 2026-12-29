@@ -1,0 +1,108 @@
+namespace showcase
+
+pub const MESH_CYLINDER: u32 = game_render.FIRST_CUSTOM_MESH
+pub const MESH_DIAMOND: u32 = game_render.FIRST_CUSTOM_MESH + 1u32
+pub const TEX_CRATE: u32 = 1u32
+
+@derive(Copy, Eq)
+pub enum DemoScene {
+    Pile,
+    Tilt,
+    Ortho,
+    Lab,
+}
+
+pub fn DemoScene.to_index(s: DemoScene) -> u64 {
+    match s {
+        .Pile => 0u64
+        .Tilt => 1u64
+        .Ortho => 2u64
+        .Lab => 3u64
+    }
+}
+
+pub fn DemoScene.from_index(i: u64) -> DemoScene {
+    match i {
+        0u64 => .Pile
+        1u64 => .Tilt
+        2u64 => .Ortho
+        _ => .Lab
+    }
+}
+
+pub fn DemoScene.title(s: DemoScene) -> str {
+    match s {
+        .Pile => "Pile 3D"
+        .Tilt => "Tilt Roll"
+        .Ortho => "2D Ortho"
+        .Lab => "Kit Lab"
+    }
+}
+
+pub fn mat4_to_array(vp: math.Mat4) -> [f32; 16] {
+    [
+        vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w,
+        vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w,
+        vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w,
+        vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w,
+    ]
+}
+
+pub fn make_camera(
+    vp: math.Mat4,
+    eye: math.Vec3,
+    shadows: bool,
+    backdrop: [f32; 4],
+) -> game_render.Scene3DCamera {
+    game_render.Scene3DCamera {
+        view_proj: mat4_to_array(vp),
+        eye: [eye.x, eye.y, eye.z, if shadows { 1.0f32 } else { 0.0f32 }],
+        light_dir: [0.46f32, 0.82f32, 0.34f32, 1.05f32],
+        backdrop,
+    }
+}
+
+fn push_tri(
+    mut verts: Vec<game_render.Scene3DVertex>,
+    mut inds: Vec<u16>,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac).normalize_or_zero()
+    let base = verts.len().to_u16()
+    verts.push(game_render.Scene3DVertex { pos: [a.x, a.y, a.z], normal: [n.x, n.y, n.z], uv: [0.5f32, 0.0f32] })
+    verts.push(game_render.Scene3DVertex { pos: [b.x, b.y, b.z], normal: [n.x, n.y, n.z], uv: [0.0f32, 1.0f32] })
+    verts.push(game_render.Scene3DVertex { pos: [c.x, c.y, c.z], normal: [n.x, n.y, n.z], uv: [1.0f32, 1.0f32] })
+    inds.push(base)
+    inds.push(base + 1u16)
+    inds.push(base + 2u16)
+}
+
+/// Generates a faceted unit octahedron/diamond custom mesh with outward CCW normals and UVs.
+pub fn build_diamond_mesh() -> (Vec<game_render.Scene3DVertex>, Vec<u16>) {
+    let verts: Vec<game_render.Scene3DVertex> = Vec.with_capacity(24u64)
+    let inds: Vec<u16> = Vec.with_capacity(24u64)
+    let top = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let bot = math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let px = math.Vec3.new(0.85f32, 0.0f32, 0.0f32)
+    let nx = math.Vec3.new(-0.85f32, 0.0f32, 0.0f32)
+    let pz = math.Vec3.new(0.0f32, 0.0f32, 0.85f32)
+    let nz = math.Vec3.new(0.0f32, 0.0f32, -0.85f32)
+
+    // Upper 4 faces (CCW from outside)
+    push_tri(mut verts, mut inds, top, pz, px)
+    push_tri(mut verts, mut inds, top, px, nz)
+    push_tri(mut verts, mut inds, top, nz, nx)
+    push_tri(mut verts, mut inds, top, nx, pz)
+
+    // Lower 4 faces (CCW from outside)
+    push_tri(mut verts, mut inds, bot, px, pz)
+    push_tri(mut verts, mut inds, bot, nz, px)
+    push_tri(mut verts, mut inds, bot, nx, nz)
+    push_tri(mut verts, mut inds, bot, pz, nx)
+
+    (move verts, move inds)
+}
