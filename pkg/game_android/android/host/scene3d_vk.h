@@ -35,12 +35,19 @@ extern "C" {
 #define SCENE3D_MAT_FROSTED_GLASS 7u
 #define SCENE3D_MAT_WOOD         8u
 #define SCENE3D_MAT_TERRACOTTA   9u
+#define SCENE3D_MAT_WATER_SURFACE 10u
+#define SCENE3D_MAT_SHORE        11u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
 
 #define SCENE3D_MAX_INSTANCES    2048u
 #define SCENE3D_MAX_POINT_LIGHTS 4u
 #define SCENE3D_FRAMES           2u
+#define SCENE3D_WATER_PARAMS     128u
+#define SCENE3D_WATER_TEXTURES   3u
+#define SCENE3D_WATER_DETAIL     0u
+#define SCENE3D_WATER_MAP        1u
+#define SCENE3D_WATER_FIELD      2u
 
 typedef struct Scene3DVertex {
     float pos[3];

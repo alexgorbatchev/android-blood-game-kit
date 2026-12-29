@@ -31,6 +31,19 @@ pub const MAT_FOLIAGE: u32 = 6u32
 pub const MAT_FROSTED_GLASS: u32 = 7u32
 pub const MAT_WOOD: u32 = 8u32
 pub const MAT_TERRACOTTA: u32 = 9u32
+/// Open water. Draw one instance of a `game_water.surface_mesh` grid with it; needs `Scene3D.set_water`.
+pub const MAT_WATER_SURFACE: u32 = 10u32
+/// Ground that meets the water: wet sand, the running film and light on the bed.
+pub const MAT_SHORE: u32 = 11u32
+
+/// Number of values that `Scene3D.set_water` takes.
+pub const WATER_PARAM_COUNT: u64 = 128u64
+/// Tiling ripples and foam: slope x, slope z, noise, lace. Upload once.
+pub const WATER_TEX_DETAIL: u32 = 0u32
+/// Bed height, distance to the waterline, current x, current z. Upload once per scene.
+pub const WATER_TEX_MAP: u32 = 1u32
+/// Wakes: height, foam, slope x, slope z. Upload every frame.
+pub const WATER_TEX_FIELD: u32 = 2u32
 
 @repr(C)
 @derive(Copy)
@@ -125,6 +138,8 @@ extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
     fn set_lights(lights: [PointLight]) = "game_render_set_lights"
     fn set_atmosphere(atmo: Scene3DAtmosphere) = "game_render_set_atmosphere"
+    fn set_water(params: [f32]) = "game_render_set_water"
+    fn upload_water_texture(kind: u32, width: u32, height: u32, rgba: [f32]) -> u32 = "game_render_upload_water_texture"
     fn clear() = "game_render_clear"
     fn upload_mesh(slot: u32, verts: [Scene3DVertex], indices: [u16]) -> u32 = "game_render_upload_mesh"
     fn free_mesh(slot: u32) = "game_render_free_mesh"

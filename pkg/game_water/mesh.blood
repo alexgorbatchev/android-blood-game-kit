@@ -1,0 +1,89 @@
+namespace game_water
+
+/// Grid lines from -half to half: `inner` apart in the middle, ever wider towards the rim. Also the
+/// gap between neighbours at each line.
+fn graded_line(cells: u64, half: f32, inner: f32) -> (Vec<f32>, Vec<f32>) {
+    let share = clamp01(inner * cells.to_f32() * 0.5f32 / half)
+    let line: Vec<f32> = Vec.with_capacity(cells + 1u64)
+    let gap: Vec<f32> = Vec.with_capacity(cells + 1u64)
+    let ds = 2.0f32 / cells.to_f32()
+    for i in 0u64..=cells {
+        let s = i.to_f32() * ds - 1.0f32
+        let a = s.abs()
+        let x = half * (share * a + (1.0f32 - share) * a * a * a * a)
+        line.push(if s < 0.0f32 { -x } else { x })
+        gap.push(half * ds * (share + 4.0f32 * (1.0f32 - share) * a * a * a))
+    }
+    (move line, move gap)
+}
+
+/// Flat grid for `MAT_WATER_SURFACE`: fine in the middle, coarse at the rim. `inner` is the
+/// vertex distance at the centre (m), `half` the distance from the centre to the rim (m).
+pub fn surface_mesh(cells: u64, half: f32, inner: f32) -> (Vec<game_render.Scene3DVertex>, Vec<u16>)
+    requires cells >= 8u64 && cells <= 254u64
+{
+    let n = cells + 1u64
+    let (line, gap) = graded_line(cells, half, inner)
+    let verts: Vec<game_render.Scene3DVertex> = Vec.with_capacity(n * n)
+    let inds: Vec<u16> = Vec.with_capacity(cells * cells * 6u64)
+    for j in 0u64..n {
+        for i in 0u64..n {
+            let spacing = if gap[i] > gap[j] { gap[i] } else { gap[j] }
+            verts.push(game_render.Scene3DVertex {
+                pos: [line[i], 0.0f32, line[j]],
+                normal: [0.0f32, 1.0f32, 0.0f32],
+                uv: [spacing, 0.0f32],
+            })
+        }
+    }
+    push_grid(mut inds, cells)
+    (move verts, move inds)
+}
+
+fn push_grid(mut inds: Vec<u16>, cells: u64) {
+    let n = cells + 1u64
+    for j in 0u64..cells {
+        for i in 0u64..cells {
+            let a = (j * n + i).to_u16()
+            let b = (j * n + i + 1u64).to_u16()
+            let c = ((j + 1u64) * n + i).to_u16()
+            let d = ((j + 1u64) * n + i + 1u64).to_u16()
+            inds.push(a); inds.push(c); inds.push(b)
+            inds.push(b); inds.push(c); inds.push(d)
+        }
+    }
+}
+
+/// Smooth ground over a square around (cx, cz), graded like `surface_mesh`. `uv` picks the texture
+/// coordinate of each vertex from its position (x, height, z).
+pub fn ground_mesh(
+    cells: u64,
+    cx: f32,
+    cz: f32,
+    half: f32,
+    inner: f32,
+    height: (f32, f32) -> f32,
+    uv: (f32, f32, f32) -> [f32; 2],
+) -> (Vec<game_render.Scene3DVertex>, Vec<u16>) requires cells >= 2u64 && cells <= 254u64 {
+    let n = cells + 1u64
+    let (line, gap) = graded_line(cells, half, inner)
+    let verts: Vec<game_render.Scene3DVertex> = Vec.with_capacity(n * n)
+    let inds: Vec<u16> = Vec.with_capacity(cells * cells * 6u64)
+    for j in 0u64..n {
+        for i in 0u64..n {
+            let x = cx + line[i]
+            let z = cz + line[j]
+            let y = height(x, z)
+            let gx = (height(x + gap[i], z) - height(x - gap[i], z)) / (2.0f32 * gap[i])
+            let gz = (height(x, z + gap[j]) - height(x, z - gap[j])) / (2.0f32 * gap[j])
+            let inv = 1.0f32 / (gx * gx + gz * gz + 1.0f32).sqrt()
+            verts.push(game_render.Scene3DVertex {
+                pos: [x, y, z],
+                normal: [-gx * inv, inv, -gz * inv],
+                uv: uv(x, y, z),
+            })
+        }
+    }
+    push_grid(mut inds, cells)
+    (move verts, move inds)
+}

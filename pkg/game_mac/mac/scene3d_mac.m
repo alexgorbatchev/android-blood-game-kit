@@ -15,6 +15,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "scene3d_water_msl.h"
+
 #define SCENE3D_SHAPE_BOX        0u
 #define SCENE3D_SHAPE_SPHERE     1u
 #define SCENE3D_SHAPE_CAPSULE    2u
@@ -25,6 +27,15 @@
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
 #define SCENE3D_FLAG_ALPHA_BLEND 0x400u
 #define SCENE3D_FLAG_UNLIT       0x800u
+#define SCENE3D_MAT_SHIFT        12u
+#define SCENE3D_MAT_MASK         0xFu
+#define SCENE3D_MAT_WATER_SURFACE 10u
+#define SCENE3D_MAT_SHORE        11u
+#define SCENE3D_WATER_PARAMS     128u
+#define SCENE3D_WATER_DETAIL     0u
+#define SCENE3D_WATER_MAP        1u
+#define SCENE3D_WATER_FIELD      2u
+#define SCENE3D_WATER_TEXTURES   3u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
 #define SCENE3D_MAX_INSTANCES    2048u
@@ -193,7 +204,16 @@ typedef struct CpuTex {
     uint64_t gen;
 } CpuTex;
 
+typedef struct CpuWaterTex {
+    uint16_t *half_rgba;
+    uint32_t w, h;
+    uint64_t gen;
+} CpuWaterTex;
+
 static CpuMesh g_cpu_meshes[SCENE3D_MAX_MESHES];
+static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
+static float g_water_params[SCENE3D_WATER_PARAMS];
+static bool g_water_on = false;
 static CpuTex g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen = 1u;
 static uint64_t g_mac_shadow_hash = 0u;
@@ -264,6 +284,20 @@ static uint64_t mac_pt_shadow_hash(const Scene3DPointLight *lights, uint32_t lig
     return h;
 }
 
+// Over water something floats at all times. The cubemap serves far scenery there, so it follows the
+// light and the meshes and not every bob of a raft.
+static uint64_t mac_env_water_hash(const Scene3DAtmosphere *atmo, uint32_t light_count) {
+    uint64_t h = 14695981039346656037uLL;
+    Scene3DAtmosphere q_atmo = *atmo;
+    q_atmo.sky_params[2] = floorf(q_atmo.sky_params[2] * 0.5f);
+    h = mac_fnv_bytes(h, &q_atmo, sizeof(q_atmo));
+    h = mac_fnv_bytes(h, &light_count, sizeof(light_count));
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        h = mac_fnv_bytes(h, &g_cpu_meshes[m].gen, sizeof(uint64_t));
+    }
+    return h;
+}
+
 static uint64_t mac_env_scene_hash(uint64_t shash, uint64_t pthash, const Scene3DAtmosphere *atmo, const Scene3DPointLight *lights, uint32_t light_count, const Scene3DInstance *insts, uint32_t count) {
     uint64_t h = 14695981039346656037uLL;
     h = mac_fnv_bytes(h, &shash, sizeof(shash));
@@ -321,6 +355,45 @@ void game_render_clear(void) {
     g_point_light_count = 0u;
     memset(g_point_lights, 0, sizeof(g_point_lights));
     g_atmo = k_default_atmo;
+    g_water_on = false;
+}
+
+static uint16_t half_from_float(float f) {
+    union { float f; uint32_t u; } v = { f };
+    uint32_t sign = (v.u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((v.u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = v.u & 0x7FFFFFu;
+    if (((v.u >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(sign | (man ? 0u : 0x7BFFu));
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        return (uint16_t)(sign | (man >> (uint32_t)(14 - exp)));
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
+}
+
+void game_render_set_water(const float *params, size_t count) {
+    g_water_on = params && count == SCENE3D_WATER_PARAMS;
+    if (g_water_on) memcpy(g_water_params, params, sizeof(g_water_params));
+}
+
+uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len) {
+    if (kind >= SCENE3D_WATER_TEXTURES || !rgba || w == 0u || h == 0u || w > 1024u || h > 1024u ||
+        (size_t)w * (size_t)h * 4u > len) return 0u;
+    size_t n = (size_t)w * (size_t)h * 4u;
+    CpuWaterTex *t = &g_cpu_water_tex[kind];
+    if (t->w != w || t->h != h) {
+        uint16_t *px = malloc(n * sizeof(uint16_t));
+        if (!px) return 0u;
+        free(t->half_rgba);
+        t->half_rgba = px;
+        t->w = w;
+        t->h = h;
+    }
+    for (size_t i = 0u; i < n; i++) t->half_rgba[i] = half_from_float(rgba[i]);
+    t->gen = ++g_gen;
+    return 1u;
 }
 
 uint32_t game_render_upload_mesh(uint32_t slot, const Scene3DVertex *verts, size_t vcount, const uint16_t *indices, size_t icount) {
@@ -3746,6 +3819,142 @@ fragment float4 composite_fs(
 }
 )MSL";
 
+// --- Water: the shared source becomes the methods of WaterFx ---
+static NSString *const kWaterMslPrelude = @R"MSL(
+struct WaterUbo {
+    float4 v[32];
+};
+
+struct WaterVsOut {
+    float4 position [[position]];
+    float3 world_pos;
+    float2 rest_xz;
+    float4 light_clip;
+    uint flags [[flat]];
+};
+
+#define vec2 float2
+#define vec3 float3
+#define vec4 float4
+#define inversesqrt rsqrt
+#define OUT(T) thread T &
+#define DFDX(v) dfdx(v)
+#define DFDY(v) dfdy(v)
+#define WP(i) (uw->v[i])
+#define FRAME(name) (ubo->name)
+#define DETAIL_GRAD(uv, gx, gy) t_detail.sample(s_repeat, uv, gradient2d(gx, gy))
+#define MAP_TEX(uv) t_map.sample(s_clamp, uv, level(0.0f))
+#define FIELD_TEX(uv) t_field.sample(s_clamp, uv, level(0.0f))
+#define SKY_REFLECTION(R, rough) sky_reflection(R, rough)
+#define SCENERY_REFLECTION(dir, lod) t_env.sample(s_env, dir, level(lod)).rgb
+
+struct WaterFx {
+    constant FrameUbo *ubo;
+    constant WaterUbo *uw;
+    texture2d<float> t_detail;
+    texture2d<float> t_map;
+    texture2d<float> t_field;
+    texturecube<float> t_env;
+    sampler s_repeat;
+    sampler s_clamp;
+    sampler s_env;
+
+    float3 sky_reflection(float3 R, float rough) {
+        float3 sun_L = safe_normalize(ubo->atmo_sun_dir_int.xyz, float3(0.46f, 0.82f, 0.34f));
+        float3 moon_L = safe_normalize(ubo->atmo_moon_dir_int.xyz, -sun_L);
+        return eval_sky_reflection(*ubo, R, rough, sun_L, max(ubo->atmo_sun_dir_int.w, 0.0f),
+                                   moon_L, max(ubo->atmo_moon_dir_int.w, 0.0f));
+    }
+)MSL";
+
+static NSString *const kWaterMslEntry = @R"MSL(
+};
+
+vertex WaterVsOut water_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    const device VertexIn *verts [[buffer(0)]],
+    const device InstanceIn *insts [[buffer(1)]],
+    constant FrameUbo &ubo [[buffer(2)]],
+    constant WaterUbo &uw [[buffer(3)]],
+    texture2d<float> t_map [[texture(7)]],
+    texture2d<float> t_field [[texture(8)]],
+    texturecube<float> t_env [[texture(3)]],
+    sampler s_clamp [[sampler(5)]]
+) {
+    WaterFx fx = { &ubo, &uw, t_map, t_map, t_field, t_env, s_clamp, s_clamp, s_clamp };
+    VertexIn v = verts[vid];
+    InstanceIn ins = insts[iid];
+    float3 wp = float3(ins.pos) + float3(v.pos) * float3(ins.scale);
+    WaterVsOut o;
+    o.rest_xz = wp.xz;
+    // The mesh stores the distance between its vertices in uv.x.
+    wp.y += fx.w_height(wp.xz, v.uv[0] * ins.scale[0]);
+    o.world_pos = wp;
+    o.light_clip = ubo.light_vp * float4(wp + float3(0.0f, 0.014f, 0.0f), 1.0f);
+    o.flags = as_type<uint>(ubo.eye_and_flags.w) & 0xFFu;
+    float4 clip = ubo.view_proj * float4(wp, 1.0f);
+    clip.y = -clip.y;
+    o.position = clip;
+    return o;
+}
+
+fragment MainFsOut water_fs(
+    WaterVsOut in [[stage_in]],
+    constant FrameUbo &ubo [[buffer(2)]],
+    constant WaterUbo &uw [[buffer(3)]],
+    depth2d<float> shadow_map [[texture(0)]],
+    texturecube<float> t_env [[texture(3)]],
+    texture2d<float> t_detail [[texture(6)]],
+    texture2d<float> t_map [[texture(7)]],
+    texture2d<float> t_field [[texture(8)]],
+    sampler shadow_samp [[sampler(0)]],
+    sampler s_env [[sampler(2)]],
+    sampler s_repeat [[sampler(3)]],
+    sampler s_clamp [[sampler(5)]]
+) {
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_env, s_repeat, s_clamp, s_env };
+    float shadow = sample_shadow_pcss(in.light_clip, 1.0f, in.flags, in.position.xy, shadow_map, shadow_samp);
+    float4 color;
+    float3 N;
+    float2 rr;
+    fx.w_surface(in.world_pos, in.rest_xz, ubo.eye_and_flags.xyz, shadow, color, N, rr);
+    MainFsOut o;
+    o.hdr = color;
+    o.nr = float4(oct_encode(N), rr.x, rr.y);
+    return o;
+}
+
+fragment MainFsOut shore_fs(
+    VsOut in [[stage_in]],
+    constant FrameUbo &ubo [[buffer(2)]],
+    constant WaterUbo &uw [[buffer(3)]],
+    depth2d<float> shadow_map [[texture(0)]],
+    texture2d<float> albedo_tex [[texture(1)]],
+    texturecube<float> t_env [[texture(3)]],
+    texture2d<float> t_detail [[texture(6)]],
+    texture2d<float> t_map [[texture(7)]],
+    texture2d<float> t_field [[texture(8)]],
+    sampler shadow_samp [[sampler(0)]],
+    sampler linear_samp [[sampler(1)]],
+    sampler s_env [[sampler(2)]],
+    sampler s_repeat [[sampler(3)]],
+    sampler s_clamp [[sampler(5)]]
+) {
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_env, s_repeat, s_clamp, s_env };
+    float3 N = normalize(in.world_normal);
+    float shadow = sample_shadow_pcss(in.light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
+    float3 albedo = in.base_color.rgb * albedo_tex.sample(linear_samp, in.uv).rgb;
+    float2 rr;
+    float3 lit = fx.w_shore(in.world_pos, N, albedo, ubo.eye_and_flags.xyz, shadow, rr);
+    MainFsOut o;
+    o.hdr = float4(lit, 1.0f);
+    o.nr = float4(oct_encode(N), rr.x, rr.y);
+    return o;
+}
+)MSL";
+
+
 typedef struct MeshBuilder {
     Scene3DVertex *verts;
     uint32_t v_len, v_cap;
@@ -3974,6 +4183,10 @@ static id<MTLRenderPipelineState> g_composite_pipe = nil;
 static id<MTLDepthStencilState> g_ds_sky = nil;
 static id<MTLDepthStencilState> g_ds = nil;
 static id<MTLDepthStencilState> g_ds_alpha = nil;
+static id<MTLRenderPipelineState> g_pipe_shore = nil;
+static id<MTLRenderPipelineState> g_pipe_water = nil;
+static id<MTLTexture> g_water_tex[SCENE3D_WATER_TEXTURES];
+static uint64_t g_water_tex_gen[SCENE3D_WATER_TEXTURES];
 static id<MTLSamplerState> g_linear_samp = nil;
 static id<MTLSamplerState> g_clamp_linear_samp = nil;
 static id<MTLSamplerState> g_shadow_samp = nil;
@@ -4042,7 +4255,8 @@ static bool ensure_metal(void) {
     if (!g_dev) return false;
     g_queue = [g_dev newCommandQueue];
     NSError *err = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:kMetalSrc options:nil error:&err];
+    NSString *src = [@[kMetalSrc, kWaterMslPrelude, kWaterSharedMsl, kWaterMslEntry] componentsJoinedByString:@"\n"];
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
     if (!lib) {
         if (err) fprintf(stderr, "scene3d_mac: shader compile failed: %s\n", [[err localizedDescription] UTF8String]);
         return false;
@@ -4073,6 +4287,33 @@ static bool ensure_metal(void) {
     apd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     g_pipe_alpha = [g_dev newRenderPipelineStateWithDescriptor:apd error:&err];
     if (!g_pipe_alpha) return false;
+
+    MTLRenderPipelineDescriptor *shpd = [MTLRenderPipelineDescriptor new];
+    shpd.vertexFunction = pd.vertexFunction;
+    shpd.fragmentFunction = [lib newFunctionWithName:@"shore_fs"];
+    shpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    shpd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+    shpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    g_pipe_shore = [g_dev newRenderPipelineStateWithDescriptor:shpd error:&err];
+    if (!g_pipe_shore) return false;
+
+    // Water covers the bed by its own opacity but always owns the normal and the depth, so the
+    // screen-space reflections see the surface and not what lies under it.
+    MTLRenderPipelineDescriptor *wpd = [MTLRenderPipelineDescriptor new];
+    wpd.vertexFunction = [lib newFunctionWithName:@"water_vs"];
+    wpd.fragmentFunction = [lib newFunctionWithName:@"water_fs"];
+    wpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    wpd.colorAttachments[0].blendingEnabled = YES;
+    wpd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    wpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    wpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    wpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    wpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    wpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    wpd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+    wpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    g_pipe_water = [g_dev newRenderPipelineStateWithDescriptor:wpd error:&err];
+    if (!g_pipe_water) return false;
 
     MTLRenderPipelineDescriptor *spd = [MTLRenderPipelineDescriptor new];
     spd.vertexFunction = [lib newFunctionWithName:@"shadow_vs"];
@@ -4302,6 +4543,33 @@ static void sync_metal_resources(void) {
         }
         g_tex_gen[t] = g_cpu_tex[t].gen;
     }
+}
+
+// Uploads changed water textures. Returns true when all three exist and the water can be drawn.
+static bool sync_metal_water(id<MTLCommandBuffer> cb) {
+    if (!g_water_on) return false;
+    for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) {
+        CpuWaterTex *c = &g_cpu_water_tex[k];
+        if (!c->half_rgba) return false;
+        if (c->gen == g_water_tex_gen[k]) continue;
+        if (!g_water_tex[k] || g_water_tex[k].width != c->w || g_water_tex[k].height != c->h) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:c->w height:c->h mipmapped:(k == SCENE3D_WATER_DETAIL)];
+            td.usage = MTLTextureUsageShaderRead;
+            g_water_tex[k] = [g_dev newTextureWithDescriptor:td];
+        }
+        [g_water_tex[k] replaceRegion:MTLRegionMake2D(0, 0, c->w, c->h) mipmapLevel:0 withBytes:c->half_rgba bytesPerRow:(NSUInteger)c->w * 8u];
+        if (k == SCENE3D_WATER_DETAIL) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit generateMipmapsForTexture:g_water_tex[k]];
+            [blit endEncoding];
+        }
+        g_water_tex_gen[k] = c->gen;
+    }
+    return true;
+}
+
+static uint32_t inst_material(const Scene3DInstance *inst) {
+    return (inst->shape >> SCENE3D_MAT_SHIFT) & SCENE3D_MAT_MASK;
 }
 
 static void sync_metal_pbr_arrays(id<MTLCommandBuffer> cb) {
@@ -4551,16 +4819,25 @@ static bool mac_instance_visible(const MacFrustum *f, const Scene3DInstance *ins
 static void draw_opaque_runs(
     id<MTLRenderCommandEncoder> enc, const Scene3DInstance *dst,
     const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
-    const uint32_t counts[SCENE3D_MAX_MESHES]
+    const uint32_t counts[SCENE3D_MAX_MESHES],
+    bool shore_on
 ) {
+    bool shore_bound = false;
     for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
         if (counts[m] == 0u) continue;
         uint32_t k = 0u;
         while (k < counts[m]) {
             uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
             if (tex >= SCENE3D_MAX_TEXTURES || !g_tex[tex]) tex = 0u;
+            bool shore = shore_on && inst_material(&dst[opaque_offsets[m] + k]) == SCENE3D_MAT_SHORE;
+            if (shore != shore_bound) {
+                [enc setRenderPipelineState:shore ? g_pipe_shore : g_pipe];
+                shore_bound = shore;
+            }
             uint32_t run = 1u;
             while (k + run < counts[m]) {
+                bool ns = shore_on && inst_material(&dst[opaque_offsets[m] + k + run]) == SCENE3D_MAT_SHORE;
+                if (ns != shore) break;
                 uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                 if (nt >= SCENE3D_MAX_TEXTURES || !g_tex[nt]) nt = 0u;
                 if (nt != tex) break;
@@ -4660,13 +4937,21 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         static uint8_t inst_vis[SCENE3D_MAX_INSTANCES];
         static MacAlphaSortItem alpha_items[SCENE3D_MAX_INSTANCES];
         static uint32_t culled_alpha_idx[SCENE3D_MAX_INSTANCES];
+        static uint32_t water_idx[SCENE3D_MAX_INSTANCES];
         uint32_t alpha_count = 0u;
         uint32_t culled_alpha_count = 0u;
+        uint32_t water_count = 0u;
         for (uint32_t i = 0u; i < g_inst_count; i++) {
             uint32_t m = g_insts[i].shape & 0xFFu;
             if (m >= SCENE3D_MAX_MESHES) { inst_vis[i] = 0u; continue; }
             bool vis = mac_instance_visible(&frustum, &g_insts[i]);
             inst_vis[i] = vis ? 1u : 0u;
+            if (inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) {
+                // Water has its own pass. It casts no shadow and stays out of the cubemap.
+                if (vis) water_idx[water_count++] = i;
+                inst_vis[i] = 2u;
+                continue;
+            }
             if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
                 if (vis) {
                     float dx = g_insts[i].pos[0] - g_cam.eye[0];
@@ -4699,7 +4984,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         Scene3DInstance *dst = (Scene3DInstance *)[g_inst_buf contents];
         for (uint32_t i = 0u; i < g_inst_count; i++) {
             uint32_t m = g_insts[i].shape & 0xFFu;
-            if (m >= SCENE3D_MAX_MESHES) continue;
+            if (m >= SCENE3D_MAX_MESHES || inst_vis[i] == 2u) continue;
             if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) == 0u) {
                 if (inst_vis[i] != 0u) {
                     dst[vis_cursor[m]++] = g_insts[i];
@@ -4718,6 +5003,10 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             dst[opaque_total + alpha_count + i] = g_insts[culled_alpha_idx[i]];
         }
         uint32_t total_alpha_count = alpha_count + culled_alpha_count;
+        uint32_t water_base = opaque_total + total_alpha_count;
+        for (uint32_t i = 0u; i < water_count; i++) {
+            dst[water_base + i] = g_insts[water_idx[i]];
+        }
 
         bool draw_sky = g_atmo.sky_params[0] > 0.5f;
         bool want_shadows = g_cam.eye[3] > 0.5f;
@@ -4746,6 +5035,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         sync_metal_pbr_arrays(cb);
+        bool water_on = sync_metal_water(cb);
 
         FrameUbo ubo;
         memset(&ubo, 0, sizeof(ubo));
@@ -4864,7 +5154,9 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 3: Real-Time Local HDR Reflection Cubemap (128x128x6 RGBA16F + 5 Mips) ---
         if (draw_sky) {
-            uint64_t env_hash = mac_env_scene_hash(shash, pthash, &g_atmo, g_point_lights, g_point_light_count, g_insts, g_inst_count);
+            uint64_t env_hash = water_on
+                ? mac_env_water_hash(&g_atmo, g_point_light_count)
+                : mac_env_scene_hash(shash, pthash, &g_atmo, g_point_lights, g_point_light_count, g_insts, g_inst_count);
             if (!g_mac_env_valid || g_mac_env_hash != env_hash) {
                 static const float probe_pos[3] = { 0.0f, 2.25f, 0.0f };
                 for (uint32_t face = 0u; face < 6u; face++) {
@@ -4919,7 +5211,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                     if (opaque_total > 0u) {
                         [cenc setRenderPipelineState:g_pipe];
                         [cenc setDepthStencilState:g_ds];
-                        draw_opaque_runs(cenc, dst, opaque_offsets, total_opaque_counts);
+                        draw_opaque_runs(cenc, dst, opaque_offsets, total_opaque_counts, false);
                     }
                     if (total_alpha_count > 0u) {
                         [cenc setRenderPipelineState:g_pipe_alpha];
@@ -4987,7 +5279,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         rp.depthAttachment.clearDepth = 1.0;
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-        if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u) {
+        if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u || water_count > 0u) {
             [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
             [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
 
@@ -4998,7 +5290,20 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
 
-            if (vis_opaque_total > 0u || alpha_count > 0u) {
+            if (water_on) {
+                [enc setVertexBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
+                [enc setFragmentBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
+                [enc setVertexTexture:g_water_tex[SCENE3D_WATER_MAP] atIndex:7];
+                [enc setVertexTexture:g_water_tex[SCENE3D_WATER_FIELD] atIndex:8];
+                [enc setVertexTexture:g_env_cube atIndex:3];
+                [enc setVertexSamplerState:g_clamp_linear_samp atIndex:5];
+                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_DETAIL] atIndex:6];
+                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_MAP] atIndex:7];
+                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_FIELD] atIndex:8];
+                [enc setFragmentSamplerState:g_clamp_linear_samp atIndex:5];
+            }
+
+            if (vis_opaque_total > 0u || alpha_count > 0u || water_count > 0u) {
                 [enc setCullMode:MTLCullModeBack];
                 [enc setFrontFacingWinding:MTLWindingCounterClockwise];
                 [enc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
@@ -5016,7 +5321,15 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             if (vis_opaque_total > 0u) {
                 [enc setRenderPipelineState:g_pipe];
                 [enc setDepthStencilState:g_ds];
-                draw_opaque_runs(enc, dst, opaque_offsets, vis_opaque_counts);
+                draw_opaque_runs(enc, dst, opaque_offsets, vis_opaque_counts, water_on);
+            }
+
+            if (water_on && water_count > 0u) {
+                [enc setRenderPipelineState:g_pipe_water];
+                [enc setDepthStencilState:g_ds];
+                for (uint32_t i = 0u; i < water_count; i++) {
+                    draw_bucket(enc, dst[water_base + i].shape & 0xFFu, water_base + i, 1u);
+                }
             }
 
             if (alpha_count > 0u) {

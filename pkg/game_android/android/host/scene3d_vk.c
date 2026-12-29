@@ -90,9 +90,29 @@ typedef struct GpuTex {
     VkBuffer stage;
     VkDeviceMemory stage_mem;
     VkDescriptorSet set;
+    VkDescriptorSet spare_set;  // swapped in by the next upload, because a frame may still use `set`
     uint32_t width, height;
     uint64_t generation;
 } GpuTex;
+
+typedef struct GpuWaterTex {
+    VkImage image;
+    VkDeviceMemory mem;
+    VkImageView view;
+    VkBuffer stage;
+    VkDeviceMemory stage_mem;
+    void *stage_mapped;
+    uint32_t width, height, mips;
+    uint64_t generation;
+} GpuWaterTex;
+
+// Buffers and images that an earlier frame may still read. Freed when the same frame slot returns.
+typedef struct Retired {
+    GpuMesh *meshes;
+    GpuTex *textures;
+    uint32_t mesh_count, mesh_cap;
+    uint32_t tex_count, tex_cap;
+} Retired;
 
 typedef struct CpuMeshSlot {
     Scene3DVertex *verts;
@@ -108,6 +128,13 @@ typedef struct CpuTexSlot {
     uint32_t width, height;
     uint64_t generation;
 } CpuTexSlot;
+
+// RGBA half floats: every mip of the detail texture, one level of the others.
+typedef struct CpuWaterTex {
+    uint16_t *half_rgba;
+    uint32_t width, height, mips;
+    uint64_t generation;
+} CpuWaterTex;
 
 typedef struct S3DMeshRange {
     uint32_t first_index;
@@ -143,6 +170,7 @@ struct Scene3DVk {
     VkDescriptorSetLayout gtao_set_layout;
     VkDescriptorSetLayout post3_set_layout;
     VkDescriptorSetLayout tonemap_set_layout;
+    VkDescriptorSetLayout water_set_layout;
     VkDescriptorPool desc_pool;
 
     // Descriptor sets (allocated once in create; swapchain-sized views updated in on_swapchain)
@@ -173,6 +201,14 @@ struct Scene3DVk {
     VkDeviceMemory cube_inst_mem[SCENE3D_FRAMES];
     Scene3DInstance *cube_inst_mapped[SCENE3D_FRAMES];
 
+    // Water: set 2 of the shore and water pipelines. The simulated field changes every frame.
+    VkBuffer water_ubo_buf[SCENE3D_FRAMES];
+    VkDeviceMemory water_ubo_mem[SCENE3D_FRAMES];
+    float *water_ubo_mapped[SCENE3D_FRAMES];
+    VkDescriptorSet water_sets[SCENE3D_FRAMES];
+    GpuWaterTex water_tex[SCENE3D_FRAMES][SCENE3D_WATER_TEXTURES];
+    Retired retired[SCENE3D_FRAMES];
+
     // Fixed render passes & pipeline layouts
     VkFormat depth_format;
     VkRenderPass shadow_pass;
@@ -183,6 +219,7 @@ struct Scene3DVk {
 
     VkPipelineLayout shadow_layout;
     VkPipelineLayout pipeline_layout;
+    VkPipelineLayout water_layout;
     VkPipelineLayout prefilter_layout;
     VkPipelineLayout gtao_layout;
     VkPipelineLayout post3_layout;
@@ -194,6 +231,8 @@ struct Scene3DVk {
     VkPipeline sky_pipeline;
     VkPipeline pipeline;
     VkPipeline pipeline_alpha;
+    VkPipeline shore_pipeline;
+    VkPipeline water_pipeline;
     VkPipeline cube_sky_pipeline;
     VkPipeline cube_pipeline;
     VkPipeline cube_pipeline_alpha;
@@ -348,6 +387,9 @@ static Scene3DAtmosphere g_atmo = {
 };
 static CpuMeshSlot g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
+static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
+static float g_water_params[SCENE3D_WATER_PARAMS];
+static bool g_water_on = false;
 static uint64_t g_gen_counter = 1u;
 
 static float g_inset_top_dp = 0.0f;
@@ -385,12 +427,81 @@ void game_render_clear(void) {
     g_point_light_count = 0u;
     memset(g_point_lights, 0, sizeof(g_point_lights));
     g_atmo = k_default_atmo;
+    g_water_on = false;
+}
+
+static uint16_t s3d_half_from_float(float f) {
+    union { float f; uint32_t u; } v = { f };
+    uint32_t sign = (v.u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((v.u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = v.u & 0x7FFFFFu;
+    if (((v.u >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(sign | (man ? 0u : 0x7BFFu));
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        return (uint16_t)(sign | (man >> (uint32_t)(14 - exp)));
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
+}
+
+void game_render_set_water(const float *params, size_t count) {
+    g_water_on = params && count == SCENE3D_WATER_PARAMS;
+    if (g_water_on) memcpy(g_water_params, params, sizeof(g_water_params));
+}
+
+static size_t s3d_water_tex_texels(uint32_t w, uint32_t h, uint32_t mips) {
+    size_t n = 0u;
+    for (uint32_t m = 0u; m < mips; m++) n += (size_t)(w >> m) * (size_t)(h >> m);
+    return n;
+}
+
+uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len) {
+    if (kind >= SCENE3D_WATER_TEXTURES || !rgba || w == 0u || h == 0u || w > 1024u || h > 1024u ||
+        (size_t)w * (size_t)h * 4u > len) return 0u;
+    uint32_t mips = 1u;
+    if (kind == SCENE3D_WATER_DETAIL) {
+        while (((w >> (mips - 1u)) & 1u) == 0u && ((h >> (mips - 1u)) & 1u) == 0u) mips++;
+    }
+    CpuWaterTex *t = &g_cpu_water_tex[kind];
+    if (t->width != w || t->height != h) {
+        uint16_t *px = malloc(s3d_water_tex_texels(w, h, mips) * 4u * sizeof(uint16_t));
+        if (!px) return 0u;
+        free(t->half_rgba);
+        *t = (CpuWaterTex){ .half_rgba = px, .width = w, .height = h, .mips = mips };
+    }
+    size_t n = (size_t)w * (size_t)h * 4u;
+    for (size_t i = 0u; i < n; i++) t->half_rgba[i] = s3d_half_from_float(rgba[i]);
+    if (mips > 1u) {
+        float *level = malloc(n * sizeof(float));
+        if (!level) return 0u;
+        memcpy(level, rgba, n * sizeof(float));
+        uint16_t *out = t->half_rgba + n;
+        for (uint32_t m = 1u; m < mips; m++) {
+            uint32_t sw = w >> (m - 1u), dw = w >> m, dh = h >> m;
+            // Each texel lands at or before the first one it reads, so the level shrinks in place.
+            for (uint32_t y = 0u; y < dh; y++) {
+                for (uint32_t x = 0u; x < dw; x++) {
+                    const size_t a = ((size_t)y * 2u * sw + (size_t)x * 2u) * 4u;
+                    const size_t b = a + (size_t)sw * 4u;
+                    for (uint32_t c = 0u; c < 4u; c++) {
+                        float v = 0.25f * (level[a + c] + level[a + 4u + c] + level[b + c] + level[b + 4u + c]);
+                        level[((size_t)y * dw + x) * 4u + c] = v;
+                        *out++ = s3d_half_from_float(v);
+                    }
+                }
+            }
+        }
+        free(level);
+    }
+    t->generation = ++g_gen_counter;
+    return 1u;
 }
 
 uint32_t game_render_upload_mesh(
     uint32_t slot, const Scene3DVertex *verts, size_t vcount, const uint16_t *indices, size_t icount) {
     if (slot < SCENE3D_FIRST_CUSTOM || slot >= SCENE3D_MAX_MESHES || !verts || !indices ||
-        vcount == 0u || icount == 0u || vcount > 65535u || icount > 196608u) {
+        vcount == 0u || icount == 0u || vcount > 65535u || icount > 393216u) {
         return 0u;
     }
     Scene3DVertex *vc = malloc(vcount * sizeof(Scene3DVertex));
@@ -948,9 +1059,39 @@ static bool s3d_create_fullscreen_pipeline(
     return rc == VK_SUCCESS;
 }
 
+// Creates `pci` with other shaders. `vert` may be an existing module; else `vert_spv` is compiled.
+static bool s3d_create_pipeline_with(
+    const Scene3DVk *s, VkGraphicsPipelineCreateInfo pci, VkShaderModule vert,
+    const uint32_t *vert_spv, size_t vert_size, const uint32_t *frag_spv, size_t frag_size, VkPipeline *out) {
+    VkShaderModule own_vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    const VkShaderModuleCreateInfo fci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = frag_size, .pCode = frag_spv,
+    };
+    if (s->vk.CreateShaderModule(s->device, &fci, NULL, &frag) != VK_SUCCESS) return false;
+    if (vert == VK_NULL_HANDLE) {
+        const VkShaderModuleCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vert_size, .pCode = vert_spv,
+        };
+        if (s->vk.CreateShaderModule(s->device, &vci, NULL, &own_vert) != VK_SUCCESS) {
+            s->vk.DestroyShaderModule(s->device, frag, NULL); return false;
+        }
+        vert = own_vert;
+    }
+    const VkPipelineShaderStageCreateInfo stages[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main" },
+    };
+    pci.pStages = stages;
+    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, out);
+    s->vk.DestroyShaderModule(s->device, frag, NULL);
+    if (own_vert != VK_NULL_HANDLE) s->vk.DestroyShaderModule(s->device, own_vert, NULL);
+    return rc == VK_SUCCESS;
+}
+
 static bool s3d_create_scene_pipelines(
     const Scene3DVk *s, VkRenderPass rp, VkFrontFace front_face,
-    VkPipeline *out_opaque, VkPipeline *out_alpha, VkPipeline *out_sky) {
+    VkPipeline *out_opaque, VkPipeline *out_alpha, VkPipeline *out_sky,
+    VkPipeline *out_shore, VkPipeline *out_water) {
     const VkShaderModuleCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = sizeof(k_scene3d_vert_spv), .pCode = k_scene3d_vert_spv,
@@ -1076,9 +1217,30 @@ static bool s3d_create_scene_pipelines(
     VkResult rc_alpha = (rc == VK_SUCCESS)
         ? s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci_alpha, NULL, out_alpha)
         : rc;
+    bool ok = rc == VK_SUCCESS && rc_alpha == VK_SUCCESS;
+    if (ok && out_shore) {
+        VkGraphicsPipelineCreateInfo shore = pci;
+        shore.layout = s->water_layout;
+        ok = s3d_create_pipeline_with(s, shore, vert,
+            NULL, 0u, k_scene3d_shore_frag_spv, sizeof(k_scene3d_shore_frag_spv), out_shore);
+    }
+    if (ok && out_water) {
+        // Water covers the bed by its own opacity but always owns the normal and the depth, so the
+        // screen-space reflections see the surface and not what lies under it.
+        VkPipelineColorBlendAttachmentState batts_water[2] = { batts_alpha[0], batts[1] };
+        batts_water[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        VkPipelineColorBlendStateCreateInfo blend_water = blend;
+        blend_water.pAttachments = batts_water;
+        VkGraphicsPipelineCreateInfo water = pci;
+        water.pColorBlendState = &blend_water;
+        water.layout = s->water_layout;
+        ok = s3d_create_pipeline_with(s, water, VK_NULL_HANDLE,
+            k_scene3d_water_vert_spv, sizeof(k_scene3d_water_vert_spv),
+            k_scene3d_water_frag_spv, sizeof(k_scene3d_water_frag_spv), out_water);
+    }
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     s->vk.DestroyShaderModule(s->device, vert, NULL);
-    if (rc != VK_SUCCESS || rc_alpha != VK_SUCCESS) return false;
+    if (!ok) return false;
 
     return s3d_create_fullscreen_pipeline(
         s, rp, s->pipeline_layout,
@@ -1403,9 +1565,10 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
 
     // 7. Main HDR Scene Pipelines (CCW) & Cubemap Capture Pipelines (CW matching Vulkan cube faces)
     if (!s3d_create_scene_pipelines(s, s->hdr_pass, VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            &s->pipeline, &s->pipeline_alpha, &s->sky_pipeline)) return false;
+            &s->pipeline, &s->pipeline_alpha, &s->sky_pipeline,
+            &s->shore_pipeline, &s->water_pipeline)) return false;
     if (!s3d_create_scene_pipelines(s, s->cube_capture_pass, VK_FRONT_FACE_CLOCKWISE,
-            &s->cube_pipeline, &s->cube_pipeline_alpha, &s->cube_sky_pipeline)) return false;
+            &s->cube_pipeline, &s->cube_pipeline_alpha, &s->cube_sky_pipeline, NULL, NULL)) return false;
 
     // 8. Post & IBL Fullscreen Pipelines
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->prefilter_layout,
@@ -1627,19 +1790,56 @@ static void s3d_free_gpu_mesh(const Scene3DVk *s, GpuMesh *gm) {
 }
 
 static void s3d_free_gpu_tex(const Scene3DVk *s, GpuTex *gt) {
-    VkDescriptorSet keep_set = gt->set;
+    const VkDescriptorSet keep_set = gt->set, keep_spare = gt->spare_set;
     if (gt->stage_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, gt->stage_mem, NULL);
     if (gt->stage != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, gt->stage, NULL);
     if (gt->view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, gt->view, NULL);
     if (gt->image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, gt->image, NULL);
     if (gt->mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, gt->mem, NULL);
-    *gt = (GpuTex){ .set = keep_set };
+    *gt = (GpuTex){ .set = keep_set, .spare_set = keep_spare };
 }
 
-static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t slot, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t gen) {
+static void s3d_free_retired(const Scene3DVk *s, Retired *r) {
+    for (uint32_t i = 0u; i < r->mesh_count; i++) s3d_free_gpu_mesh(s, &r->meshes[i]);
+    for (uint32_t i = 0u; i < r->tex_count; i++) s3d_free_gpu_tex(s, &r->textures[i]);
+    r->mesh_count = 0u;
+    r->tex_count = 0u;
+}
+
+// Puts `item` away until the frame slot returns, by which time no frame reads it.
+#define S3D_RETIRE(list, count, cap, item, free_now) \
+    do { \
+        if ((count) == (cap)) { \
+            uint32_t grown = (cap) ? (cap) * 2u : 16u; \
+            void *p = realloc((list), grown * sizeof(*(list))); \
+            if (p) { (list) = p; (cap) = grown; } \
+        } \
+        if ((count) < (cap)) (list)[(count)++] = (item); \
+        else free_now; \
+    } while (0)
+
+static void s3d_retire_gpu_mesh(Scene3DVk *s, uint32_t fi, GpuMesh *gm) {
+    if (gm->vb != VK_NULL_HANDLE || gm->ib != VK_NULL_HANDLE) {
+        Retired *r = &s->retired[fi];
+        S3D_RETIRE(r->meshes, r->mesh_count, r->mesh_cap, *gm, s3d_free_gpu_mesh(s, gm));
+    }
+    *gm = (GpuMesh){0};
+}
+
+static void s3d_retire_gpu_tex(Scene3DVk *s, uint32_t fi, GpuTex *gt) {
+    // The next upload writes the set that this one did not use.
+    const VkDescriptorSet set = gt->spare_set, spare = gt->set;
+    if (gt->image != VK_NULL_HANDLE) {
+        Retired *r = &s->retired[fi];
+        S3D_RETIRE(r->textures, r->tex_count, r->tex_cap, *gt, s3d_free_gpu_tex(s, gt));
+    }
+    *gt = (GpuTex){ .set = set, .spare_set = spare };
+}
+
+static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, uint32_t slot, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t gen) {
     GpuTex *gt = &s->textures[slot];
     if (gt->generation == gen && gt->image != VK_NULL_HANDLE) return true;
-    s3d_free_gpu_tex(s, gt);
+    s3d_retire_gpu_tex(s, fi, gt);
 
     VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
     void *mapped = NULL;
@@ -2009,11 +2209,12 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
 
 static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
     static const uint8_t k_white[4] = { 255u, 255u, 255u, 255u };
-    (void)s3d_sync_tex_slot(s, cmd, 0u, 1u, 1u, k_white, 1u);
+    s3d_free_retired(s, &s->retired[fi]);
+    (void)s3d_sync_tex_slot(s, cmd, fi, 0u, 1u, 1u, k_white, 1u);
 
     for (uint32_t t = 1u; t < PBR_SLOT_BASE; t++) {
         if (g_cpu_tex[t].rgba && g_cpu_tex[t].generation != s->textures[t].generation) {
-            (void)s3d_sync_tex_slot(s, cmd, t, g_cpu_tex[t].width, g_cpu_tex[t].height,
+            (void)s3d_sync_tex_slot(s, cmd, fi, t, g_cpu_tex[t].width, g_cpu_tex[t].height,
                 g_cpu_tex[t].rgba, g_cpu_tex[t].generation);
         }
     }
@@ -2023,7 +2224,7 @@ static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
         CpuMeshSlot *cm = &g_cpu_meshes[m];
         GpuMesh *gm = &s->custom_meshes[m];
         if (cm->generation == gm->generation) continue;
-        s3d_free_gpu_mesh(s, gm);
+        s3d_retire_gpu_mesh(s, fi, gm);
         if (!cm->verts || !cm->indices || cm->icount == 0u) continue;
         void *vm = NULL, *im = NULL;
         bool ok = s3d_create_buffer(s, (VkDeviceSize)cm->vcount * sizeof(Scene3DVertex),
@@ -2041,6 +2242,86 @@ static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
             s3d_free_gpu_mesh(s, gm);
         }
     }
+}
+
+static void s3d_free_water_tex(const Scene3DVk *s, GpuWaterTex *t) {
+    if (t->stage_mapped) s->vk.UnmapMemory(s->device, t->stage_mem);
+    if (t->stage_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, t->stage_mem, NULL);
+    if (t->stage != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, t->stage, NULL);
+    if (t->view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, t->view, NULL);
+    if (t->image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, t->image, NULL);
+    if (t->mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, t->mem, NULL);
+    *t = (GpuWaterTex){0};
+}
+
+// Brings frame `fi`'s copy of one water texture up to date.
+static bool s3d_sync_water_tex(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, uint32_t kind) {
+    const CpuWaterTex *c = &g_cpu_water_tex[kind];
+    GpuWaterTex *t = &s->water_tex[fi][kind];
+    if (!c->half_rgba) return false;
+    if (t->generation == c->generation) return true;
+    const VkDeviceSize bytes = (VkDeviceSize)s3d_water_tex_texels(c->width, c->height, c->mips) * 8u;
+    if (t->width != c->width || t->height != c->height || t->mips != c->mips) {
+        s3d_free_water_tex(s, t);
+        if (!s3d_create_buffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &t->stage, &t->stage_mem, &t->stage_mapped) ||
+            !s3d_create_image_2d(s, c->width, c->height, c->mips, 1u, 0u, HDR_COLOR_FORMAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &t->image, &t->mem) ||
+            !s3d_create_view(s, t->image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+                VK_IMAGE_ASPECT_COLOR_BIT, 0u, c->mips, 0u, 1u, &t->view)) {
+            s3d_free_water_tex(s, t); return false;
+        }
+        t->width = c->width; t->height = c->height; t->mips = c->mips;
+        const VkDescriptorImageInfo info = {
+            kind == SCENE3D_WATER_DETAIL ? s->pbr_sampler : s->linear_clamp_sampler,
+            t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        const VkWriteDescriptorSet wr = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = s->water_sets[fi], .dstBinding = 1u + kind, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info,
+        };
+        s->vk.UpdateDescriptorSets(s->device, 1u, &wr, 0u, NULL);
+    }
+    memcpy(t->stage_mapped, c->half_rgba, (size_t)bytes);
+
+    VkImageMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = t->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, t->mips, 0u, 1u },
+    };
+    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, NULL, 0u, NULL, 1u, &bar);
+    VkBufferImageCopy regions[16];
+    uint32_t count = t->mips < 16u ? t->mips : 16u;
+    for (uint32_t m = 0u; m < count; m++) {
+        regions[m] = (VkBufferImageCopy){
+            .bufferOffset = (VkDeviceSize)s3d_water_tex_texels(t->width, t->height, m) * 8u,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, m, 0u, 1u },
+            .imageExtent = { t->width >> m, t->height >> m, 1u },
+        };
+    }
+    s->vk.CmdCopyBufferToImage(cmd, t->stage, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u, 0u, NULL, 0u, NULL, 1u, &bar);
+    t->generation = c->generation;
+    return true;
+}
+
+// Returns true when everything the water pipelines read is in place.
+static bool s3d_sync_water(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
+    if (!g_water_on) return false;
+    for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) {
+        if (!s3d_sync_water_tex(s, cmd, fi, k)) return false;
+    }
+    memcpy(s->water_ubo_mapped[fi], g_water_params, sizeof(g_water_params));
+    return true;
 }
 
 static void s3d_write_frame_set(
@@ -2212,7 +2493,19 @@ Scene3DVk *scene3d_vk_create(
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .bindingCount = 8u, .pBindings = tmbinds,
         };
-        if (s->vk.CreateDescriptorSetLayout(device, &flci, NULL, &s->frame_set_layout) != VK_SUCCESS ||
+        const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        const VkDescriptorSetLayoutBinding wbinds[4] = {
+            { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, both, NULL },
+            { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+            { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+            { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+        };
+        const VkDescriptorSetLayoutCreateInfo wlci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 4u, .pBindings = wbinds,
+        };
+        if (s->vk.CreateDescriptorSetLayout(device, &wlci, NULL, &s->water_set_layout) != VK_SUCCESS ||
+            s->vk.CreateDescriptorSetLayout(device, &flci, NULL, &s->frame_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &tlci, NULL, &s->tex_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &tlci, NULL, &s->single_tex_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &glci, NULL, &s->gtao_set_layout) != VK_SUCCESS ||
@@ -2233,6 +2526,12 @@ Scene3DVk *scene3d_vk_create(
         const VkPipelineLayoutCreateInfo scene_lci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 2u, .pSetLayouts = scene_ls,
+        };
+        // Sets 0 and 1 match `scene_lci`, so both layouts share them within a pass.
+        const VkDescriptorSetLayout water_ls[3] = { s->frame_set_layout, s->tex_set_layout, s->water_set_layout };
+        const VkPipelineLayoutCreateInfo water_lci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 3u, .pSetLayouts = water_ls,
         };
         const VkPushConstantRange frag16_pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 16u };
         const VkPipelineLayoutCreateInfo pref_lci = {
@@ -2255,6 +2554,7 @@ Scene3DVk *scene3d_vk_create(
         };
         if (s->vk.CreatePipelineLayout(device, &sh_lci, NULL, &s->shadow_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &scene_lci, NULL, &s->pipeline_layout) != VK_SUCCESS ||
+            s->vk.CreatePipelineLayout(device, &water_lci, NULL, &s->water_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &pref_lci, NULL, &s->prefilter_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &gtao_lci, NULL, &s->gtao_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &post3_lci, NULL, &s->post3_layout) != VK_SUCCESS ||
@@ -2264,7 +2564,7 @@ Scene3DVk *scene3d_vk_create(
         }
     }
 
-    // Descriptor Pool (51 sets allocated once: 24 UBO + 133 combined image samplers)
+    // Descriptor Pool (69 sets allocated once: 26 UBO + 155 combined image samplers)
     {
         const VkDescriptorPoolSize psizes[2] = {
             { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
@@ -2358,6 +2658,25 @@ Scene3DVk *scene3d_vk_create(
         };
         s->vk.UpdateDescriptorSets(device, 5u, ubo_wrs, 0u, NULL);
 
+        void *wum = NULL;
+        const VkDescriptorSetAllocateInfo wai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->water_set_layout,
+        };
+        if (!s3d_create_buffer(s, sizeof(g_water_params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                &s->water_ubo_buf[i], &s->water_ubo_mem[i], &wum) ||
+            s->vk.AllocateDescriptorSets(device, &wai, &s->water_sets[i]) != VK_SUCCESS) {
+            scene3d_vk_destroy(s); return NULL;
+        }
+        s->water_ubo_mapped[i] = (float *)wum;
+        const VkDescriptorBufferInfo wbi = { s->water_ubo_buf[i], 0u, sizeof(g_water_params) };
+        const VkWriteDescriptorSet wwr = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = s->water_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &wbi,
+        };
+        s->vk.UpdateDescriptorSets(device, 1u, &wwr, 0u, NULL);
+
         // 6 dedicated UBOs + frame sets for Pass 3 cubemap faces
         for (uint32_t f = 0u; f < 6u; f++) {
             void *cum = NULL;
@@ -2377,7 +2696,8 @@ Scene3DVk *scene3d_vk_create(
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->tex_set_layout,
         };
-        if (s->vk.AllocateDescriptorSets(device, &ai, &s->textures[t].set) != VK_SUCCESS) {
+        if (s->vk.AllocateDescriptorSets(device, &ai, &s->textures[t].set) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &ai, &s->textures[t].spare_set) != VK_SUCCESS) {
             scene3d_vk_destroy(s); return NULL;
         }
     }
@@ -2804,6 +3124,15 @@ void scene3d_vk_destroy(Scene3DVk *s) {
 
     for (uint32_t i = 0u; i < SCENE3D_FRAMES; i++) {
         s3d_free_pbr_stage_frame(s, i);
+        s3d_free_retired(s, &s->retired[i]);
+        free(s->retired[i].meshes);
+        free(s->retired[i].textures);
+        for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) s3d_free_water_tex(s, &s->water_tex[i][k]);
+        if (s->water_ubo_mem[i] != VK_NULL_HANDLE) {
+            if (s->water_ubo_mapped[i]) s->vk.UnmapMemory(s->device, s->water_ubo_mem[i]);
+            s->vk.FreeMemory(s->device, s->water_ubo_mem[i], NULL);
+        }
+        if (s->water_ubo_buf[i] != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->water_ubo_buf[i], NULL);
         if (s->cube_inst_mem[i] != VK_NULL_HANDLE) {
             if (s->cube_inst_mapped[i]) s->vk.UnmapMemory(s->device, s->cube_inst_mem[i]);
             s->vk.FreeMemory(s->device, s->cube_inst_mem[i], NULL);
@@ -2892,6 +3221,8 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->cube_pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline_alpha, NULL);
     if (s->cube_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline, NULL);
     if (s->sky_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->sky_pipeline, NULL);
+    if (s->water_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->water_pipeline, NULL);
+    if (s->shore_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->shore_pipeline, NULL);
     if (s->pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL);
     if (s->pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline, NULL);
     if (s->shadow_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->shadow_pipeline, NULL);
@@ -2910,11 +3241,13 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->post3_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->post3_layout, NULL);
     if (s->gtao_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->gtao_layout, NULL);
     if (s->prefilter_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->prefilter_layout, NULL);
+    if (s->water_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->water_layout, NULL);
     if (s->pipeline_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->pipeline_layout, NULL);
     if (s->shadow_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->shadow_layout, NULL);
 
     // Descriptor pool & layouts
     if (s->desc_pool != VK_NULL_HANDLE) s->vk.DestroyDescriptorPool(s->device, s->desc_pool, NULL);
+    if (s->water_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->water_set_layout, NULL);
     if (s->tonemap_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->tonemap_set_layout, NULL);
     if (s->post3_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->post3_set_layout, NULL);
     if (s->gtao_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->gtao_set_layout, NULL);
@@ -3058,6 +3391,24 @@ static uint64_t s3d_env_cube_hash(
     return h;
 }
 
+// Over water something floats at all times. The cubemap serves far scenery there, so it follows the
+// light and the meshes and not every bob of a raft.
+static uint64_t s3d_env_water_hash(const Scene3DAtmosphere *atmo, uint32_t light_count, const Scene3DVk *s) {
+    uint64_t h = 14695981039346656037uLL;
+    Scene3DAtmosphere q_atmo = *atmo;
+    q_atmo.sky_params[2] = floorf(q_atmo.sky_params[2] * 0.5f);
+    h = s3d_fnv_bytes(h, &q_atmo, sizeof(q_atmo));
+    h = s3d_fnv_bytes(h, &light_count, sizeof(light_count));
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        h = s3d_fnv_bytes(h, &s->custom_meshes[m].generation, sizeof(uint64_t));
+    }
+    return h;
+}
+
+static uint32_t s3d_inst_material(const Scene3DInstance *inst) {
+    return (inst->shape >> SCENE3D_MAT_SHIFT) & SCENE3D_MAT_MASK;
+}
+
 typedef struct S3DAlphaSortItem {
     uint32_t src_idx;
     float dist2;
@@ -3189,63 +3540,68 @@ static void s3d_fill_common_ubo(
     memcpy(&ubo->screen_params[3], &pbr_layer_mask, sizeof(uint32_t));
 }
 
-static void s3d_draw_opaque_and_alpha(
+static uint32_t s3d_inst_tex(const Scene3DVk *s, const Scene3DInstance *inst) {
+    uint32_t tex = (inst->shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
+    return (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) ? 0u : tex;
+}
+
+// `pipe_shore` may be null; then the ground at the waterline draws like everything else.
+static void s3d_draw_opaque(
     const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer inst_buf,
     const Scene3DInstance *dst,
     const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
     const uint32_t opaque_counts[SCENE3D_MAX_MESHES],
-    uint32_t opaque_total_offset, uint32_t vis_opaque_total, uint32_t alpha_count,
-    VkPipeline pipe_opaque, VkPipeline pipe_alpha) {
+    VkPipelineLayout layout, VkPipeline pipe_opaque, VkPipeline pipe_shore) {
     uint32_t bound_tex = UINT32_MAX;
-    if (vis_opaque_total > 0u) {
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_opaque);
-        for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-            if (opaque_counts[m] == 0u) continue;
-            uint32_t k = 0u;
-            while (k < opaque_counts[m]) {
-                uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                if (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
-                uint32_t run = 1u;
-                while (k + run < opaque_counts[m]) {
-                    uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                    if (nt >= PBR_SLOT_BASE || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
-                    if (nt != tex) break;
-                    run++;
-                }
-                if (bound_tex != tex) {
-                    s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
-                        1u, 1u, &s->textures[tex].set, 0u, NULL);
-                    bound_tex = tex;
-                }
-                s3d_draw_mesh_range_buf(s, cmd, inst_buf, m, opaque_offsets[m] + k, run);
-                k += run;
-            }
-        }
-    }
-
-    if (alpha_count > 0u) {
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_alpha);
-        uint32_t i = 0u;
-        while (i < alpha_count) {
-            uint32_t m = dst[opaque_total_offset + i].shape & 0xFFu;
-            uint32_t tex = (dst[opaque_total_offset + i].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-            if (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
+    VkPipeline bound_pipe = VK_NULL_HANDLE;
+    for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+        const Scene3DInstance *insts = &dst[opaque_offsets[m]];
+        uint32_t k = 0u;
+        while (k < opaque_counts[m]) {
+            uint32_t tex = s3d_inst_tex(s, &insts[k]);
+            bool shore = pipe_shore != VK_NULL_HANDLE && s3d_inst_material(&insts[k]) == SCENE3D_MAT_SHORE;
             uint32_t run = 1u;
-            while (i + run < alpha_count) {
-                uint32_t nm = dst[opaque_total_offset + i + run].shape & 0xFFu;
-                uint32_t nt = (dst[opaque_total_offset + i + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                if (nt >= PBR_SLOT_BASE || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
-                if (nm != m || nt != tex) break;
+            while (k + run < opaque_counts[m] && s3d_inst_tex(s, &insts[k + run]) == tex &&
+                   (pipe_shore != VK_NULL_HANDLE && s3d_inst_material(&insts[k + run]) == SCENE3D_MAT_SHORE) == shore) {
                 run++;
             }
+            VkPipeline pipe = shore ? pipe_shore : pipe_opaque;
+            if (pipe != bound_pipe) {
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                bound_pipe = pipe;
+            }
             if (bound_tex != tex) {
-                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
+                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                     1u, 1u, &s->textures[tex].set, 0u, NULL);
                 bound_tex = tex;
             }
-            s3d_draw_mesh_range_buf(s, cmd, inst_buf, m, opaque_total_offset + i, run);
-            i += run;
+            s3d_draw_mesh_range_buf(s, cmd, inst_buf, m, opaque_offsets[m] + k, run);
+            k += run;
         }
+    }
+}
+
+static void s3d_draw_alpha(
+    const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer inst_buf,
+    const Scene3DInstance *dst, uint32_t first, uint32_t alpha_count,
+    VkPipelineLayout layout, VkPipeline pipe_alpha) {
+    if (alpha_count == 0u) return;
+    uint32_t bound_tex = UINT32_MAX;
+    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_alpha);
+    uint32_t i = 0u;
+    while (i < alpha_count) {
+        const Scene3DInstance *insts = &dst[first];
+        uint32_t m = insts[i].shape & 0xFFu;
+        uint32_t tex = s3d_inst_tex(s, &insts[i]);
+        uint32_t run = 1u;
+        while (i + run < alpha_count && (insts[i + run].shape & 0xFFu) == m && s3d_inst_tex(s, &insts[i + run]) == tex) run++;
+        if (bound_tex != tex) {
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                1u, 1u, &s->textures[tex].set, 0u, NULL);
+            bound_tex = tex;
+        }
+        s3d_draw_mesh_range_buf(s, cmd, inst_buf, m, first + i, run);
+        i += run;
     }
 }
 
@@ -3309,6 +3665,7 @@ void scene3d_vk_record(
 
     s3d_init_fixed_layouts_once(s, cmd);
     s3d_sync_resources(s, cmd, fi);
+    const bool water_on = s3d_sync_water(s, cmd, fi);
 
     S3DFrustum frustum;
     s3d_extract_frustum(g_cam.view_proj, &frustum);
@@ -3318,12 +3675,19 @@ void scene3d_vk_record(
     uint32_t culled_shadow_counts[SCENE3D_MAX_MESHES] = {0};
     static uint8_t inst_vis[SCENE3D_MAX_INSTANCES];
     static S3DAlphaSortItem alpha_items[SCENE3D_MAX_INSTANCES];
+    static uint32_t water_idx[SCENE3D_MAX_INSTANCES];
     uint32_t alpha_count = 0u;
+    uint32_t water_count = 0u;
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
         if (m >= SCENE3D_MAX_MESHES) { inst_vis[i] = 0u; continue; }
         bool vis = s3d_instance_visible(&frustum, &g_insts[i]);
         inst_vis[i] = vis ? 1u : 0u;
+        if (s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) {
+            // Water has its own pass. It casts no shadow and stays out of the cubemap.
+            if (vis) water_idx[water_count++] = i;
+            continue;
+        }
         if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
             if (!vis) continue;
             float dx = g_insts[i].pos[0] - g_cam.eye[0];
@@ -3353,7 +3717,7 @@ void scene3d_vk_record(
     Scene3DInstance *dst = s->inst_mapped[fi];
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
-        if (m >= SCENE3D_MAX_MESHES) continue;
+        if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
         if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) == 0u) {
             if (inst_vis[i] != 0u) {
                 dst[vis_cursor[m]++] = g_insts[i];
@@ -3366,6 +3730,8 @@ void scene3d_vk_record(
     for (uint32_t i = 0u; i < alpha_count; i++) {
         dst[opaque_total + i] = g_insts[alpha_items[i].src_idx];
     }
+    const uint32_t water_offset = opaque_total + alpha_count;
+    for (uint32_t i = 0u; i < water_count; i++) dst[water_offset + i] = g_insts[water_idx[i]];
 
     bool draw_sky = g_atmo.sky_params[0] > 0.5f;
     bool want_shadows = g_cam.eye[3] > 0.5f;
@@ -3521,8 +3887,10 @@ void scene3d_vk_record(
     // PASS 3: 128x128x6 5-Mip Local HDR Reflection Cubemap + GGX/GI Prefilter
     // =========================================================================
     if (draw_sky) {
-        uint64_t chash = s3d_env_cube_hash(&g_atmo, g_point_lights, g_point_light_count,
-            g_insts, g_inst_count, shash, pt_hash, s);
+        uint64_t chash = water_on
+            ? s3d_env_water_hash(&g_atmo, g_point_light_count, s)
+            : s3d_env_cube_hash(&g_atmo, g_point_lights, g_point_light_count,
+                g_insts, g_inst_count, shash, pt_hash, s);
         if (!s->env_cube_valid || s->env_cube_hash != chash) {
             static const float k_probe[3] = { 0.0f, 2.25f, 0.0f };
             // Pack all courtyard instances outside 1.45m of probe center into cube_inst_vb[fi]
@@ -3535,7 +3903,7 @@ void scene3d_vk_record(
             uint32_t c_op_total = 0u;
             for (uint32_t i = 0u; i < g_inst_count; i++) {
                 uint32_t m = g_insts[i].shape & 0xFFu;
-                if (m >= SCENE3D_MAX_MESHES) continue;
+                if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
                 float dx = g_insts[i].pos[0] - k_probe[0];
                 float dy = g_insts[i].pos[1] - k_probe[1];
                 float dz = g_insts[i].pos[2] - k_probe[2];
@@ -3555,7 +3923,7 @@ void scene3d_vk_record(
             Scene3DInstance *cdst = s->cube_inst_mapped[fi];
             for (uint32_t i = 0u; i < g_inst_count; i++) {
                 uint32_t m = g_insts[i].shape & 0xFFu;
-                if (m >= SCENE3D_MAX_MESHES) continue;
+                if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
                 if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
                 float dx = g_insts[i].pos[0] - k_probe[0];
                 float dy = g_insts[i].pos[1] - k_probe[1];
@@ -3602,9 +3970,10 @@ void scene3d_vk_record(
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
                 s3d_draw_fullscreen_tri(s, cmd);
 
-                s3d_draw_opaque_and_alpha(s, cmd, s->cube_inst_vb[fi], cdst,
-                    c_op_offsets, c_op_counts, c_op_total, c_op_total, c_alpha_count,
-                    s->cube_pipeline, s->cube_pipeline_alpha);
+                s3d_draw_opaque(s, cmd, s->cube_inst_vb[fi], cdst, c_op_offsets, c_op_counts,
+                    s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
+                s3d_draw_alpha(s, cmd, s->cube_inst_vb[fi], cdst, c_op_total, c_alpha_count,
+                    s->pipeline_layout, s->cube_pipeline_alpha);
                 s->vk.CmdEndRenderPass(cmd);
             }
 
@@ -3666,12 +4035,14 @@ void scene3d_vk_record(
         };
         s->vk.CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-        if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u) {
+        if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u || water_count > 0u) {
             const VkViewport vp = { 0.0f, 0.0f, (float)s->extent.width, (float)s->extent.height, 0.0f, 1.0f };
             const VkRect2D sc = { .extent = s->extent };
             s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
             s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
-            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
+            // One layout for the whole pass: binding a set through a shorter layout would drop set 2.
+            const VkPipelineLayout layout = water_on ? s->water_layout : s->pipeline_layout;
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                 0u, 1u, &s->frame_sets[fi], 0u, NULL);
 
             if (draw_sky) {
@@ -3679,9 +4050,19 @@ void scene3d_vk_record(
                 s3d_draw_fullscreen_tri(s, cmd);
             }
 
-            s3d_draw_opaque_and_alpha(s, cmd, s->inst_vb[fi], dst,
-                opaque_offsets, vis_opaque_counts, opaque_total, vis_opaque_total, alpha_count,
-                s->pipeline, s->pipeline_alpha);
+            if (water_on) {
+                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                    2u, 1u, &s->water_sets[fi], 0u, NULL);
+            }
+            s3d_draw_opaque(s, cmd, s->inst_vb[fi], dst, opaque_offsets, vis_opaque_counts,
+                layout, s->pipeline, water_on ? s->shore_pipeline : VK_NULL_HANDLE);
+            if (water_on && water_count > 0u) {
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->water_pipeline);
+                for (uint32_t i = 0u; i < water_count; i++) {
+                    s3d_draw_mesh_range_buf(s, cmd, s->inst_vb[fi], dst[water_offset + i].shape & 0xFFu, water_offset + i, 1u);
+                }
+            }
+            s3d_draw_alpha(s, cmd, s->inst_vb[fi], dst, opaque_total, alpha_count, layout, s->pipeline_alpha);
         }
         s->vk.CmdEndRenderPass(cmd);
     }

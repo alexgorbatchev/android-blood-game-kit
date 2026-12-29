@@ -6,7 +6,7 @@ Reusable Blood (`0.0.26`) base layer for native Android (arm64 Vulkan 1.1) and m
 
 - `just setup` — fetch Blood package dependencies
 - `just check` — type- and ownership-check all workspace packages
-- `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, `pkg/game_audio`, `pkg/game_hud`, and `pkg/game_platform`
+- `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, `pkg/game_audio`, `pkg/game_hud`, `pkg/game_platform`, and `pkg/game_water`
 - `just screenshots` — run the headless Metal screenshot harness (`examples/pile3d_headless`) writing PNG frames to `.tmp/screenshots/`
 - `just shaders` — recompile `pkg/game_android/android/host/shaders/*.{vert,frag}` into `shaders_scene3d_spv.h` (requires `glslc`)
 - `just run [GAME]` — launch the macOS desktop build (default: `pile3d`)
@@ -28,6 +28,7 @@ Reusable Blood (`0.0.26`) base layer for native Android (arm64 Vulkan 1.1) and m
 
 - **Clip-space & winding parity:** `game_core.build_view_proj` flips `proj.y_axis.y` for Vulkan Y-down NDC; `pkg/game_mac/mac/scene3d_mac.m` negates `clip.y` in vertex shaders to restore Metal Y-up NDC. Both backends use `COUNTER_CLOCKWISE` front faces and identical `Scene3DCamera` / `Scene3DInstance` layouts.
 - **Shaders:** When editing GLSL under `pkg/game_android/android/host/shaders/`, run `just shaders` and commit the regenerated `shaders_scene3d_spv.h`.
+- **Water shading** lives once, in `water_shared.glsl`. `just shaders` copies it into `pkg/game_mac/mac/scene3d_water_msl.h`, where it must also compile as Metal: reach uniforms and textures only through the macros at its top, and define a new macro in `water.vert`, `water.frag`, `shore.frag` and `scene3d_mac.m`. `Water.height_at` in `pkg/game_water` must match `w_height` in the shader, or floating bodies leave the surface.
 - **Forked UI host:** `pkg/game_android/android/host/` (except `scene3d_vk`, `game_host_ext`, `audio_android` and `platform_android`) and the `ui_*.h` headers are copies of Blood's `ui.android` and `ui` packages. When the Blood version changes, merge the upstream changes between both versions into them and launch an APK. A stale copy still builds but can read the UI's data in the wrong units.
 - **Android safe areas:** `pkg/game_android/android/host/game_host_ext.c` queries real `WindowInsets` and `DisplayCutout` via JNI on window create/resize/focus/content-rect changes. Never hardcode status-bar clearance in games; read `game_android.safe_area()` on Android and `game_hud.SafeArea.desktop()` on macOS.
 - **Android lifecycle:** Pause AAudio on `APP_CMD_PAUSE`/`APP_CMD_LOST_FOCUS`/`APP_CMD_TERM_WINDOW`, resume on `APP_CMD_RESUME`/`APP_CMD_GAINED_FOCUS`, and clear host input state on focus loss or surface destruction.

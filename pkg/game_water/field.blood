@@ -1,0 +1,328 @@
+namespace game_water
+
+/// Wakes, splashes and foam on a square window of water. Solid cells send waves back, so posts,
+/// rocks and walls need nothing more than `add_solid`.
+pub struct WakeField {
+    pub n: u64
+    pub x0: f32
+    pub z0: f32
+    pub cell: f32
+    /// Speed of the waves (m/s).
+    pub speed: f32 = 1.5f32
+    /// Share of the wave height that is left after a second.
+    pub keep: f32 = 0.42f32
+    /// Drag on the shortest ripples, 0..0.2.
+    pub rub: f32 = 0.05f32
+    /// Seconds until foam has faded to about a third.
+    pub foam_life: f32 = 2.2f32
+    pub height: Vec<f32>
+    pub velocity: Vec<f32>
+    pub foam: Vec<f32>
+    /// 0 is open water, 1 is solid, 2 is water next to something solid.
+    pub kind: Vec<u8>
+    pub flow_x: Vec<f32>
+    pub flow_z: Vec<f32>
+    pub flows: bool = false
+    pub scratch: Vec<f32>
+    pub debt: f32 = 0.0f32
+}
+
+/// A floating body as the field sees it.
+@derive(Copy)
+pub struct Footprint {
+    pub x: f32
+    pub z: f32
+    pub yaw: f32
+    /// Half width, across the direction of travel (m).
+    pub half_w: f32
+    /// Half length, along the direction of travel (m). At yaw 0 that is +z.
+    pub half_l: f32
+    pub draft: f32
+}
+
+const FIELD_STEP: f32 = 0.016666668f32
+
+pub fn WakeField.new(n: u64, center_x: f32, center_z: f32, size: f32) -> WakeField requires n >= 16u64 {
+    WakeField {
+        n,
+        x0: center_x - size * 0.5f32,
+        z0: center_z - size * 0.5f32,
+        cell: size / (n - 1u64).to_f32(),
+        height: Vec.filled(n * n, 0.0f32),
+        velocity: Vec.filled(n * n, 0.0f32),
+        foam: Vec.filled(n * n, 0.0f32),
+        kind: Vec.filled(n * n, 0u8),
+        flow_x: Vec.filled(n * n, 0.0f32),
+        flow_z: Vec.filled(n * n, 0.0f32),
+        scratch: Vec.filled(n * n, 0.0f32),
+    }
+}
+
+pub fn WakeField.size(f: WakeField) -> f32 {
+    f.cell * (f.n - 1u64).to_f32()
+}
+
+/// Marks everything where `solid(x, z)` is true as an obstacle, on top of earlier ones.
+pub fn WakeField.add_solid(mut f: WakeField, solid: (f32, f32) -> bool) {
+    let n = f.n
+    for j in 0u64..n {
+        for i in 0u64..n {
+            if solid(f.x0 + i.to_f32() * f.cell, f.z0 + j.to_f32() * f.cell) {
+                f.kind[j * n + i] = 1u8
+            }
+        }
+    }
+    for j in 1u64..(n - 1u64) {
+        for i in 1u64..(n - 1u64) {
+            let c = j * n + i
+            if f.kind[c] == 1u8 { continue }
+            let next_to = f.kind[c - 1u64] == 1u8 || f.kind[c + 1u64] == 1u8 ||
+                f.kind[c - n] == 1u8 || f.kind[c + n] == 1u8
+            f.kind[c] = if next_to { 2u8 } else { 0u8 }
+        }
+    }
+}
+
+/// Lets the current of `map` carry the foam.
+pub fn WakeField.set_flow(mut f: WakeField, map: WaterMap, scale: f32) {
+    f.flows = true
+    for j in 0u64..f.n {
+        for i in 0u64..f.n {
+            let p = map.sample(f.x0 + i.to_f32() * f.cell, f.z0 + j.to_f32() * f.cell, 8.0f32)
+            f.flow_x[j * f.n + i] = p.flow_x * scale
+            f.flow_z[j * f.n + i] = p.flow_z * scale
+        }
+    }
+}
+
+/// Moves the window so that (x, z) is near its middle. Waves stay where they are in the world.
+/// Obstacles do not move along, so use this on open water only.
+pub fn WakeField.follow(mut f: WakeField, x: f32, z: f32) {
+    let half = f.size() * 0.5f32
+    let di = ((x - half - f.x0) / f.cell).round().to_i32()
+    let dj = ((z - half - f.z0) / f.cell).round().to_i32()
+    let slack = f.n.to_i32() / 16
+    if di.abs() < slack && dj.abs() < slack { return }
+    shift(mut f.height, mut f.scratch, f.n, di, dj)
+    shift(mut f.velocity, mut f.scratch, f.n, di, dj)
+    shift(mut f.foam, mut f.scratch, f.n, di, dj)
+    f.x0 += di.to_f32() * f.cell
+    f.z0 += dj.to_f32() * f.cell
+}
+
+fn shift(mut v: Vec<f32>, mut scratch: Vec<f32>, n: u64, di: i32, dj: i32) {
+    let side = n.to_i32()
+    for j in 0i32..side {
+        for i in 0i32..side {
+            let si = i + di
+            let sj = j + dj
+            let inside = si >= 0 && sj >= 0 && si < side && sj < side
+            scratch[(j * side + i).to_u64()] = if inside { v[(sj * side + si).to_u64()] } else { 0.0f32 }
+        }
+    }
+    std.mem.swap(mut v, mut scratch)
+}
+
+/// Range of grid lines within `r` of `center`, kept inside the border.
+fn span(origin: f32, cell: f32, n: u64, center: f32, r: f32) -> (u64, u64) {
+    let top = (n - 2u64).to_f32()
+    let lo = ((center - r - origin) / cell).floor()
+    let hi = ((center + r - origin) / cell).ceil()
+    let a = if lo < 1.0f32 { 1.0f32 } else if lo > top { top } else { lo }
+    let b = if hi < 1.0f32 { 1.0f32 } else if hi > top { top } else { hi }
+    (a.to_u64(), b.to_u64())
+}
+
+/// Drops something in the water: a dent that turns into rings, and a patch of foam.
+pub fn WakeField.splash(mut f: WakeField, x: f32, z: f32, radius: f32, strength: f32) {
+    let (i0, i1) = span(f.x0, f.cell, f.n, x, radius * 2.0f32)
+    let (j0, j1) = span(f.z0, f.cell, f.n, z, radius * 2.0f32)
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let c = j * f.n + i
+            if f.kind[c] == 1u8 { continue }
+            let dx = (f.x0 + i.to_f32() * f.cell - x) / radius
+            let dz = (f.z0 + j.to_f32() * f.cell - z) / radius
+            let g = (-(dx * dx + dz * dz) * 2.0f32).exp()
+            f.height[c] = f.height[c] - g * strength
+            f.foam[c] = clamp01(f.foam[c] + g * strength * 5.0f32)
+        }
+    }
+}
+
+pub fn WakeField.add_foam(mut f: WakeField, x: f32, z: f32, radius: f32, amount: f32) {
+    let (i0, i1) = span(f.x0, f.cell, f.n, x, radius * 1.6f32)
+    let (j0, j1) = span(f.z0, f.cell, f.n, z, radius * 1.6f32)
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let c = j * f.n + i
+            if f.kind[c] == 1u8 { continue }
+            let dx = (f.x0 + i.to_f32() * f.cell - x) / radius
+            let dz = (f.z0 + j.to_f32() * f.cell - z) / radius
+            let g = amount * (-(dx * dx + dz * dz) * 1.6f32).exp()
+            if g > f.foam[c] { f.foam[c] = g }
+        }
+    }
+}
+
+/// 1 inside the footprint, falling to 0 over `soft` metres outside it.
+fn cover(b: Footprint, x: f32, z: f32, soft: f32) -> f32 {
+    let dx = x - b.x
+    let dz = z - b.z
+    let (s, c) = std.f32.sin_cos(b.yaw)
+    let along = dx * s + dz * c
+    let across = dx * c - dz * s
+    let ax = across.abs() - b.half_w
+    let al = along.abs() - b.half_l
+    let ox = if ax > 0.0f32 { ax } else { 0.0f32 }
+    let ol = if al > 0.0f32 { al } else { 0.0f32 }
+    1.0f32 - ramp(0.0f32, soft, (ox * ox + ol * ol).sqrt())
+}
+
+/// Moves a body from `from` to `to`: water rises where it arrives and falls in where it left.
+/// A hull that moves fast enough leaves foam at its stern.
+pub fn WakeField.move_body(mut f: WakeField, from: Footprint, to: Footprint, dt: f32, foam: f32) {
+    if dt <= 0.0f32 { return }
+    let step_x = to.x - from.x
+    let step_z = to.z - from.z
+    let moved = (step_x * step_x + step_z * step_z).sqrt()
+    let turned = (to.yaw - from.yaw).abs()
+    let bob = (to.draft - from.draft).abs()
+    if moved > 2.0f32 || moved + turned + bob < 1e-5f32 { return }
+    let soft = f.cell * 1.6f32
+    let r = to.half_l + to.half_w + soft + moved
+    let (i0, i1) = span(f.x0, f.cell, f.n, to.x, r)
+    let (j0, j1) = span(f.z0, f.cell, f.n, to.z, r)
+    for j in j0..=j1 {
+        let z = f.z0 + j.to_f32() * f.cell
+        for i in i0..=i1 {
+            let c = j * f.n + i
+            if f.kind[c] == 1u8 { continue }
+            let x = f.x0 + i.to_f32() * f.cell
+            let change = cover(from, x, z, soft) * from.draft - cover(to, x, z, soft) * to.draft
+            f.height[c] = f.height[c] - change
+        }
+    }
+    let speed = moved / dt
+    let churn = foam * ramp(0.35f32, 2.4f32, speed)
+    if churn > 0.02f32 {
+        let (s, c) = std.f32.sin_cos(to.yaw)
+        let back = if step_x * s + step_z * c >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+        for k in 0u64..3u64 {
+            let side = (k.to_f32() - 1.0f32) * to.half_w * 0.72f32
+            let fx = to.x + s * back * to.half_l + c * side
+            let fz = to.z + c * back * to.half_l - s * side
+            f.add_foam(fx, fz, 0.16f32 + to.half_w * 0.24f32, churn)
+        }
+    }
+}
+
+/// Advances the field. `incident(x, z)` is the height of the waves that arrive from outside;
+/// obstacles throw them back and gather foam where the water works against them.
+pub fn WakeField.step(mut f: WakeField, dt: f32, contact_foam: f32, incident: (f32, f32) -> f32) {
+    f.debt += if dt > 0.05f32 { 0.05f32 } else { dt }
+    while f.debt >= FIELD_STEP {
+        f.debt -= FIELD_STEP
+        substep(mut f, contact_foam, incident)
+    }
+}
+
+fn substep(mut f: WakeField, contact_foam: f32, incident: (f32, f32) -> f32) {
+    let n = f.n
+    let courant = f.speed * FIELD_STEP / f.cell
+    let k = if courant * courant > 0.45f32 { 0.45f32 } else { courant * courant }
+    let keep = f.keep.pow(FIELD_STEP)
+    let foam_keep = (-FIELD_STEP / f.foam_life).exp()
+    let rub = f.rub
+    for j in 1u64..(n - 1u64) {
+        for i in 1u64..(n - 1u64) {
+            let c = j * n + i
+            let kind = f.kind[c]
+            if kind == 1u8 { continue }
+            let h = f.height[c]
+            let around = 0.0f32
+            if kind == 0u8 {
+                around = f.height[c - 1u64] + f.height[c + 1u64] + f.height[c - n] + f.height[c + n]
+            } else {
+                // A wall stops the sum of the arriving and the returning wave, so the missing
+                // neighbour of the returning wave takes up the slope of the arriving one.
+                let x = f.x0 + i.to_f32() * f.cell
+                let z = f.z0 + j.to_f32() * f.cell
+                let here = h + incident(x, z)
+                around += if f.kind[c - 1u64] == 1u8 { here - incident(x - f.cell, z) } else { f.height[c - 1u64] }
+                around += if f.kind[c + 1u64] == 1u8 { here - incident(x + f.cell, z) } else { f.height[c + 1u64] }
+                around += if f.kind[c - n] == 1u8 { here - incident(x, z - f.cell) } else { f.height[c - n] }
+                around += if f.kind[c + n] == 1u8 { here - incident(x, z + f.cell) } else { f.height[c + n] }
+                let work = contact_foam * clamp01(0.42f32 + here * 5.0f32)
+                if work > f.foam[c] { f.foam[c] = mix(f.foam[c], work, 0.12f32) }
+            }
+            // `rub` wears down ripples no wider than a few cells, which would show the grid.
+            let v = f.velocity[c]
+            let ragged = f.velocity[c - 1u64] + f.velocity[c + 1u64] + f.velocity[c - n] + f.velocity[c + n] - 4.0f32 * v
+            f.velocity[c] = (v + (around - 4.0f32 * h) * k + ragged * rub) * keep
+        }
+    }
+    let rim = n / 10u64
+    for j in 1u64..(n - 1u64) {
+        let ej = if j < n - 1u64 - j { j } else { n - 1u64 - j }
+        for i in 1u64..(n - 1u64) {
+            let c = j * n + i
+            // Waves die out in a rim, so the border of the window never sends them back.
+            let ei = if i < n - 1u64 - i { i } else { n - 1u64 - i }
+            let e = if ei < ej { ei } else { ej }
+            let calm = if e < rim { 0.90f32 + 0.10f32 * e.to_f32() / rim.to_f32() } else { 1.0f32 }
+            let h = (f.height[c] + f.velocity[c]) * calm
+            f.height[c] = if h > 0.35f32 { 0.35f32 } else if h < -0.35f32 { -0.35f32 } else { h }
+            f.velocity[c] = f.velocity[c] * calm
+            f.foam[c] = f.foam[c] * foam_keep * calm
+        }
+    }
+    if f.flows { carry_foam(mut f) }
+}
+
+/// Moves the foam along the current: each cell takes what was upstream of it.
+fn carry_foam(mut f: WakeField) {
+    let n = f.n
+    let top = (n - 2u64).to_f32()
+    for j in 1u64..(n - 1u64) {
+        for i in 1u64..(n - 1u64) {
+            let c = j * n + i
+            let gx = i.to_f32() - f.flow_x[c] * FIELD_STEP / f.cell
+            let gz = j.to_f32() - f.flow_z[c] * FIELD_STEP / f.cell
+            let cx = if gx < 0.0f32 { 0.0f32 } else if gx > top { top } else { gx }
+            let cz = if gz < 0.0f32 { 0.0f32 } else if gz > top { top } else { gz }
+            f.scratch[c] = bilinear(f.foam, n, cx, cz)
+        }
+    }
+    std.mem.swap(mut f.foam, mut f.scratch)
+}
+
+pub fn WakeField.height_at(f: WakeField, x: f32, z: f32) -> f32 {
+    let gx = (x - f.x0) / f.cell
+    let gz = (z - f.z0) / f.cell
+    let top = (f.n - 1u64).to_f32()
+    if gx < 0.0f32 || gz < 0.0f32 || gx > top || gz > top { return 0.0f32 }
+    bilinear(f.height, f.n, gx, gz)
+}
+
+/// Texels for `Scene3D.upload_water_texture(WATER_TEX_FIELD, ..)`. `out` is reused between calls.
+pub fn WakeField.write_texels(f: WakeField, mut out: Vec<f32>) {
+    let n = f.n
+    if out.len() != n * n * 4u64 { out = Vec.filled(n * n * 4u64, 0.0f32) }
+    let gain = 0.5f32 / f.cell
+    for j in 1u64..(n - 1u64) {
+        for i in 1u64..(n - 1u64) {
+            let c = j * n + i
+            let o = c * 4u64
+            let h = f.height[c]
+            let l = if f.kind[c - 1u64] == 1u8 { h } else { f.height[c - 1u64] }
+            let r = if f.kind[c + 1u64] == 1u8 { h } else { f.height[c + 1u64] }
+            let u = if f.kind[c - n] == 1u8 { h } else { f.height[c - n] }
+            let d = if f.kind[c + n] == 1u8 { h } else { f.height[c + n] }
+            out[o] = h
+            out[o + 1u64] = f.foam[c]
+            out[o + 2u64] = (r - l) * gain
+            out[o + 3u64] = (d - u) * gain
+        }
+    }
+}

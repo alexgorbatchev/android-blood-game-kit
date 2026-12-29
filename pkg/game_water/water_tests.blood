@@ -1,0 +1,253 @@
+namespace game_water
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+/// Round island of radius 5 with a 1:5 beach.
+fn island(x: f32, z: f32) -> f32 {
+    (5.0f32 - (x * x + z * z).sqrt()) * 0.2f32
+}
+
+fn island_map() -> WaterMap {
+    WaterMap.build(97u64, -12.0f32, -12.0f32, 24.0f32, false) { x, z => island(x, z) }
+}
+
+fn still_field() -> WakeField {
+    WakeField.new(64u64, 0.0f32, 0.0f32, 12.0f32)
+}
+
+test "shore distance follows the waterline between grid points" {
+    let m = island_map()
+    let cell = 24.0f32 / 96.0f32
+    for j in 0u64..97u64 {
+        for i in 0u64..97u64 {
+            let x = -12.0f32 + i.to_f32() * cell
+            let z = -12.0f32 + j.to_f32() * cell
+            let want = (x * x + z * z).sqrt() - 5.0f32
+            assert near(m.shore[j * 97u64 + i], want, 0.08f32)
+        }
+    }
+}
+
+test "a map without a waterline reports open water everywhere" {
+    let m = WaterMap.build(16u64, 0.0f32, 0.0f32, 10.0f32, true) { _x, _z => -3.0f32 }
+    assert m.sample(5.0f32, 5.0f32, 8.0f32).shore == 1000.0f32
+    assert m.sample(5.0f32, 5.0f32, 8.0f32).bed == -3.0f32
+}
+
+test "the map border fades to open water unless it extends" {
+    let m = island_map()
+    assert near(m.sample(-40.0f32, 0.0f32, 8.0f32).bed, -8.0f32, 1e-4f32)
+    let e = WaterMap.build(16u64, 0.0f32, 0.0f32, 10.0f32, true) { x, _z => x - 5.0f32 }
+    assert near(e.sample(-40.0f32, 3.0f32, 8.0f32).bed, -5.0f32, 1e-4f32)
+}
+
+test "a current only shows where the map puts it" {
+    let m = WaterMap.build(16u64, -5.0f32, -5.0f32, 10.0f32, true) { _x, _z => -1.0f32 }
+    m.set_flow { x, _z => (0.0f32, if x > 0.0f32 { 1.5f32 } else { 0.0f32 }) }
+    assert m.sample(4.0f32, 0.0f32, 8.0f32).flow_z == 1.5f32
+    assert m.sample(-4.0f32, 0.0f32, 8.0f32).flow_z == 0.0f32
+}
+
+test "calm water loses its ripples, swell and glitter" {
+    let glass = derive_calm(1.0f32)
+    let rough = derive_calm(0.0f32)
+    assert glass.ripple == 0.0f32 && glass.swell == 0.0f32 && glass.glitter == 0.0f32
+    assert glass.glass == 1.0f32
+    assert near(rough.ripple, 1.0f32, 1e-5f32) && near(rough.swell, 1.0f32, 1e-5f32)
+    assert rough.glass == 0.0f32
+    assert glass.shininess > rough.shininess
+}
+
+test "stronger wind raises the surf and quickens it" {
+    let look = WaterLook.sea()
+    look.wind = 0.1f32
+    let light = surf_forcing(look)
+    look.wind = 0.6f32
+    let fresh = surf_forcing(look)
+    assert fresh.height > light.height
+    assert fresh.frequency > light.frequency
+    assert fresh.strength <= 1.0f32
+}
+
+test "a splash spreads as rings and then dies out" {
+    let f = still_field()
+    f.splash(0.0f32, 0.0f32, 0.4f32, 0.1f32)
+    assert f.height_at(0.0f32, 0.0f32) < -0.05f32
+    assert f.height_at(2.0f32, 0.0f32) == 0.0f32
+    let peak = 0.0f32
+    for _ in 0u32..180u32 {
+        f.step(0.016666668f32, 0.0f32) { _x, _z => 0.0f32 }
+        let h = f.height_at(2.0f32, 0.0f32).abs()
+        if h > peak { peak = h }
+    }
+    assert peak > 0.001f32
+    for _ in 0u32..900u32 { f.step(0.016666668f32, 0.0f32) { _x, _z => 0.0f32 } }
+    for h in f.height { assert h.abs() < 0.0005f32 }
+    for c in f.foam { assert c < 0.01f32 }
+}
+
+test "the field stays bounded under constant forcing" {
+    let f = still_field()
+    f.add_solid { x, z => x * x + z * z < 1.0f32 }
+    let t = 0.0f32
+    for _ in 0u32..1200u32 {
+        t += 0.016666668f32
+        f.splash(3.0f32, 0.0f32, 0.3f32, 0.05f32)
+        f.step(0.016666668f32, 0.8f32) { x, _z => 0.1f32 * (x * 2.0f32 - t * 4.4f32).sin() }
+    }
+    for h in f.height { assert h.abs() <= 0.35f32 }
+    for c in f.foam { assert c >= 0.0f32 && c <= 1.0f32 }
+}
+
+test "an obstacle answers arriving waves and gathers foam" {
+    let f = still_field()
+    f.add_solid { x, z => x.abs() < 1.0f32 && z.abs() < 1.0f32 }
+    let t = 0.0f32
+    let peak = 0.0f32
+    for _ in 0u32..240u32 {
+        t += 0.016666668f32
+        f.step(0.016666668f32, 0.8f32) { x, _z => 0.08f32 * (x * 2.0f32 - t * 4.4f32).sin() }
+        let h = f.height_at(-1.6f32, 0.0f32).abs()
+        if h > peak { peak = h }
+    }
+    assert peak > 0.01f32
+    assert f.height_at(0.0f32, 0.0f32) == 0.0f32
+    let foam = 0.0f32
+    for c in f.foam { foam += c }
+    assert foam > 1.0f32
+}
+
+test "a body only disturbs the water while it moves, and a fast one leaves foam" {
+    let a = Footprint { x: 0.0f32, z: 0.0f32, yaw: 0.0f32, half_w: 0.4f32, half_l: 0.8f32, draft: 0.1f32 }
+    let f = still_field()
+    f.move_body(a, a, 0.016f32, 1.0f32)
+    for h in f.height { assert h == 0.0f32 }
+    let b = a
+    b.z = 0.08f32
+    f.move_body(a, b, 0.016f32, 1.0f32)
+    // Displaced where it arrived, filling in where it left.
+    assert f.height_at(0.0f32, 0.95f32) > 0.0f32
+    assert f.height_at(0.0f32, -0.95f32) < 0.0f32
+    let foam = 0.0f32
+    for c in f.foam { foam += c }
+    assert foam > 0.5f32
+}
+
+test "the window follows a boat without moving its wake" {
+    let f = still_field()
+    f.splash(2.0f32, 1.0f32, 0.5f32, 0.1f32)
+    let before = f.height_at(2.0f32, 1.0f32)
+    f.follow(3.0f32, 0.0f32)
+    assert f.x0 > -6.0f32
+    assert near(f.height_at(2.0f32, 1.0f32), before, 1e-3f32)
+}
+
+test "foam drifts with the current" {
+    let m = WaterMap.build(16u64, -8.0f32, -8.0f32, 16.0f32, true) { _x, _z => -1.0f32 }
+    m.set_flow { _x, _z => (1.0f32, 0.0f32) }
+    let f = still_field()
+    f.foam_life = 50.0f32
+    f.set_flow(m, 1.0f32)
+    f.add_foam(-2.0f32, 0.0f32, 0.4f32, 1.0f32)
+    for _ in 0u32..120u32 { f.step(0.016666668f32, 0.0f32) { _x, _z => 0.0f32 } }
+    let mass = 0.0f32
+    let moment = 0.0f32
+    for j in 0u64..f.n {
+        for i in 0u64..f.n {
+            let c = f.foam[j * f.n + i]
+            mass += c
+            moment += c * (f.x0 + i.to_f32() * f.cell)
+        }
+    }
+    assert near(moment / mass, 0.0f32, 0.15f32)
+}
+
+test "waves shrink towards the bank and the surf never digs below the bed" {
+    let w = Water.new(WaterLook.sea(), island_map(), still_field())
+    let deep = 0.0f32
+    let shallow = 0.0f32
+    for _ in 0u32..300u32 {
+        w.step(0.033333335f32)
+        let a = w.height_at(11.0f32, 0.0f32).abs()
+        let b = w.height_at(5.2f32, 0.0f32)
+        if a > deep { deep = a }
+        if b.abs() > shallow { shallow = b.abs() }
+        assert b > island(5.2f32, 0.0f32)
+    }
+    assert deep > shallow
+    assert deep > 0.05f32
+}
+
+test "a floater settles on the surface and leans with it" {
+    let look = WaterLook.lake()
+    let m = WaterMap.build(16u64, -20.0f32, -20.0f32, 40.0f32, true) { _x, _z => -6.0f32 }
+    let w = Water.new(look, move m, still_field())
+    let f = Floater { x: 1.0f32, z: 2.0f32, yaw: 0.4f32, y: 3.0f32 }
+    for _ in 0u32..240u32 {
+        w.step(0.016666668f32)
+        f.step(w, 0.016666668f32)
+    }
+    assert near(f.y, w.height_at(1.0f32, 2.0f32), 0.08f32)
+    assert f.pitch != 0.0f32
+    assert f.pitch.abs() < 0.4f32 && f.roll.abs() < 0.4f32
+}
+
+test "params fill every slot the shader reads and stay finite" {
+    let w = Water.new(WaterLook.river(), island_map(), still_field())
+    for _ in 0u32..600u32 { w.step(0.1f32) }
+    let p = w.params()
+    assert p.len() == game_render.WATER_PARAM_COUNT
+    for v in p { assert std.f32.is_finite(v) }
+    for i in 0u64..10u64 {
+        let phase = p[(16u64 + i) * 4u64 + 3u64]
+        assert phase >= 0.0f32 && phase <= 6.2832f32
+    }
+}
+
+test "field texels carry height, foam and slope" {
+    let f = still_field()
+    f.splash(0.0f32, 0.0f32, 0.6f32, 0.1f32)
+    let out: Vec<f32> = []
+    f.write_texels(mut out)
+    assert out.len() == 64u64 * 64u64 * 4u64
+    let left = (32u64 * 64u64 + 29u64) * 4u64
+    assert out[left] < 0.0f32
+    assert out[left + 1u64] > 0.0f32
+    assert out[left + 2u64] < 0.0f32
+}
+
+test "detail texture tiles, is centred and spreads its foam evenly" {
+    let t = detail_texels()
+    let n = DETAIL_SIZE * DETAIL_SIZE
+    assert t.len() == n * 4u64
+    let sx = 0.0f32
+    let power = 0.0f32
+    let half = 0u32
+    for i in 0u64..n {
+        sx += t[i * 4u64]
+        power += t[i * 4u64] * t[i * 4u64] + t[i * 4u64 + 1u64] * t[i * 4u64 + 1u64]
+        let foam = t[i * 4u64 + 3u64]
+        assert foam >= 0.0f32 && foam <= 1.0f32
+        if foam > 0.5f32 { half += 1u32 }
+    }
+    assert near(sx / n.to_f32(), 0.0f32, 1e-3f32)
+    assert near((power / (2u64 * n).to_f32()).sqrt(), 0.33333f32, 0.01f32)
+    assert near(half.to_f32() / n.to_f32(), 0.5f32, 0.02f32)
+}
+
+test "meshes face up and fit their index type" {
+    let (v, i) = surface_mesh(150u64, 150.0f32, 0.2f32)
+    assert v.len() == 151u64 * 151u64
+    assert i.len() == 150u64 * 150u64 * 6u64
+    assert near(v[0].pos[0], -150.0f32, 0.01f32)
+    assert near(v[75u64 * 151u64 + 76u64].pos[0] - v[75u64 * 151u64 + 75u64].pos[0], 0.2f32, 0.05f32)
+    let (g, gi) = ground_mesh(8u64, 0.0f32, 0.0f32, 4.0f32, 1.0f32, { x, _z => x * 0.5f32 }, { _x, y, _z => [y, 0.0f32] })
+    let a = g[gi[0u64].to_u64()].pos
+    let b = g[gi[1u64].to_u64()].pos
+    let c = g[gi[2u64].to_u64()].pos
+    let ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])
+    assert ny > 0.0f32
+    assert g[40u64].normal[0] < 0.0f32
+}

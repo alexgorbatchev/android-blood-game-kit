@@ -1,0 +1,177 @@
+namespace game_water
+
+// Presets and derived values follow Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)).
+// See LICENSES/cozywater.txt.
+
+/// How a body of water looks and moves. Start from a preset such as `WaterLook.lake()` and change
+/// what the scene needs. Colours are sRGB hex values.
+@derive(Copy)
+pub struct WaterLook {
+    /// 0 is a rough sea, 1 is a mirror.
+    pub calm: f32 = 0.55f32
+    pub deep: u32 = 0x1f4f5eu32
+    pub shallow: u32 = 0x5fa8a0u32
+    /// Colour of the thin sheet over the sand at the waterline.
+    pub sheet: u32 = 0x9fd6ccu32
+    /// How much of the sheet colour covers the shelf near the bank.
+    pub sheet_amount: f32 = 1.0f32
+    /// Light lost per metre of water.
+    pub absorb: f32 = 0.45f32
+    /// Depth (m) where the shelf colour gives way to the deep colour.
+    pub shelf: f32 = 2.5f32
+    /// Depth (m) of the water outside the map.
+    pub open_depth: f32 = 8.0f32
+    pub wind: f32 = 0.6f32
+    pub wind_deg: f32 = 30.0f32
+    pub wind_waves: f32 = 1.0f32
+    /// How far the wind has blown over the water, 0..1. Longer means taller waves.
+    pub fetch: f32 = 0.6f32
+    /// How far the banks calm the shallows, 0..1.
+    pub shelter: f32 = 0.6f32
+    pub ripple_scale: f32 = 1.0f32
+    pub swell: f32 = 0.0f32
+    /// Depth (m) at which the swell reaches its full height.
+    pub swell_depth: f32 = 8.0f32
+    pub reflection: f32 = 0.35f32
+    pub glitter: f32 = 1.0f32
+    pub scatter: f32 = 0.6f32
+    pub shore_foam: f32 = 0.5f32
+    pub wake_foam: f32 = 0.8f32
+    /// Height of the breaking waves. 0.35 is a lake on a breezy day.
+    pub surf_amplitude: f32 = 0.35f32
+    /// Distance (m) that an average wave runs up the sand. 0 turns the film off.
+    pub surf_run: f32 = 0.9f32
+    /// Distance (m) from the bank over which waves rise.
+    pub surf_reach: f32 = 8.0f32
+    pub surf_period: f32 = 3.4f32
+    pub surf_set_period: f32 = 29.0f32
+    /// Swell from beyond the scene that keeps the surf going in still air, 0..1.
+    pub distant_swell: f32 = 0.05f32
+    /// Strength of the current from the map.
+    pub flow: f32 = 1.0f32
+    pub caustics: f32 = 1.0f32
+    /// Share of the reflection that shows far scenery instead of plain sky. For lakes between hills.
+    pub scenery: f32 = 0.0f32
+    /// Distance (m) of that scenery from the middle of the scene.
+    pub scenery_distance: f32 = 60.0f32
+    /// Grain on `MAT_SHORE` ground, 0..1.
+    pub sand_grain: f32 = 1.0f32
+}
+
+pub fn WaterLook.lake() -> WaterLook {
+    WaterLook { calm: 0.82f32, shore_foam: 0.78f32 }
+}
+
+pub fn WaterLook.sea() -> WaterLook {
+    WaterLook {
+        calm: 0.35f32,
+        deep: 0x123857u32,
+        swell: 1.0f32,
+        fetch: 1.0f32,
+        distant_swell: 0.12f32,
+        surf_period: 2.6f32,
+        surf_reach: 14.0f32,
+        surf_amplitude: 0.6f32,
+        surf_run: 1.6f32,
+        shelf: 4.0f32,
+        shore_foam: 1.0f32,
+    }
+}
+
+pub fn WaterLook.pond() -> WaterLook {
+    WaterLook {
+        calm: 0.95f32,
+        shore_foam: 0.18f32,
+        fetch: 0.08f32,
+        surf_period: 4.5f32,
+        surf_reach: 3.0f32,
+        surf_amplitude: 0.15f32,
+        surf_run: 0.25f32,
+        shelf: 1.0f32,
+    }
+}
+
+pub fn WaterLook.river() -> WaterLook {
+    WaterLook {
+        calm: 0.55f32,
+        shore_foam: 0.8f32,
+        fetch: 0.14f32,
+        surf_period: 3.0f32,
+        surf_reach: 3.0f32,
+        surf_amplitude: 0.18f32,
+        surf_run: 0.4f32,
+        shelf: 1.5f32,
+    }
+}
+
+pub fn clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+/// Hermite step from 0 at `a` to 1 at `b`. Unlike `std.f32.smoothstep` it accepts `a > b`.
+pub fn ramp(a: f32, b: f32, v: f32) -> f32 {
+    let t = clamp01((v - a) / (b - a))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Linear RGB of an sRGB hex colour.
+pub fn linear_rgb(hex: u32) -> [f32; 3] {
+    [
+        srgb_channel((hex >> 16u32) & 0xFFu32),
+        srgb_channel((hex >> 8u32) & 0xFFu32),
+        srgb_channel(hex & 0xFFu32),
+    ]
+}
+
+fn srgb_channel(v: u32) -> f32 {
+    let c = v.to_f32() / 255.0f32
+    if c <= 0.04045f32 { c / 12.92f32 } else { ((c + 0.055f32) / 1.055f32).pow(2.4f32) }
+}
+
+/// Values that follow from the calm of the water.
+@derive(Copy)
+pub struct CalmDerived {
+    pub ripple: f32
+    pub paws: f32
+    pub glitter: f32
+    pub shininess: f32
+    pub swell: f32
+    pub glass: f32
+}
+
+pub fn derive_calm(calm: f32) -> CalmDerived {
+    let w = 1.0f32 - clamp01(calm)
+    CalmDerived {
+        ripple: 0.7f32 * ramp(0.0f32, 0.25f32, w) + 0.3f32 * ramp(0.25f32, 1.0f32, w),
+        paws: 1.0f32 - 1.4f32 * ramp(0.0f32, 0.35f32, w),
+        glitter: ramp(0.02f32, 0.35f32, w),
+        shininess: 900.0f32 - 760.0f32 * ramp(0.0f32, 1.0f32, w),
+        swell: ramp(0.05f32, 1.0f32, w),
+        glass: 1.0f32 - ramp(0.0f32, 0.45f32, w),
+    }
+}
+
+/// How hard the waves arrive at the bank.
+@derive(Copy)
+pub struct SurfForcing {
+    pub strength: f32
+    /// Waves per surf period.
+    pub frequency: f32
+    /// Crest height (m).
+    pub height: f32
+}
+
+pub fn surf_forcing(look: WaterLook) -> SurfForcing {
+    let local = clamp01(look.wind * look.fetch)
+    let energy = local + (1.0f32 - local) * clamp01(look.distant_swell)
+    let strength = clamp01(energy * 1.45f32)
+    SurfForcing {
+        strength,
+        frequency: 0.35f32 + 0.65f32 * strength.sqrt(),
+        height: 0.05f32 * look.surf_amplitude * strength / 0.35f32,
+    }
+}

@@ -1,0 +1,332 @@
+namespace game_render
+
+/// Width and height (texels) of the texture that `ModelBuilder.palette_texels` returns.
+pub const MODEL_PALETTE_SIZE: u32 = 16u32
+
+/// Builds one mesh out of many coloured parts. Every part takes the current `place`, so a prop or
+/// a whole landscape draws as a single instance. Upload `palette_texels` to a texture slot and
+/// select it with `shape_with_tex`; each vertex points at its colour there.
+pub struct ModelBuilder {
+    pub verts: Vec<Scene3DVertex>
+    pub inds: Vec<u16>
+    /// sRGB colours in use, at most `MODEL_PALETTE_SIZE` squared.
+    pub palette: Vec<u32>
+    pub place: math.Mat4
+    pub group: math.Mat4
+    /// Parts left out because the mesh or the palette was full.
+    pub dropped: u32 = 0u32
+}
+
+pub fn ModelBuilder.new() -> ModelBuilder {
+    ModelBuilder { verts: [], inds: [], palette: [], place: math.Mat4.IDENTITY, group: math.Mat4.IDENTITY }
+}
+
+/// Starts an empty mesh that shares the palette, for a scene of several meshes and one texture.
+pub fn ModelBuilder.take_mesh(mut b: ModelBuilder) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let verts = std.mem.replace(mut b.verts, [])
+    let inds = std.mem.replace(mut b.inds, [])
+    b.place = math.Mat4.IDENTITY
+    b.group = math.Mat4.IDENTITY
+    (move verts, move inds)
+}
+
+/// Places everything that follows relative to this transform.
+pub fn ModelBuilder.set_group(mut b: ModelBuilder, pos: math.Vec3, rot: math.Quat, scale: f32) {
+    b.group = math.Mat4.from_scale_rotation_translation(math.Vec3.new(scale, scale, scale), rot, pos)
+}
+
+pub fn ModelBuilder.at(mut b: ModelBuilder, x: f32, y: f32, z: f32) {
+    b.place = math.Mat4.from_translation(math.Vec3.new(x, y, z))
+}
+
+pub fn ModelBuilder.at_rotated(mut b: ModelBuilder, x: f32, y: f32, z: f32, rot: math.Quat) {
+    b.place = math.Mat4.from_rotation_translation(rot, math.Vec3.new(x, y, z))
+}
+
+pub fn ModelBuilder.at_scaled(mut b: ModelBuilder, x: f32, y: f32, z: f32, rot: math.Quat, scale: math.Vec3) {
+    b.place = math.Mat4.from_scale_rotation_translation(scale, rot, math.Vec3.new(x, y, z))
+}
+
+/// Texture coordinate of `rgb` in the palette, adding the colour when it is new.
+pub fn ModelBuilder.color_uv(mut b: ModelBuilder, rgb: u32) -> [f32; 2] {
+    let slot = b.palette.len()
+    for i in 0u64..b.palette.len() {
+        if b.palette[i] == rgb {
+            slot = i
+            break
+        }
+    }
+    let side = MODEL_PALETTE_SIZE.to_u64()
+    if slot == b.palette.len() {
+        if slot >= side * side {
+            b.dropped += 1u32
+            slot = 0u64
+        } else {
+            b.palette.push(rgb)
+        }
+    }
+    [
+        ((slot % side).to_f32() + 0.5f32) / side.to_f32(),
+        ((slot / side).to_f32() + 0.5f32) / side.to_f32(),
+    ]
+}
+
+/// RGBA8 texels of the palette for `Scene3D.upload_texture`.
+pub fn ModelBuilder.palette_texels(b: ModelBuilder) -> Vec<u8> {
+    let n = (MODEL_PALETTE_SIZE * MODEL_PALETTE_SIZE).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let rgb = if i < b.palette.len() { b.palette[i] } else { 0xFFFFFFu32 }
+        out.push(((rgb >> 16u32) & 0xFFu32).to_u8())
+        out.push(((rgb >> 8u32) & 0xFFu32).to_u8())
+        out.push((rgb & 0xFFu32).to_u8())
+        out.push(255u8)
+    }
+    move out
+}
+
+fn ModelBuilder.room(mut b: ModelBuilder, count: u64) -> bool {
+    if b.verts.len() + count <= 65535u64 { return true }
+    b.dropped += 1u32
+    false
+}
+
+fn ModelBuilder.world(b: ModelBuilder) -> math.Mat4 {
+    math.Mat4.mul(b.group, b.place)
+}
+
+/// Transforms a normal by the cofactors of `m`, which keeps it upright under uneven scaling.
+fn turn_normal(m: math.Mat4, n: math.Vec3) -> math.Vec3 {
+    let x = math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let y = math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let z = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let sum = y.cross(z).scale(n.x).add(z.cross(x).scale(n.y)).add(x.cross(y).scale(n.z))
+    sum.normalize_or_zero()
+}
+
+fn ModelBuilder.vertex(mut b: ModelBuilder, m: math.Mat4, p: math.Vec3, n: math.Vec3, uv: [f32; 2]) -> u16 {
+    let at = math.Mat4.transform_point3(m, p)
+    let up = turn_normal(m, n)
+    let i = b.verts.len().to_u16()
+    b.verts.push(Scene3DVertex { pos: [at.x, at.y, at.z], normal: [up.x, up.y, up.z], uv })
+    i
+}
+
+/// One flat triangle, counter-clockwise from outside.
+pub fn ModelBuilder.tri(mut b: ModelBuilder, p: math.Vec3, q: math.Vec3, r: math.Vec3, rgb: u32) {
+    if !b.room(3u64) { return }
+    let uv = b.color_uv(rgb)
+    let m = b.world()
+    let n = q.sub(p).cross(r.sub(p)).normalize_or_zero()
+    let i = b.vertex(m, p, n, uv)
+    let _ = b.vertex(m, q, n, uv)
+    let _ = b.vertex(m, r, n, uv)
+    b.inds.push(i); b.inds.push(i + 1u16); b.inds.push(i + 2u16)
+}
+
+pub fn ModelBuilder.quad(mut b: ModelBuilder, p: math.Vec3, q: math.Vec3, r: math.Vec3, s: math.Vec3, rgb: u32) {
+    b.tri(p, q, r, rgb)
+    b.tri(p, r, s, rgb)
+}
+
+/// Box of the given full size around the current place.
+pub fn ModelBuilder.box(mut b: ModelBuilder, w: f32, h: f32, d: f32, rgb: u32) {
+    if !b.room(24u64) { return }
+    let uv = b.color_uv(rgb)
+    let m = b.world()
+    let half = math.Vec3.new(w * 0.5f32, h * 0.5f32, d * 0.5f32)
+    let axes: [(math.Vec3, math.Vec3, math.Vec3); 6] = [
+        (math.Vec3.X, math.Vec3.Y, math.Vec3.Z),
+        (math.Vec3.X.neg(), math.Vec3.Z, math.Vec3.Y),
+        (math.Vec3.Y, math.Vec3.Z, math.Vec3.X),
+        (math.Vec3.Y.neg(), math.Vec3.X, math.Vec3.Z),
+        (math.Vec3.Z, math.Vec3.X, math.Vec3.Y),
+        (math.Vec3.Z.neg(), math.Vec3.Y, math.Vec3.X),
+    ]
+    for (n, u, v) in axes {
+        let c = n.mul(half)
+        let du = u.mul(half)
+        let dv = v.mul(half)
+        let i = b.vertex(m, c.sub(du).sub(dv), n, uv)
+        let _ = b.vertex(m, c.add(du).sub(dv), n, uv)
+        let _ = b.vertex(m, c.add(du).add(dv), n, uv)
+        let _ = b.vertex(m, c.sub(du).add(dv), n, uv)
+        b.inds.push(i); b.inds.push(i + 1u16); b.inds.push(i + 2u16)
+        b.inds.push(i); b.inds.push(i + 2u16); b.inds.push(i + 3u16)
+    }
+}
+
+/// Upright cylinder or cone, `h` tall and centred. A radius of 0 closes that end to a point.
+pub fn ModelBuilder.cylinder(mut b: ModelBuilder, top: f32, bottom: f32, h: f32, sides: u32, rgb: u32) {
+    let n = if sides < 3u32 { 3u32 } else if sides > 48u32 { 48u32 } else { sides }
+    if !b.room((n * 4u32 + 4u32).to_u64()) { return }
+    let uv = b.color_uv(rgb)
+    let m = b.world()
+    let slope = (bottom - top) / h
+    let y = h * 0.5f32
+    let first = b.verts.len().to_u16()
+    for i in 0u32..=n {
+        let (s, c) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / n.to_f32())
+        let normal = math.Vec3.new(s, slope, c)
+        let _ = b.vertex(m, math.Vec3.new(s * top, y, c * top), normal, uv)
+        let _ = b.vertex(m, math.Vec3.new(s * bottom, -y, c * bottom), normal, uv)
+    }
+    for i in 0u32..n {
+        let a = first + (i * 2u32).to_u16()
+        b.inds.push(a); b.inds.push(a + 1u16); b.inds.push(a + 3u16)
+        b.inds.push(a); b.inds.push(a + 3u16); b.inds.push(a + 2u16)
+    }
+    if top > 0.0f32 { b.disc(m, top, y, n, 1.0f32, uv) }
+    if bottom > 0.0f32 { b.disc(m, bottom, -y, n, -1.0f32, uv) }
+}
+
+fn ModelBuilder.disc(mut b: ModelBuilder, m: math.Mat4, r: f32, y: f32, n: u32, up: f32, uv: [f32; 2]) {
+    let normal = math.Vec3.new(0.0f32, up, 0.0f32)
+    let center = b.vertex(m, math.Vec3.new(0.0f32, y, 0.0f32), normal, uv)
+    for i in 0u32..n {
+        let (s, c) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / n.to_f32())
+        let _ = b.vertex(m, math.Vec3.new(s * r, y, c * r), normal, uv)
+    }
+    for i in 0u32..n {
+        let p = center + 1u16 + i.to_u16()
+        let q = center + 1u16 + ((i + 1u32) % n).to_u16()
+        b.inds.push(center)
+        if up > 0.0f32 {
+            b.inds.push(p); b.inds.push(q)
+        } else {
+            b.inds.push(q); b.inds.push(p)
+        }
+    }
+}
+
+/// Smooth sphere of radius 1. Scale it with `at_scaled`.
+pub fn ModelBuilder.sphere(mut b: ModelBuilder, sides: u32, rings: u32, rgb: u32) {
+    if !b.room(((sides + 1u32) * (rings + 1u32)).to_u64()) { return }
+    let uv = b.color_uv(rgb)
+    let m = b.world()
+    let first = b.verts.len().to_u16()
+    for j in 0u32..=rings {
+        let (sr, y) = std.f32.sin_cos(std.f32.PI * j.to_f32() / rings.to_f32())
+        for i in 0u32..=sides {
+            let (s, c) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / sides.to_f32())
+            let p = math.Vec3.new(s * sr, y, c * sr)
+            let _ = b.vertex(m, p, p, uv)
+        }
+    }
+    let row = (sides + 1u32).to_u16()
+    for j in 0u32..rings {
+        for i in 0u32..sides {
+            let a = first + j.to_u16() * row + i.to_u16()
+            b.inds.push(a); b.inds.push(a + row); b.inds.push(a + row + 1u16)
+            b.inds.push(a); b.inds.push(a + row + 1u16); b.inds.push(a + 1u16)
+        }
+    }
+}
+
+/// Ring of radius `r` and thickness `tube` around the y axis.
+pub fn ModelBuilder.torus(mut b: ModelBuilder, r: f32, tube: f32, sides: u32, rings: u32, rgb: u32) {
+    if !b.room(((sides + 1u32) * (rings + 1u32)).to_u64()) { return }
+    let uv = b.color_uv(rgb)
+    let m = b.world()
+    let first = b.verts.len().to_u16()
+    for i in 0u32..=sides {
+        let (s, c) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / sides.to_f32())
+        for j in 0u32..=rings {
+            let (t, u) = std.f32.sin_cos(std.f32.TAU * j.to_f32() / rings.to_f32())
+            let n = math.Vec3.new(s * u, t, c * u)
+            let _ = b.vertex(m, math.Vec3.new(s * (r + tube * u), tube * t, c * (r + tube * u)), n, uv)
+        }
+    }
+    let row = (rings + 1u32).to_u16()
+    for i in 0u32..sides {
+        for j in 0u32..rings {
+            let a = first + i.to_u16() * row + j.to_u16()
+            b.inds.push(a); b.inds.push(a + row); b.inds.push(a + row + 1u16)
+            b.inds.push(a); b.inds.push(a + row + 1u16); b.inds.push(a + 1u16)
+        }
+    }
+}
+
+const GOLDEN: f32 = 1.618034f32
+
+/// Flat-shaded icosahedron of radius 1. Each `detail` level splits every face in four.
+pub fn ModelBuilder.icosahedron(mut b: ModelBuilder, detail: u32, rgb: u32) {
+    let faces: [(u64, u64, u64); 20] = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+    for (p, q, r) in faces { b.split_face(ico_point(p), ico_point(q), ico_point(r), detail, rgb) }
+}
+
+fn ico_point(i: u64) -> math.Vec3 {
+    let sx = if i % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+    let sy = if i % 4u64 < 2u64 { GOLDEN } else { -GOLDEN }
+    let p = match i / 4u64 {
+        0u64 => math.Vec3.new(sx, sy, 0.0f32)
+        1u64 => math.Vec3.new(0.0f32, sx, sy)
+        _ => math.Vec3.new(sy, 0.0f32, sx)
+    }
+    p.normalize_or_zero()
+}
+
+fn ModelBuilder.split_face(mut b: ModelBuilder, p: math.Vec3, q: math.Vec3, r: math.Vec3, detail: u32, rgb: u32) {
+    if detail == 0u32 {
+        b.tri(p, q, r, rgb)
+        return
+    }
+    let pq = p.add(q).normalize_or_zero()
+    let qr = q.add(r).normalize_or_zero()
+    let rp = r.add(p).normalize_or_zero()
+    b.split_face(p, pq, rp, detail - 1u32, rgb)
+    b.split_face(pq, q, qr, detail - 1u32, rgb)
+    b.split_face(rp, qr, r, detail - 1u32, rgb)
+    b.split_face(pq, qr, rp, detail - 1u32, rgb)
+}
+
+/// Flat-shaded dodecahedron of radius 1: twelve pentagons, a good boulder once squashed.
+pub fn ModelBuilder.dodecahedron(mut b: ModelBuilder, rgb: u32) {
+    // Its corners are the face centres of the icosahedron, so each icosahedron corner becomes a
+    // pentagon around the direction it points in.
+    let faces: [(u64, u64, u64); 20] = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+    for v in 0u64..12u64 {
+        let axis = ico_point(v)
+        // Walk around the corner: from each face go to the one that shares its next edge.
+        let start = 0u64
+        for f in 0u64..20u64 {
+            let (p, q, r) = faces[f]
+            if p == v || q == v || r == v {
+                start = f
+                break
+            }
+        }
+        let ring: [math.Vec3; 5] = [math.Vec3.ZERO; 5]
+        let f = start
+        for k in 0u64..5u64 {
+            let (p, q, r) = faces[f]
+            ring[k] = ico_point(p).add(ico_point(q)).add(ico_point(r)).normalize_or_zero()
+            let ahead = if p == v { r } else if q == v { p } else { q }
+            for g in 0u64..20u64 {
+                let (s, t, u) = faces[g]
+                if (s == v && t == ahead) || (t == v && u == ahead) || (u == v && s == ahead) {
+                    f = g
+                    break
+                }
+            }
+        }
+        for k in 1u64..4u64 {
+            let n = ring[k].sub(ring[0]).cross(ring[k + 1u64].sub(ring[0]))
+            if n.dot(axis) >= 0.0f32 {
+                b.tri(ring[0], ring[k], ring[k + 1u64], rgb)
+            } else {
+                b.tri(ring[0], ring[k + 1u64], ring[k], rgb)
+            }
+        }
+    }
+}

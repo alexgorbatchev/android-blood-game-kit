@@ -8,6 +8,7 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | --- | --- |
 | `pkg/game_core` | Pure-Blood (`caps: []`) fixed-timestep clock, deterministic RNG, orbit / chase (`FollowCamera`) / 2D ortho (`OrthoCamera2D`) cameras, `ScreenShake`, `world_to_screen`, `ParticlePool`, `CalloutPool`, multi-touch `VirtualStick` & `ActionPad`, `Tween`/`Ease`/`SpringF32`, `TileMap` & `World2D` 2D physics, `TimeOfDay` / `AtmosphereSample` physical ephemeris & scattering, hierarchical `Skeleton` / `AnimClip` / `AnimPlayer` crossfade blending, `LevelData` parser, `CharacterController3D`, `TriggerWorld`, screen-ray picking, Nerd Stats, and palette/heat colors. |
 | `pkg/game_render` | Platform-neutral 3D/2D render & input FFI contract (`Scene3D`, `Scene3DCamera`, `Scene3DAtmosphere`, `Scene3DInstance` with `uv_rect` & alpha blending, up to 4 dynamic `PointLight`s, 64 meshes / 32 textures / 2048 instances), `SpriteAtlas` / `SpriteAnim`, GLB/OBJ model loader, camera-shake builder, and procedural cylinder mesh builder. |
+| `pkg/game_water` | Pure-Blood (`caps: []`) stylised water, ported from [Cozywater](https://github.com/LeanEntropy/cozywater) (MIT): `WaterLook` presets (`lake`, `pond`, `river`, `sea`), `Water` with the wave spectrum, surf and `height` queries for floating things, `WaterMap` (depth, shore distance and current from any ground function), `WakeField` (interactive ripples, wakes and foam), and the graded `surface_mesh` / `ground_mesh` builders. |
 | `pkg/game_audio` | Pure-Blood 16-voice 48 kHz stereo DSP SFX mixer (`thud`, `pop`, `blast`), PCM + IMA-ADPCM WAV (4:1) & QOA (5:1) codecs, low-RAM streaming `ImaAdpcmStream` & `QoaStream`, 3D `spatial_gain_pan`, resampled `ClipBank`, looping `MusicPlayer` with continuous audio-focus ducking, and `AudioOut` FFI contract. |
 | `pkg/game_platform` | Pure-Blood atomic key-value `SaveStore` (+ snapshot serialization & CRC-32 `BackupBundle` hex/binary export/import), bundled asset & image loader (PNG/JPEG/BMP/GIF/WebP/TGA), raw multi-touch `poll_touches`, `LifecycleEvent` callbacks, persistent crash/diagnostic log capture, haptics (`HapticKind`), accelerometer/gyroscope `SensorState` + `tilt_xy`, Android Back interception, keep-screen-on, and continuous OS audio-focus ducking contract (`PlatformHost`). |
 | `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, foldable `ViewportClass` responsive helpers, top bar, sliders, segmented controls, toggle rows, tool dock, `virtual_controls` twin-stick overlay, `ToastQueue` / `toast_overlay`, `scroll_list`, `text_field`, `StringTable` i18n, Nerd Stats overlay, `android-updater-kit` update card, `ScreenFlow` title/pause/game-over modals, and projected `world_callouts`). |
@@ -17,19 +18,19 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `examples/pile3d_headless` | Deterministic headless Metal screenshot runner (`just screenshots`) writing PNG frames directly via `image.png_encode` without opening a window. |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |
 | `examples/pile3d_mac` | Thin macOS desktop runner for `pile3d`. |
-| `examples/showcase` | Unified 6-scene **Blood Kit Showcase** app (`Pile 3D`, `Tilt Roll`, `2D Ortho`, `Arena 2D`, `World 3D`, `Kit Lab`) exercising every kit subsystem interactively, including hyper-realistic Time-of-Day PBR lighting (`Dawn`/`Noon`/`Golden`/`Night`), reflective chrome/gold materials, dusk lanterns, skeletal animation, level loading, trigger zones, streaming/3D spatial audio, CRC-32 save backups, scroll lists, text input, toasts, and i18n. |
-| `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 6 Showcase scenes (including Golden Hour, Noon, and Midnight World 3D renders) into `.tmp/screenshots/`. |
+| `examples/showcase` | Unified 7-scene **Blood Kit Showcase** app (`Pile 3D`, `Tilt Roll`, `2D Ortho`, `Arena 2D`, `World 3D`, `Kit Lab`, `Water` with eleven water scenes) exercising every kit subsystem interactively, including hyper-realistic Time-of-Day PBR lighting (`Dawn`/`Noon`/`Golden`/`Night`), reflective chrome/gold materials, dusk lanterns, skeletal animation, level loading, trigger zones, streaming/3D spatial audio, CRC-32 save backups, scroll lists, text input, toasts, and i18n. |
+| `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 7 Showcase scenes (including Golden Hour, Noon, and Midnight World 3D renders) into `.tmp/screenshots/`. Its binary takes `water [N...]` to render only the water scenes, or only those numbered. |
 | `examples/showcase_android` | Thin Android entrypoint, `android.env`, and custom adaptive launcher icon overlay (`io.github.alexgorbatchev.bloodkitshowcase`) for `showcase`. |
-| `examples/showcase_mac` | Thin macOS desktop runner for `showcase` (keys `1`–`6` switch scenes, `WASD` simulates tilt/movement, `J` jumps, `T`/`C` cycle Time-of-Day, `F`/`E` fire/dash). |
+| `examples/showcase_mac` | Thin macOS desktop runner for `showcase` (keys `1`–`7` switch scenes, `[` and `]` step through the water scenes, `WASD` simulates tilt/movement, `J` jumps, `T`/`C` cycle Time-of-Day, `F`/`E` fire/dash). |
 | `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` and a `std.hash` CRC-32 call in `fletch_2d` for Blood `0.0.26`). |
 
 ## Commands
 
 - `just setup` — fetch Blood package dependencies
 - `just check` — type- and ownership-check the full workspace
-- `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`, `game_hud`, `game_platform`)
+- `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`, `game_hud`, `game_platform`, `game_water`)
 - `just screenshots [GAME]` — render deterministic headless Metal 3D PNG frames (`pile3d` or `showcase`) into `.tmp/screenshots/` without opening a window
-- `just shaders` — recompile GLSL 3D & shadow shaders into `pkg/game_android/android/host/shaders_scene3d_spv.h` via `glslc`
+- `just shaders` — recompile the GLSL shaders into `pkg/game_android/android/host/shaders_scene3d_spv.h` via `glslc` and copy the shared water source into the Metal host
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk` (compiles `android-updater-kit` Java classes into `classes.dex` when `APP_MANIFEST_URL` is set)
 - `just install [GAME] [SERIAL]` — build, install via ADB, and launch on a connected arm64 Android device or emulator
@@ -91,6 +92,16 @@ APP_THEME="@style/GameKit"
 APP_MANIFEST_URL="https://github.com/OWNER/REPO/releases/latest/download/update.json"
 ```
 
+## Water
+
+`examples/showcase/scene_water.blood` shows the whole path:
+
+1. Build a `WaterMap` from the ground's height function and upload it with `Scene3D.upload_water_texture`. Upload `detail_texels()` once.
+2. Draw `surface_mesh` with material `MAT_WATER_SURFACE` and the ground with `MAT_SHORE`, which adds wet sand, the running film and caustics.
+3. Each frame, step the `WakeField`, upload its texels and pass `Water.params()` to `Scene3D.set_water`.
+
+`Water.height_at` returns the surface that the shader draws, so floating bodies stay on it.
+
 ## In-App Updates
 
 Set `APP_MANIFEST_URL` in `android.env` to enable self-updates via [`android-updater-kit`](https://github.com/alexgorbatchev/android-updater-kit). `blood-game-kit build` compiles the pinned updater Java classes into `classes.dex`, sets `android:hasCode="true"`, adds the required permissions and `MANIFEST_URL` meta-data, and packs `classes.dex` uncompressed alongside the native libraries. Call `game_android.start_updater()` on startup, poll `android_updater_kit.poll(...)` on tick, and render `game_hud.update_about_row` / `game_hud.update_card`.
@@ -105,3 +116,7 @@ RELEASE_KEYSTORE_PASS=... \
 RELEASE_KEY_ALIAS=... \
 just build pile3d
 ```
+
+## Third-Party Code
+
+The water and its demo scenes are ported from Cozywater by Ohad Barzilay (Civax) under the MIT License. See [LICENSES/cozywater.txt](LICENSES/cozywater.txt).

@@ -1,0 +1,205 @@
+namespace game_water
+
+// Ripple and foam textures, ported from Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)).
+// See LICENSES/cozywater.txt.
+
+pub const DETAIL_SIZE: u64 = 256u64
+
+/// Tiling value noise of `cells` cells along a side, 0..1.
+fn value_noise(mut dice: game_core.Dice, size: u64, cells: u64) -> Vec<f32> {
+    let lattice: Vec<f32> = Vec.with_capacity(cells * cells)
+    for _ in 0u64..(cells * cells) { lattice.push(dice.unit()) }
+    let out: Vec<f32> = Vec.with_capacity(size * size)
+    for y in 0u64..size {
+        let v = (y.to_f32() + 0.5f32) * cells.to_f32() / size.to_f32()
+        let j = v.floor().to_u64()
+        let fy = v - j.to_f32()
+        let wy = fy * fy * (3.0f32 - 2.0f32 * fy)
+        for x in 0u64..size {
+            let u = (x.to_f32() + 0.5f32) * cells.to_f32() / size.to_f32()
+            let i = u.floor().to_u64()
+            let fx = u - i.to_f32()
+            let wx = fx * fx * (3.0f32 - 2.0f32 * fx)
+            let i1 = (i + 1u64) % cells
+            let j1 = (j + 1u64) % cells
+            let top = mix(lattice[j * cells + i], lattice[j * cells + i1], wx)
+            let bottom = mix(lattice[j1 * cells + i], lattice[j1 * cells + i1], wx)
+            out.push(mix(top, bottom, wy))
+        }
+    }
+    move out
+}
+
+/// Tiling gradient noise with `px` by `py` cells, added to `out` as `gain * noise`, or as pointed
+/// ridges.
+fn add_gradient_noise(mut out: Vec<f32>, mut dice: game_core.Dice, size: u64, px: u64, py: u64, gain: f32, ridged: bool) {
+    let gx: Vec<f32> = Vec.with_capacity(px * py)
+    let gy: Vec<f32> = Vec.with_capacity(px * py)
+    for _ in 0u64..(px * py) {
+        gx.push(dice.spread(1.0f32))
+        gy.push(dice.spread(1.0f32))
+    }
+    for y in 0u64..size {
+        let v = (y.to_f32() + 0.5f32) * py.to_f32() / size.to_f32()
+        let j = v.floor().to_u64()
+        let fy = v - j.to_f32()
+        let wy = fade(fy)
+        let j1 = (j + 1u64) % py
+        for x in 0u64..size {
+            let u = (x.to_f32() + 0.5f32) * px.to_f32() / size.to_f32()
+            let i = u.floor().to_u64()
+            let fx = u - i.to_f32()
+            let i1 = (i + 1u64) % px
+            let a = gx[j * px + i] * fx + gy[j * px + i] * fy
+            let b = gx[j * px + i1] * (fx - 1.0f32) + gy[j * px + i1] * fy
+            let c = gx[j1 * px + i] * fx + gy[j1 * px + i] * (fy - 1.0f32)
+            let d = gx[j1 * px + i1] * (fx - 1.0f32) + gy[j1 * px + i1] * (fy - 1.0f32)
+            let s = mix(mix(a, b, fade(fx)), mix(c, d, fade(fx)), wy)
+            let o = y * size + x
+            out[o] = out[o] + gain * (if ridged { 0.5f32 - s.abs() * 1.6f32 } else { s })
+        }
+    }
+}
+
+fn fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+/// Replaces each value by the share of the values below it, 0..1.
+fn rank(mut v: Vec<f32>) {
+    let bins = 4096u64
+    let lo = v[0]
+    let hi = v[0]
+    for x in v {
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    let gain = (bins - 1u64).to_f32() / (if hi > lo { hi - lo } else { 1.0f32 })
+    let count: Vec<u32> = Vec.filled(bins, 0u32)
+    for x in v {
+        let b = ((x - lo) * gain).to_u64()
+        count[b] = count[b] + 1u32
+    }
+    let below: Vec<f32> = Vec.with_capacity(bins)
+    let sum = 0u32
+    for c in count {
+        below.push(sum.to_f32() / v.len().to_f32())
+        sum += c
+    }
+    for i in 0u64..v.len() {
+        v[i] = below[((v[i] - lo) * gain).to_u64()]
+    }
+}
+
+/// Distance to the nearest wall between bubbles of unequal size, `cells` along a side. The walls
+/// are bent by noise given as (gain, noise cells).
+fn bubble_walls(mut dice: game_core.Dice, size: u64, cells: u64, warp: [(f32, u64)]) -> Vec<f32> {
+    let px: Vec<f32> = Vec.with_capacity(cells * cells)
+    let py: Vec<f32> = Vec.with_capacity(cells * cells)
+    let pr: Vec<f32> = Vec.with_capacity(cells * cells)
+    for _ in 0u64..(cells * cells) {
+        px.push(dice.unit())
+        py.push(dice.unit())
+        let r = dice.unit()
+        pr.push(1.5f32 * r * r * r)
+    }
+    let bend_x: Vec<f32> = Vec.filled(size * size, 0.0f32)
+    let bend_y: Vec<f32> = Vec.filled(size * size, 0.0f32)
+    for (gain, noise_cells) in warp {
+        let nx = value_noise(mut dice, size, noise_cells)
+        let ny = value_noise(mut dice, size, noise_cells)
+        for i in 0u64..(size * size) {
+            bend_x[i] = bend_x[i] + gain * (nx[i] - 0.5f32)
+            bend_y[i] = bend_y[i] + gain * (ny[i] - 0.5f32)
+        }
+    }
+    let side = cells.to_i32()
+    let span = cells.to_f32()
+    let out: Vec<f32> = Vec.with_capacity(size * size)
+    for o in 0u64..(size * size) {
+        let u = ((o % size).to_f32() + 0.5f32) / size.to_f32() + bend_x[o]
+        let v = ((o / size).to_f32() + 0.5f32) / size.to_f32() + bend_y[o]
+        let x = (u * span).rem_euclid(span)
+        let y = (v * span).rem_euclid(span)
+        let ix = x.floor().to_i32()
+        let iy = y.floor().to_i32()
+        let near = 9.0f32
+        let next = 9.0f32
+        for dy in -3i32..=3i32 {
+            let row = ((iy + dy + side) % side) * side
+            for dx in -3i32..=3i32 {
+                let c = (row + (ix + dx + side) % side).to_u64()
+                let ax = x - (ix + dx).to_f32() - px[c]
+                let ay = y - (iy + dy).to_f32() - py[c]
+                let reach = next + pr[c]
+                let square = ax * ax + ay * ay
+                if square >= reach * reach { continue }
+                let d = square.sqrt() - pr[c]
+                if d < near {
+                    next = near
+                    near = d
+                } else if d < next {
+                    next = d
+                }
+            }
+        }
+        out.push(next - near)
+    }
+    rank(mut out)
+    move out
+}
+
+/// Foam lace, 0..1: the walls left between bubbles. Keeping the texels above 1 - d leaves the
+/// share d of the sheet, still joined up.
+fn lace(mut dice: game_core.Dice, size: u64) -> Vec<f32> {
+    let strands = bubble_walls(mut dice, size, 8u64, [(0.12f32, 4u64), (0.06f32, 11u64), (0.02f32, 31u64)])
+    let web = bubble_walls(mut dice, size, 26u64, [(0.03f32, 9u64), (0.016f32, 29u64), (0.008f32, 61u64)])
+    let broad = value_noise(mut dice, size, 5u64)
+    let middle = value_noise(mut dice, size, 12u64)
+    let fine = value_noise(mut dice, size, 37u64)
+    let swell_a = value_noise(mut dice, size, 6u64)
+    let swell_b = value_noise(mut dice, size, 17u64)
+    let out: Vec<f32> = Vec.with_capacity(size * size)
+    for i in 0u64..(size * size) {
+        let thin = clamp01(0.5f32 + 0.9f32 * (swell_a[i] - 0.5f32) + 0.5f32 * (swell_b[i] - 0.5f32))
+        let joined = 0.1f32 + 0.95f32 * web[i] + 0.25f32 * thin
+        let wall = if strands[i] < joined { strands[i] } else { joined }
+        out.push(-(wall + 0.22f32 * (broad[i] - 0.5f32 + 0.6f32 * (middle[i] - 0.5f32) + 0.35f32 * (fine[i] - 0.5f32))))
+    }
+    rank(mut out)
+    move out
+}
+
+/// Texels for `Scene3D.upload_water_texture(WATER_TEX_DETAIL, DETAIL_SIZE, DETAIL_SIZE, ..)`:
+/// slope of small crested waves in xy (RMS 1/3), smooth noise in z, foam lace in w.
+pub fn detail_texels() -> Vec<f32> {
+    let size = DETAIL_SIZE
+    let dice = game_core.Dice.seeded(9871u32)
+    let waves: Vec<f32> = Vec.filled(size * size, 0.0f32)
+    add_gradient_noise(mut waves, mut dice, size, 5u64, 8u64, 1.0f32, false)
+    add_gradient_noise(mut waves, mut dice, size, 9u64, 15u64, 0.55f32, true)
+    add_gradient_noise(mut waves, mut dice, size, 19u64, 28u64, 0.3f32, false)
+    let noise = value_noise(mut dice, size, 4u64)
+    let foam = lace(mut dice, size)
+    let out: Vec<f32> = Vec.with_capacity(size * size * 4u64)
+    let power = 0.0f32
+    for y in 0u64..size {
+        for x in 0u64..size {
+            let l = waves[y * size + (x + size - 1u64) % size]
+            let r = waves[y * size + (x + 1u64) % size]
+            let u = waves[((y + size - 1u64) % size) * size + x]
+            let d = waves[((y + 1u64) % size) * size + x]
+            power += (r - l) * (r - l) + (d - u) * (d - u)
+            out.push(r - l)
+            out.push(d - u)
+            out.push(noise[y * size + x])
+            out.push(foam[y * size + x])
+        }
+    }
+    let rms = (power / (2u64 * size * size).to_f32()).sqrt()
+    for i in 0u64..(size * size) {
+        out[i * 4u64] = out[i * 4u64] / (3.0f32 * rms)
+        out[i * 4u64 + 1u64] = out[i * 4u64 + 1u64] / (3.0f32 * rms)
+    }
+    move out
+}
