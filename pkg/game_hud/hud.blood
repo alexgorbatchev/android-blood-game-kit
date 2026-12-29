@@ -453,7 +453,7 @@ pub fn update_reason_text(reason: android_updater_kit.Reason) -> str {
         .Network => "The download stopped. Check your connection."
         .Storage => "There is not enough free space on this device."
         .Damaged => "The download arrived damaged."
-        .Rejected => "The download is not a newer version of this app."
+        .Rejected => "The package was rejected (wrong app, version, or signing key)."
         .Blocked => "This device does not allow the update."
         .Incompatible => "The new version does not run on this device."
         .System => "Android refused the update."
@@ -561,9 +561,9 @@ pub fn update_card<Msg>(
             act_lbl = "Ask again"
             dismiss_lbl = "Not now"
         }
-        .Failed { reason, .. } => {
+        .Failed { reason, detail, .. } => {
             title = "Not updated"
-            body_msg = update_reason_text(reason)
+            body_msg = if detail.len() > 0u64 { detail.clone() } else { update_reason_text(reason) }
             act_lbl = "Try again"
             dismiss_lbl = "Not now"
         }
