@@ -120,8 +120,10 @@ void main() {
     float inv_r2 = 1.0 / (RADIUS_M * RADIUS_M);
 
     float occ = 0.0;
-    for (int dir = 0; dir < 8; dir++) {
-        float phi = (float(dir) + ign1) * (PI * 0.25);
+    // Set while the GPU cannot keep up.
+    int dirs = (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u ? 4 : 8;
+    for (int dir = 0; dir < dirs; dir++) {
+        float phi = (float(dir) + ign1) * (2.0 * PI / float(dirs));
         vec2 dir_uv = vec2(cos(phi), sin(phi)) * rad_uv;
         float max_h = 0.0;
         for (int st = 1; st <= 3; st++) {
@@ -141,7 +143,7 @@ void main() {
         occ += max_h;
     }
 
-    float ao = pow(clamp(1.0 - (occ * (1.0 / 8.0)) * 1.18, 0.0, 1.0), 1.35);
+    float ao = pow(clamp(1.0 - (occ / float(dirs)) * 1.18, 0.0, 1.0), 1.35);
     // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
     ao = mix(ao, 1.0, smoothstep(60.0, 140.0, cam_dist));
 

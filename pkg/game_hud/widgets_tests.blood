@@ -312,3 +312,10 @@ test "scroll_list omits scrollbar thumb when items fit and text_field shows care
     // Scrollbar track (1, no thumb since max_offset == 0) + focused empty caret (1) = 2 paint rects
     assert v.decl.paints.len() == 2u64
 }
+
+test "scene_status_text says nothing once the scene is ready" {
+    assert scene_status_text(1u32).is_empty()
+    assert !scene_status_text(0u32).is_empty()
+    assert !scene_status_text(2u32).is_empty()
+    assert scene_status_text(0u32) != scene_status_text(2u32)
+}

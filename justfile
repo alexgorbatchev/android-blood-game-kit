@@ -9,8 +9,13 @@ setup:
 check:
     blood check
 
-test:
+test: test-host
     blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/ pkg/game_hud/ pkg/game_platform/ pkg/game_water/
+
+test-host:
+    mkdir -p .tmp
+    cc -std=c11 -Wall -Wextra -Werror -o .tmp/render_load_test scripts/tests/render_load_test.c -lm
+    .tmp/render_load_test
 
 screenshots game="pile3d":
     blood run {{game}}_headless.main --release

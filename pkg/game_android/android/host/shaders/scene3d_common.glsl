@@ -22,6 +22,11 @@ float ign_noise(vec2 xy) {
     return fract(52.9829189 * fract(dot(xy, vec2(0.06711056, 0.00583715))));
 }
 
+// Set while the GPU cannot keep up: fewer samples, a slightly plainer picture.
+bool simple_shading() {
+    return (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u;
+}
+
 // Pass 1: Contact-Hardening PCSS Directional Shadow (exact Metal v9 parity)
 // 8-tap rotated Vogel-disk blocker search -> penumbra [0.70..4.4] texels -> 16-tap Vogel-disk PCF
 float sample_shadow_pcss(vec4 lc, float ndl) {
@@ -35,6 +40,18 @@ float sample_shadow_pcss(vec4 lc, float ndl) {
     float receiver_z = proj.z - bias;
     vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
     float angle = ign_noise(gl_FragCoord.xy) * (2.0 * PI);
+
+    if (simple_shading()) {
+        // Four samples on a ring that turns from pixel to pixel, always equally soft.
+        float lit = 0.0;
+        vec2 arm = vec2(cos(angle), sin(angle)) * 1.4;
+        for (int i = 0; i < 4; i++) {
+            lit += (receiver_z <= texture(u_shadow_map, uv + arm * texel).r) ? 0.25 : 0.0;
+            arm = vec2(-arm.y, arm.x);
+        }
+        vec2 rim = min(uv, 1.0 - uv);
+        return mix(1.0, lit, smoothstep(0.0, 0.03, min(rim.x, rim.y)));
+    }
 
     float blocker_sum = 0.0;
     float blocker_cnt = 0.0;

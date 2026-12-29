@@ -87,6 +87,7 @@ pub struct Model {
     pub prev_buttons: u32 = 0u32
     pub stats: game_core.NerdStats
     pub chip: str = ""
+    pub scene_status: u32 = 1u32
     pub last_physics_ms: f32 = 0.0f32
     pub last_steps: u32 = 0u32
     pub updates: game_hud.Updates
@@ -445,6 +446,7 @@ pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game
     if m.chip.len() == 0u64 {
         m.chip = game_render.gpu_chip_name()
     }
+    m.scene_status = game_render.Scene3D.status()
     let tel = game_render.HostTelemetry {}
     game_render.Scene3D.telemetry(mut tel)
     let awake: u32 = 0u32
@@ -773,6 +775,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             }
             game_hud.world_callouts(mut v, projected.view_of())
         }
+
+        game_hud.scene_status_note(mut v, m.scene_status, m.vp_h)
 
         v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
         game_hud.top_bar_with_stats(

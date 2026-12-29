@@ -98,7 +98,7 @@ APP_MANIFEST_URL="https://github.com/OWNER/REPO/releases/latest/download/update.
 
 1. Build a `WaterMap` from the ground's height function and upload it with `Scene3D.upload_water_texture`. Upload `detail_texels()` once.
 2. Draw `surface_mesh`, as wide as `Water.view_range`, with material `MAT_WATER_SURFACE` and the ground with `MAT_SHORE`, which adds wet sand, the running film and caustics.
-3. Each frame, call `Water.step`, upload the texels of its `field` and pass `Water.params()` to `Scene3D.set_water`.
+3. Each frame, call `Water.step` for every fixed step, then `Water.drift` once with their total time. Upload the texels of its `field` and pass `Water.params()` to `Scene3D.set_water`.
 
 `Water.height_at` returns the surface that the shader draws, so a `Floater` stays on it.
 
@@ -107,7 +107,7 @@ Optional parts:
 - Set `Water.foam` to a `FoamMap` for surf foam that drifts with the water, and `Water.trail` to a `FoamTrail` for a fast boat. Upload their texels as `WATER_TEX_FOAM` and `WATER_TEX_TRAIL`.
 - Push a `Body` for each post or block that waves should lap at.
 - For a scene that travels, call `Water.follow` and move `origin_x` / `origin_z` with the camera. Subtract that origin from everything you draw.
-- `Water.quality` sets what the renderer spends on mirror image, refraction and foam. `Scene3D.set_scale` lowers the resolution of the 3D scene and leaves the interface sharp.
+- `Water.quality` sets what the renderer spends on mirror image, refraction and foam. `Scene3D.set_scale` lowers the resolution of the 3D scene and leaves the interface sharp. On Android the renderer also lowers resolution and detail by itself while the GPU cannot keep 60 fps, and raises them again when it can.
 
 ## In-App Updates
 

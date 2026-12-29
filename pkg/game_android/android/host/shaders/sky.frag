@@ -467,10 +467,14 @@ void main() {
 
         float t_start = ray_sphere_dist(r_cam, V.y, R_earth + h_base);
         float t_end   = min(ray_sphere_dist(r_cam, V.y, R_earth + h_top), t_start + 15000.0);
-        int kSteps = is_cubemap_pass ? 12 : 20;
+        // Set while the GPU cannot keep up.
+        bool simple = (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u;
+        int kSteps = (simple || is_cubemap_pass) ? 12 : 20;
         float dt = (t_end - t_start) / float(kSteps);
         // Hash jitter eliminates diagonal IGN hatching stripes in Midnight clouds
         float jitter = hash21(gl_FragCoord.xy + vec2(17.3, 31.7));
+        // Fewer steps leave more grain, so they are jittered less.
+        if (simple) jitter = 0.25 + 0.5 * jitter;
 
         bool sun_dom = (sun_int >= moon_int);
         vec3 dom_dir = sun_dom ? sun_dir : moon_dir;
@@ -500,13 +504,13 @@ void main() {
             if (d > 0.002) {
                 // 4-step directional light march toward sun/moon (stronger 0.0036 self-shadowing)
                 float tau = 0.0;
-                for (int ls = 0; ls < 4; ls++) {
+                for (int ls = 0; ls < 4; ls += simple ? 2 : 1) {
                     vec3 l_rel = rel_pos + dom_dir * l_dists[ls];
                     float l_r2 = dot(l_rel, l_rel);
                     float l_alt = 10.0 + l_rel.y + l_r2 * inv_2R;
                     float l_h = clamp((l_alt - h_base) * inv_h_span, 0.0, 1.0);
                     if (l_h < 0.995) {
-                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * l_ws[ls] * 0.0036;
+                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0)) * 0.0036;
                     }
                 }
                 // Beer-Powder multiple scattering + multi-scatter octave + dual-lobe HG + 1.45x silver lining

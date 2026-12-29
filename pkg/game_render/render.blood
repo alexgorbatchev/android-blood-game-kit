@@ -138,12 +138,20 @@ pub const BTN_X: u32 = 4u32
 pub const BTN_Y: u32 = 8u32
 pub const BTN_START: u32 = 64u32
 
+/// Android is still compiling the scene's shaders. Only the interface shows meanwhile.
+pub const STATUS_LOADING: u32 = 0u32
+pub const STATUS_READY: u32 = 1u32
+/// The graphics driver rejected a shader. The scene will not appear.
+pub const STATUS_FAILED: u32 = 2u32
+
 extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
     fn set_lights(lights: [PointLight]) = "game_render_set_lights"
     fn set_atmosphere(atmo: Scene3DAtmosphere) = "game_render_set_atmosphere"
     /// Share of the screen's resolution at which the scene is drawn, 0.25..1. The interface stays sharp.
     fn set_scale(scale: f32) = "game_render_set_scale"
+    /// Whether the scene can be drawn yet: `STATUS_LOADING`, `STATUS_READY` or `STATUS_FAILED`.
+    fn status() -> u32 = "game_render_status"
     fn set_water(params: [f32]) = "game_render_set_water"
     fn upload_water_texture(kind: u32, width: u32, height: u32, rgba: [f32]) -> u32 = "game_render_upload_water_texture"
     fn clear() = "game_render_clear"

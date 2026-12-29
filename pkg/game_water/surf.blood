@@ -30,11 +30,16 @@ fn surf_state(
     let shoal = 1.0f32 - ramp(0.0f32, look.surf_reach, shore)
     if top <= 0.0f32 || shoal <= 0.0f32 || depth <= 0.0f32 { return SurfState { psi } }
     let n = psi.floor()
-    let g = psi - n
     let a = bore_energy(n, group, noise, sets)
     let b = bore_energy(n + 1.0f32, group, noise, sets)
+    surf_shape(top * shoal, depth, psi, a, b)
+}
+
+/// The wave between the bores of energy `a` and `b`, `tall` metres high over water `depth` metres deep.
+fn surf_shape(tall: f32, depth: f32, psi: f32, a: f32, b: f32) -> SurfState {
+    let g = psi - psi.floor()
     let local = mix(a, b, g)
-    let raw = top * shoal * local * 0.7f32
+    let raw = tall * local * 0.7f32
     let cap = 0.42f32 * depth
     let breaking = ramp(0.4f32, 0.9f32, raw / cap)
     let front = 0.5f32 - 0.36f32 * breaking
@@ -48,9 +53,9 @@ fn surf_state(
     let scale = if raw > cap { cap / raw } else { 1.0f32 }
     let lip = ramp(1.0f32 - front * 0.6f32, 1.0f32, g) * b + (1.0f32 - ramp(0.0f32, 0.1f32, g)) * a
     SurfState {
-        height: top * shoal * scale * (profile - 0.5f32 * local),
+        height: tall * scale * (profile - 0.5f32 * local),
         crest: breaking * (if lip < 1.0f32 { lip } else { 1.0f32 }),
-        trail: breaking * a * (-1.3f32 * g).exp(),
+        trail: if breaking > 0.0f32 { breaking * a * (-1.3f32 * g).exp() } else { 0.0f32 },
         psi,
     }
 }

@@ -84,6 +84,11 @@ void game_host_record_render_stats(
 
 void game_host_set_activity(void *vm, void *activity);
 
+// Where compiled shaders are kept: the app's code cache, which Android empties at every update.
+// Empty when unknown. `internal_data_path` is the activity's.
+void game_host_set_shader_cache_dir(const char *internal_data_path);
+const char *game_host_shader_cache_dir(void);
+
 // Blood FFI entrypoints
 void game_host_poll_input(GameHostInput *out);
 void game_host_telemetry(GameHostTelemetry *out);

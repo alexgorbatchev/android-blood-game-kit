@@ -390,6 +390,40 @@ test "drifting foam is born in the surf and stays by the shore" {
     assert mass > 5.0f32
 }
 
+test "the foam map sees the same waves as the shader's surf" {
+    let look = WaterLook.sea()
+    let top = surf_forcing(look).height
+    let rate = 0.5f32
+    for i in 0u64..400u64 {
+        let v = i.to_f32()
+        let cycles = 3.0f32 + v * 0.37f32
+        let x = v * 0.71f32 - 90.0f32
+        let shore = (v % 23.0f32) * 0.3f32 - 1.0f32
+        let depth = 0.1f32 + (v % 7.0f32) * 0.2f32
+        let (along, group, noise) = surf_place(x, -x)
+        let want = surf_state(look, top, shore, depth, along, group, noise, cycles, rate)
+        let p = foam_place(x, -x, shore, depth, 1.0f32, 0.0f32)
+        let clock = cycles + 0.2f32 * (rate * cycles + group).sin()
+        let (got, energy) = foam_waves(p, BoreTable.new(cycles, rate), look, top, clock)
+        assert near(got.height, want.height, 1e-3f32) && near(got.crest, want.crest, 2e-2f32)
+        assert near(got.trail, want.trail, 1e-2f32) && near(got.psi, want.psi, 1e-4f32)
+        assert near(energy, bore_energy(want.psi.floor(), group, noise, rate), 1e-3f32)
+    }
+}
+
+test "drifting foam is worked out over several frames and changes at once" {
+    let look = WaterLook.sea()
+    let m = island_map()
+    let f = FoamMap.new(96u64, 0.0f32, 0.0f32, 24.0f32)
+    f.step(m, look, 0.016666668f32, 1.0f32)
+    assert f.turn == 1u64
+    let before = f.texels.clone()
+    f.step(m, look, 0.016666668f32, 1.01f32)
+    assert f.turn == 1u64 && f.texels == before
+    f.step(m, look, 0.016666668f32, 1.02f32)
+    assert f.turn == 2u64 && f.texels != before
+}
+
 test "waves throw foam on the seaward side of a post" {
     let w = Water.new(WaterLook.sea(), island_map(), still_field())
     w.add_post(0.0f32, 0.0f32, 0.4f32)

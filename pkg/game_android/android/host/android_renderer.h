@@ -26,9 +26,14 @@ typedef struct BloodAndroidRenderer BloodAndroidRenderer;
 struct AndroidImages;
 struct BloodAndroidFonts;
 
-// The host retains `window` via `ANativeWindow_acquire` for the entire lifetime of the
-// returned renderer until `destroy(r)` returns (even if `onNativeWindowDestroyed` fires
-// earlier), then releases it via `ANativeWindow_release`.
+// `status` bits. LOADING: something is still being prepared, so keep asking for frames. LOST: the
+// GPU was reset and this renderer cannot draw again; destroy it and create another.
+#define BLOOD_ANDROID_RENDERER_LOADING 1u
+#define BLOOD_ANDROID_RENDERER_LOST    2u
+
+// The host retains `window` via `ANativeWindow_acquire` from `create` or `attach` until `detach`
+// or `destroy` returns (even if `onNativeWindowDestroyed` fires earlier), then releases it via
+// `ANativeWindow_release`.
 typedef struct BloodAndroidRendererOps {
     BloodAndroidRenderer *(*create)(
         ANativeWindow *window,
@@ -79,6 +84,13 @@ typedef struct BloodAndroidRendererOps {
     // Borrowed until destroy. The activity retains uploads across window changes.
     void (*set_fonts)(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts);
     void (*set_images)(BloodAndroidRenderer *r, const struct AndroidImages *images);
+    // Optional, both or neither. Android takes the window away whenever the app leaves the screen.
+    // `detach` lets go of it and keeps the device, shaders, textures and meshes; `attach` goes on in
+    // the next window. After false from either, the renderer can only be destroyed.
+    bool (*detach)(BloodAndroidRenderer *r);
+    bool (*attach)(BloodAndroidRenderer *r, ANativeWindow *window, uint32_t width_px, uint32_t height_px, float scale);
+    // Optional; BLOOD_ANDROID_RENDERER_* bits.
+    uint32_t (*status)(BloodAndroidRenderer *r);
 } BloodAndroidRendererOps;
 
 #ifndef BLOOD_ANDROID_EXPORT

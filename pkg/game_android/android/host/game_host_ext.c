@@ -40,6 +40,19 @@ void game_host_set_activity(void *vm, void *activity) {
     atomic_store_explicit(&g_activity_ref, (uintptr_t)activity, memory_order_release);
 }
 
+static char g_shader_cache_dir[480];
+
+void game_host_set_shader_cache_dir(const char *internal_data_path) {
+    g_shader_cache_dir[0] = '\0';
+    const char *slash = internal_data_path ? strrchr(internal_data_path, '/') : NULL;
+    if (slash == NULL || slash == internal_data_path) return;
+    int n = snprintf(g_shader_cache_dir, sizeof(g_shader_cache_dir), "%.*s/code_cache",
+        (int)(slash - internal_data_path), internal_data_path);
+    if (n <= 0 || (size_t)n >= sizeof(g_shader_cache_dir)) g_shader_cache_dir[0] = '\0';
+}
+
+const char *game_host_shader_cache_dir(void) { return g_shader_cache_dir; }
+
 uint64_t game_host_vm_ptr(void) {
     return (uint64_t)atomic_load_explicit(&g_java_vm, memory_order_acquire);
 }

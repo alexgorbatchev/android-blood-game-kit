@@ -180,6 +180,28 @@ pub fn toast_overlay<Msg>(mut v: ui.View<Msg>, q: ToastQueue, top_y: f32) {
     }
 }
 
+/// A pill in the middle of the screen that says why the scene is not there. `status` is
+/// `Scene3D.status()`; nothing is drawn once the scene is ready.
+pub fn scene_status_note<Msg>(mut v: ui.View<Msg>, status: u32, vp_h: f32) {
+    let text = scene_status_text(status)
+    if text.len() == 0u64 { return }
+    let q = ToastQueue.new()
+    q.push(text, 0x5fd4f0u32, 10.0f32)
+    // Past its fade-in, so that it does not blink.
+    q.step(1.0f32)
+    v.col("scene_status", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        toast_overlay(mut v, q, vp_h * 0.5f32 - 14.0f32)
+    }
+}
+
+pub fn scene_status_text(status: u32) -> str {
+    match status {
+        0u32 => "Preparing graphics…"
+        1u32 => ""
+        _ => "This device cannot draw the 3D scene"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Scrollable List
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ Package {
             "game_render_set_lights",
             "game_render_set_atmosphere",
             "game_render_set_scale",
+            "game_render_status",
             "game_render_set_water",
             "game_render_upload_water_texture",
             "game_host_top_inset_dp",

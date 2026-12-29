@@ -8,6 +8,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "pipeline_cache_vk.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +41,11 @@ extern "C" {
 #define SCENE3D_MAT_SHORE        11u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
+
+// What `game_render_status` returns.
+#define SCENE3D_LOADING          0u
+#define SCENE3D_READY            1u
+#define SCENE3D_FAILED           2u
 
 #define SCENE3D_MAX_INSTANCES    2048u
 #define SCENE3D_MAX_POINT_LIGHTS 4u
@@ -146,6 +153,7 @@ typedef struct Scene3DVkFns {
     PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
     PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
     PFN_vkCmdDrawIndexed CmdDrawIndexed;
+    PFN_vkCmdClearAttachments CmdClearAttachments;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
     PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 } Scene3DVkFns;
@@ -154,7 +162,12 @@ Scene3DVk *scene3d_vk_create(
     VkPhysicalDevice phys_device,
     VkDevice device,
     const VkPhysicalDeviceMemoryProperties *mem_props,
-    const Scene3DVkFns *fns);
+    const Scene3DVkFns *fns,
+    PipelineCacheVk *cache);
+
+// Compiles the scene's shaders on threads of its own. Call it once, after every pipeline the
+// interface needs: a driver may make one compilation wait for another.
+bool scene3d_vk_start_compiling(Scene3DVk *s);
 
 bool scene3d_vk_on_swapchain(
     Scene3DVk *s,
@@ -164,9 +177,19 @@ bool scene3d_vk_on_swapchain(
     VkFormat color_format,
     bool encoded);
 
-// True when `game_render_set_scale` asked for another resolution than the targets have. The caller
-// waits for the device and calls `scene3d_vk_on_swapchain` again.
+// Tells the scene how long the GPU worked on a frame and how long after the one
+// before it came. A GPU that is too slow then gets a smaller scene; see `render_load.h`.
+void scene3d_vk_frame_time(const Scene3DVk *s, float gpu_ms, float interval_ms);
+
+// The size the scene is drawn at.
+VkExtent2D scene3d_vk_extent(const Scene3DVk *s);
+
+// True when the scene should have another resolution than its targets do. The caller waits for the
+// device and calls `scene3d_vk_on_swapchain` again.
 bool scene3d_vk_wants_rescale(const Scene3DVk *s);
+
+// True while the scene waits for its shaders and nothing else would ask for the next frame.
+bool scene3d_vk_wants_frame(const Scene3DVk *s);
 
 void scene3d_vk_destroy_swapchain(Scene3DVk *s);
 void scene3d_vk_destroy(Scene3DVk *s);
@@ -184,6 +207,7 @@ void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
 void game_render_set_atmosphere(const Scene3DAtmosphere *atmo);
 void game_render_set_scale(float scale);
 void game_render_clear(void);
+uint32_t game_render_status(void);
 uint32_t game_render_upload_mesh(
     uint32_t slot,
     const Scene3DVertex *verts,

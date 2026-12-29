@@ -429,7 +429,7 @@ BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
     };
 
     VkPipeline pipe_tmp = VK_NULL_HANDLE;
-    rc = vk->CreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1u, &pci, NULL, &pipe_tmp);
+    rc = vk->CreateGraphicsPipelines(vk->device, vk->cache, 1u, &pci, NULL, &pipe_tmp);
     vk->DestroyShaderModule(vk->device, frag, NULL);
     vk->DestroyShaderModule(vk->device, vert, NULL);
     if (rc != VK_SUCCESS) {

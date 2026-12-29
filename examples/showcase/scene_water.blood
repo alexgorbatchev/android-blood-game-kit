@@ -236,6 +236,7 @@ pub struct WaterDemo {
     /// Whether the scenery exists, and whether the renderer has it.
     built: bool = false
     uploaded: bool = false
+    foam_sent: u64 = 0u64
     detail_sent: bool = false
     /// Whether the renderer draws water at the moment.
     shown: bool = false
@@ -1373,6 +1374,7 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
         // Leaves nothing of the last scene when this one has no foam map or trail.
         let none: [f32; 4] = [0.0f32; 4]
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, 1u32, 1u32, none)
+        w.foam_sent = 0u64
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, 1u32, 1u32, none)
     }
     let n = w.water.field.n.to_u32()
@@ -1380,7 +1382,8 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
     let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
     if w.water.foam is .Some(f) {
         let side = f.n.to_u32()
-        if w.water.quality.drifting_foam {
+        if w.water.quality.drifting_foam && f.turn != w.foam_sent {
+            w.foam_sent = f.turn
             let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, side, side, f.texels)
         }
     }

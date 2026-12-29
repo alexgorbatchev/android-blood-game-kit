@@ -406,14 +406,15 @@ float sample_point_shadow(int li, vec3 world_pos, vec3 N, vec3 light_pos, float 
     float a = ign_noise(gl_FragCoord.xy + vec2(float(li) * 19.3, 7.1)) * (2.0 * PI);
     vec2 pcf_rad = tile_tex * mix(0.55, 2.20, clamp(ma / 7.5, 0.0, 1.0));
     float vis = 0.0;
-    for (int k = 0; k < 12; k++) {
-        float r = sqrt((float(k) + 0.5) * (1.0 / 12.0));
+    int taps = simple_shading() ? 4 : 12;
+    for (int k = 0; k < taps; k++) {
+        float r = sqrt((float(k) + 0.5) / float(taps));
         float theta = float(k) * GOLDEN_ANGLE + a;
         vec2 rot = vec2(cos(theta), sin(theta)) * r * pcf_rad;
         float sd = texture(u_point_shadow_atlas, clamp(base_uv + rot, clamp_lo, clamp_hi)).r;
         vis += (ref_z <= sd) ? 1.0 : 0.0;
     }
-    return vis * (1.0 / 12.0);
+    return vis / float(taps);
 }
 
 // Pass 3: Box-Projected Parallax Correction against courtyard bounds (-13,-0.2,-13)..(13,11,13)
@@ -742,6 +743,10 @@ PbrTriSample sample_pbr_triplanar(uint layer, float scale, vec3 wp, vec3 geom_N)
     vec3 an = abs(geom_N);
     vec3 w = pow(max(an, vec3(1e-4)), vec3(4.0));
     w /= max(w.x + w.y + w.z, 1e-5);
+    if (simple_shading()) {
+        // Only the texture that faces the surface most.
+        w = (w.x > w.y && w.x > w.z) ? vec3(1.0, 0.0, 0.0) : (w.y > w.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+    }
 
     const float du = 1.0 / 512.0;
     float lf = float(layer);
@@ -982,8 +987,11 @@ void main() {
 
     // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
     if (is_alpha && is_unlit) alpha *= smoothstep(2.0, 9.0, distance(ubo.eye_and_flags.xyz, v_world_pos));
+    // Not `discard`: its mere presence stops the GPU from skipping hidden solid surfaces.
     if (is_alpha && alpha <= 0.001) {
-        discard;
+        out_color = vec4(0.0);
+        out_nr = vec4(0.0);
+        return;
     }
 
     float emissive = max(v_mat.z, 0.0);

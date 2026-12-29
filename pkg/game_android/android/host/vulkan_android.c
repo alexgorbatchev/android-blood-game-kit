@@ -21,7 +21,8 @@
 //   on error.
 // - `VK_ERROR_DEVICE_LOST` (or a failed `vkDeviceWaitIdle` during mid-flight recovery) is
 //   latched terminally so subsequent `present` calls return 0 without incrementing
-//   `dropped_frames` or rescheduling vsync retries.
+//   `dropped_frames` or rescheduling vsync retries. `status` reports it, and the host then
+//   replaces the renderer.
 // - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
 // - `window` is retained by the host across `create..destroy` per `android_renderer.h`.
 #ifndef _POSIX_C_SOURCE
@@ -121,11 +122,12 @@ typedef struct VkChosenFormat {
     X(CreateShaderModule) X(DestroyShaderModule) \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) \
     X(CreateGraphicsPipelines) X(DestroyPipeline) \
+    X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) \
     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) \
     X(CmdBindPipeline) X(CmdPushConstants) X(CmdBindVertexBuffers) X(CmdDraw) \
-    X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
+    X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdClearAttachments) \
     X(QueueSubmit) X(CreateSemaphore) X(DestroySemaphore) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
@@ -259,6 +261,7 @@ struct BloodAndroidRenderer {
     const AndroidImages *images;
     VkPipeline pipeline;
     BloodVkText *text_pass;
+    PipelineCacheVk *pipeline_cache;
     Scene3DVk *scene3d;
     QuadInst *quad_scratch;
     TextRun *text_run_scratch;
@@ -268,6 +271,7 @@ struct BloodAndroidRenderer {
     BloodVkFrame frames[BLOOD_VK_FRAMES];
     uint64_t dropped_frames;
     uint64_t wait_ns;
+    uint64_t last_frame_ns;
 };
 
 _Static_assert(BLOOD_VK_FRAMES == BLOOD_VK_TEXT_FRAMES, "frame slot count mismatch");
@@ -788,7 +792,7 @@ static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
         .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = card ? r->card.layout : r->pipeline_layout, .renderPass = r->render_pass,
     };
     VkPipeline pipe_tmp = VK_NULL_HANDLE;
-    rc = r->vk.CreateGraphicsPipelines(r->device, VK_NULL_HANDLE, 1u, &ci, NULL, &pipe_tmp);
+    rc = r->vk.CreateGraphicsPipelines(r->device, pipeline_cache_handle(r->pipeline_cache), 1u, &ci, NULL, &pipe_tmp);
     r->vk.DestroyShaderModule(r->device, frag, NULL);
     r->vk.DestroyShaderModule(r->device, vert, NULL);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
@@ -1205,6 +1209,15 @@ fail:
     r->surface_recreate_pending = false;
     if (!counted && !r->device_lost) r->recreate_fails++;
     if (r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS) r->device_lost = true;
+    return false;
+}
+
+// Gives the 3D scene targets of another size. The swapchain stays, so nothing flickers.
+static bool vk_rescale_scene(BloodAndroidRenderer *r) {
+    VkResult rc = r->vk.DeviceWaitIdle(r->device);
+    if (rc != VK_SUCCESS) { r->device_lost = true; return false; }
+    if (scene3d_vk_on_swapchain(r->scene3d, r->image_views, r->image_count, r->extent, r->view_format, vk_encoded(r->view_format))) return true;
+    r->swapchain_dirty = true;
     return false;
 }
 
@@ -2221,6 +2234,8 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
                 if (f->image_available != VK_NULL_HANDLE && r->vk.DestroySemaphore != NULL) r->vk.DestroySemaphore(r->device, f->image_available, NULL);
                 if (f->cmd_pool != VK_NULL_HANDLE && r->vk.DestroyCommandPool != NULL) r->vk.DestroyCommandPool(r->device, f->cmd_pool, NULL);
             }
+            pipeline_cache_close(r->pipeline_cache);
+            r->pipeline_cache = NULL;
             if (r->vk.DestroyDevice != NULL) r->vk.DestroyDevice(r->device, NULL);
         } else {
 #if defined(__ANDROID__)
@@ -2281,6 +2296,15 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     r->device = dev_tmp;
     if (!vk_load_device(r)) goto fail;
     r->vk.GetDeviceQueue(r->device, r->queue_family, 0u, &r->queue);
+    {
+        VkPhysicalDeviceProperties props;
+        r->vk.GetPhysicalDeviceProperties(r->phys_device, &props);
+        const PipelineCacheFns cfns = {
+            .CreatePipelineCache = r->vk.CreatePipelineCache, .DestroyPipelineCache = r->vk.DestroyPipelineCache,
+            .GetPipelineCacheData = r->vk.GetPipelineCacheData,
+        };
+        r->pipeline_cache = pipeline_cache_open(r->device, &props, &cfns, game_host_shader_cache_dir());
+    }
     if (!vk_create_frames(r) || !vk_create_pixel_sets(r)) goto fail;
     VkPipelineLayout layout_tmp = VK_NULL_HANDLE;
     if (r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp) != VK_SUCCESS) goto fail;
@@ -2310,9 +2334,10 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
             .CmdPushConstants = r->vk.CmdPushConstants,
             .CmdBindVertexBuffers = r->vk.CmdBindVertexBuffers,
             .CmdBindIndexBuffer = r->vk.CmdBindIndexBuffer, .CmdDrawIndexed = r->vk.CmdDrawIndexed,
+            .CmdClearAttachments = r->vk.CmdClearAttachments,
             .CmdPipelineBarrier = r->vk.CmdPipelineBarrier, .CmdCopyBufferToImage = r->vk.CmdCopyBufferToImage,
         };
-        r->scene3d = scene3d_vk_create(r->phys_device, r->device, &r->mem_props, &sfns);
+        r->scene3d = scene3d_vk_create(r->phys_device, r->device, &r->mem_props, &sfns, r->pipeline_cache);
         if (r->scene3d == NULL) goto fail;
     }
     if (r->timestamp_valid_bits > 0u && r->timestamp_period > 0.0f &&
@@ -2332,7 +2357,7 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     if (!card_ensure_pipeline(r) && r->device_lost) goto fail;
     JavaVM *vm = vk_copy_jvm();
     if (vm != NULL) {
-        BloodVkTextVk tvk = { .encoded = vk_encoded(r->view_format), .device = r->device, .mem_props = r->mem_props };
+        BloodVkTextVk tvk = { .cache = pipeline_cache_handle(r->pipeline_cache), .encoded = vk_encoded(r->view_format), .device = r->device, .mem_props = r->mem_props };
 #define BLOOD_VK_COPY_TEXT_FN(s) tvk.s = r->vk.s;
         BLOOD_VK_TEXT_FNS(BLOOD_VK_COPY_TEXT_FN)
 #undef BLOOD_VK_COPY_TEXT_FN
@@ -2350,10 +2375,47 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
         }
 #endif
     }
+    if (!scene3d_vk_start_compiling(r->scene3d)) goto fail;
     return r;
 fail:
     blood_vk_destroy(r);
     return NULL;
+}
+
+static bool blood_vk_detach(BloodAndroidRenderer *r) {
+    if (r == NULL || r->device == VK_NULL_HANDLE || r->device_lost) return false;
+    if (!vk_wait_all_acquire_fences(r) || r->vk.DeviceWaitIdle(r->device) != VK_SUCCESS || r->device_lost) {
+        r->device_lost = true;
+        return false;
+    }
+    vk_destroy_swapchain(r);
+    if (r->surface != VK_NULL_HANDLE) {
+        r->vk.DestroySurfaceKHR(r->instance, r->surface, NULL);
+        r->surface = VK_NULL_HANDLE;
+    }
+    r->window = NULL;
+    return true;
+}
+
+static bool blood_vk_attach(
+    BloodAndroidRenderer *r, ANativeWindow *window, uint32_t w_px, uint32_t h_px, float scale) {
+    if (r == NULL || r->device_lost || window == NULL || w_px == 0u || h_px == 0u ||
+        !isfinite(scale) || scale <= 0.0f) return false;
+    r->window = window;
+    r->width_px = w_px; r->height_px = h_px;
+    if (r->scale != scale) {
+        r->scale = scale;
+        if (r->text_pass != NULL && !r->text_disabled) blood_vk_text_set_scale(r->text_pass, scale);
+    }
+    r->recreate_fails = 0u;
+    r->surface_recreate_pending = false;
+    return vk_recreate_swapchain(r);
+}
+
+static uint32_t blood_vk_status(BloodAndroidRenderer *r) {
+    if (r == NULL) return 0u;
+    if (r->device_lost) return BLOOD_ANDROID_RENDERER_LOST;
+    return scene3d_vk_wants_frame(r->scene3d) ? BLOOD_ANDROID_RENDERER_LOADING : 0u;
 }
 
 static void blood_vk_resize(BloodAndroidRenderer *r, uint32_t w_px, uint32_t h_px, float scale) {
@@ -2598,7 +2660,9 @@ static uint64_t blood_vk_present(
     uint64_t w0 = vk_now_ns();
     VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
     vk_add_wait_ns(r, w0);
+    const uint64_t fence_ns = vk_now_ns() - w0;
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+    float gpu_ms = -1.0f;
     if (f->ts_written && r->ts_pool != VK_NULL_HANDLE) {
         f->ts_written = false;
         uint64_t ts[2] = { 0u, 0u };
@@ -2608,10 +2672,20 @@ static uint64_t blood_vk_present(
             if (ts[1] >= ts[0]) {
                 uint64_t dt_ns = (uint64_t)((double)(ts[1] - ts[0]) * (double)r->timestamp_period);
                 game_host_add_gpu_time_ns(dt_ns);
+                gpu_ms = (float)((double)dt_ns / 1e6);
             }
         }
     }
-    if (r->scene3d != NULL && scene3d_vk_wants_rescale(r->scene3d)) r->swapchain_dirty = true;
+    {
+        const uint64_t now = vk_now_ns();
+        const float interval_ms = r->last_frame_ns != 0uLL ? (float)((double)(now - r->last_frame_ns) / 1e6) : 0.0f;
+        r->last_frame_ns = now;
+        // A GPU that cannot time itself is taken to be the slow part when it was waited for.
+        if (r->ts_pool == VK_NULL_HANDLE) gpu_ms = fence_ns > 2000000uLL ? interval_ms : 0.0f;
+        if (gpu_ms >= 0.0f) scene3d_vk_frame_time(r->scene3d, gpu_ms, interval_ms);
+    }
+    if (!r->swapchain_dirty && r->swapchain != VK_NULL_HANDLE && scene3d_vk_wants_rescale(r->scene3d) &&
+        !vk_rescale_scene(r)) goto drop;
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -2726,7 +2800,8 @@ static uint64_t blood_vk_present(
             int64_t dns = ((int64_t)t1.tv_sec - (int64_t)t0.tv_sec) * 1000000000LL + ((int64_t)t1.tv_nsec - (int64_t)t0.tv_nsec);
             float total_ms = dns > 0 ? (float)((double)dns / 1000000.0) : 0.0f;
             float ui_ms = total_ms > r->last_scene3d_ms ? (total_ms - r->last_scene3d_ms) : 0.0f;
-            game_host_record_render_stats(r->extent.width, r->extent.height, r->last_scene3d_ms, ui_ms, 0.0f, 1u, 1u);
+            const VkExtent2D scene = scene3d_vk_extent(r->scene3d);
+            game_host_record_render_stats(scene.width, scene.height, r->last_scene3d_ms, ui_ms, 0.0f, 1u, 1u);
         }
     }
     if (r->text_pass != NULL && !r->text_disabled && tprep.has_upload) blood_vk_text_commit_submit(r->text_pass, true);
@@ -2802,6 +2877,9 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .on_activity_create = blood_vk_on_activity_create,
     .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
+    .detach = blood_vk_detach,
+    .attach = blood_vk_attach,
+    .status = blood_vk_status,
 };
 
 uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *r) {

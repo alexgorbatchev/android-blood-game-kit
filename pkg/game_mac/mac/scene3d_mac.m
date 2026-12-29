@@ -381,6 +381,9 @@ static uint16_t half_from_float(float f) {
 
 uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len);
 
+// The Metal shaders are compiled before the first frame, so the scene is always ready.
+uint32_t game_render_status(void) { return 1u; }
+
 // Share of the screen's resolution at which the scene is drawn. The interface keeps all of it.
 void game_render_set_scale(float scale) {
     if (!(scale > 0.0f)) return;
@@ -2581,9 +2584,8 @@ fragment MainFsOut main_fs(
 
     // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
     if (is_alpha && is_unlit) alpha *= smoothstep(2.0f, 9.0f, distance(ubo.eye_and_flags.xyz, in.world_pos));
-    if (is_alpha && alpha <= 0.001f) {
-        discard_fragment();
-    }
+    // Not `discard_fragment()`: its mere presence stops the GPU from skipping hidden solid surfaces.
+    if (is_alpha && alpha <= 0.001f) return MainFsOut { float4(0.0f), float4(0.0f) };
 
     float emissive = max(in.mat.z, 0.0f);
     bool sky_on = ubo.atmo_sky_params.x > 0.5f;

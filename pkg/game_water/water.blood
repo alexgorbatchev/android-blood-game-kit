@@ -131,18 +131,22 @@ pub fn Water.step(mut w: Water, dt: f32) {
     let most = 0.01f32 * dt
     // Slow, so that the rings keep moving out while the waves change.
     w.sea = if w.sea < 0.0f32 { sea } else if sea > w.sea + most { w.sea + most } else if sea < w.sea - most { w.sea - most } else { sea }
-    if w.quality.drifting_foam && foam_carry(w.look) > 0.0f32 {
-        match move std.mem.replace(mut w.foam, .None) {
-            .Some(foam) => {
-                foam.step(w.map, w.look, dt, w.cycles)
-                w.foam = .Some(move foam)
-            }
-            .None => {}
-        }
-    }
     let wind = w.wind
     let strength = w.rebound
     w.field.step(dt, w.look.wake_foam) { x, z => sum_waves(wind, x, z) * strength }
+}
+
+/// Moves the drifting foam on by `dt` seconds. Call it once per frame, after the steps of that frame:
+/// it is the most work here, and a slow frame needs no more of it than a quick one.
+pub fn Water.drift(mut w: Water, dt: f32) {
+    if !w.quality.drifting_foam || foam_carry(w.look) <= 0.0f32 { return }
+    match move std.mem.replace(mut w.foam, .None) {
+        .Some(foam) => {
+            foam.step(w.map, w.look, dt, w.cycles)
+            w.foam = .Some(move foam)
+        }
+        .None => {}
+    }
 }
 
 /// Size (significant amplitude, m) of the waves in the open water beside the bodies.

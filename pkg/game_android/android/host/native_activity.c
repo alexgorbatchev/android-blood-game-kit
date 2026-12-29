@@ -48,6 +48,8 @@
 // `activity->internalDataPath`.
 #define BLOOD_ANDROID_MAX_SNAPSHOT_BYTES    (512u * 1024u)
 #define BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS 4u
+// A renderer that has drawn for this long counts as working again.
+#define BLOOD_ANDROID_RENDERER_STABLE_NS 2000000000uLL
 #define BLOOD_ANDROID_DRAG_SLOP_DP          7.0f
 #define BLOOD_ANDROID_WHEEL_NOTCH_DP        24.0f
 #define BLOOD_ANDROID_MIN_SCALE             0.5f
@@ -121,6 +123,13 @@ typedef struct BloodAndroidHost {
     AndroidImages               images;
     BloodAndroidFonts           fonts;
     bool                        has_renderer;
+    // The renderer let go of a window that is gone and waits for the next one.
+    bool                        renderer_parked;
+    // Renderers that failed or were lost in a row, and when the last one did.
+    uint32_t                    renderer_fails;
+    uint64_t                    renderer_failed_ns;
+    bool                        renderer_retry_posted;
+    uint64_t                    window_shown_ns;
     bool                        dragging;
     // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
     // `sliding`: sideways movement locked this touch to the control instead of scrolling.
@@ -435,12 +444,32 @@ static void blood_android_retire_renderer(BloodAndroidHost *host) {
     BloodAndroidRetiredNode *node = host->renderer_retire_node;
     host->renderer = NULL;
     host->has_renderer = false;
+    host->renderer_parked = false;
     host->renderer_retire_node = NULL;
     memset(&host->renderer_ops, 0, sizeof(host->renderer_ops));
     if (node == NULL) return;
     node->renderer = r;
     node->ops = ops;
     blood_android_push_retired_node(host, node);
+}
+
+// Keeps the renderer for the next window. Rebuilding it takes seconds on a slow phone, and Android
+// offers to close an app that spends them on the UI thread. Without `detach`, or while a call into
+// the renderer is still on the stack, it is retired as before.
+static void blood_android_park_renderer(BloodAndroidHost *host) {
+    if (host == NULL || host->renderer == NULL || host->renderer_parked) return;
+    BloodAndroidRetiredNode *node = host->renderer_retire_node;
+    if (node == NULL || host->renderer_ops.detach == NULL || host->renderer_ops.attach == NULL ||
+        host->event_in_flight || host->configure_in_flight || host->draining_retired ||
+        !host->renderer_ops.detach(host->renderer)) {
+        blood_android_retire_renderer(host);
+        return;
+    }
+    host->renderer_parked = true;
+    if (node->window != NULL) {
+        ANativeWindow_release(node->window);
+        node->window = NULL;
+    }
 }
 
 static BloodAndroidRetiredNode *blood_android_pop_retired(BloodAndroidHost *host) {
@@ -455,6 +484,7 @@ static BloodAndroidRetiredNode *blood_android_pop_retired(BloodAndroidHost *host
 }
 
 static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool force_resize);
+static void blood_android_retry_renderer(BloodAndroidHost *host);
 static bool blood_android_dispatch_pinned(
     BloodAndroidHost *host, uint32_t kind, uint32_t mods, int32_t a, int32_t b,
     uint64_t now_ns, const uint8_t *text, size_t text_len, bool allow_paused);
@@ -944,7 +974,10 @@ static bool blood_android_dispatch_pinned(
         return !host->destroyed;
     }
 
-    host->wants_frame = host->retry || ((req & BLOOD_ANDROID_REQ_WANTS_FRAME) != 0u);
+    // A renderer that is loading or lost needs the next frame callback whatever the app wants.
+    bool renderer_wants = host->renderer != NULL && !host->renderer_parked &&
+        host->renderer_ops.status != NULL && host->renderer_ops.status(host->renderer) != 0u;
+    host->wants_frame = host->retry || renderer_wants || ((req & BLOOD_ANDROID_REQ_WANTS_FRAME) != 0u);
     if (host->wants_frame && !host->frame_posted) {
         blood_android_schedule_frame(host);
         if (host->destroyed || host->stopped ||
@@ -967,6 +1000,17 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
     if (host == NULL) return;
     blood_android_pin(host);
     host->frame_posted = false;
+    if (host->renderer != NULL && !host->renderer_parked && host->renderer_ops.status != NULL &&
+        !host->configure_in_flight && !host->draining_retired && !host->event_in_flight &&
+        (host->renderer_ops.status(host->renderer) & BLOOD_ANDROID_RENDERER_LOST) != 0u) {
+        __android_log_print(ANDROID_LOG_WARN, BLOOD_ANDROID_LOG_TAG, "The GPU was reset; starting a new renderer");
+        blood_android_retire_renderer(host);
+        host->configured = false;
+        blood_android_retry_renderer(host);
+        // The unpin below destroys the old renderer first and then configures the window.
+        (void)blood_android_unpin(host);
+        return;
+    }
     if (!host->configure_in_flight && !host->draining_retired && !host->trapped &&
         !host->event_in_flight && host->retired_head == NULL) {
         if (host->configure_pending && !host->stopped && !host->destroyed &&
@@ -990,6 +1034,55 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
         }
     }
     (void)blood_android_unpin(host);
+}
+
+static void blood_android_retry_now(void *data) {
+    BloodAndroidHost *host = blood_android_host_from_token((uint64_t)(uintptr_t)data);
+    if (host == NULL) return;
+    host->renderer_retry_posted = false;
+    if (host->renderer != NULL || host->stopped || host->destroyed || host->trapped || host->window == NULL) return;
+    blood_android_pin(host);
+    host->configure_pending = true;
+    host->configure_force_resize = true;
+    if (!host->configure_in_flight && !host->draining_retired && !host->event_in_flight && host->retired_head == NULL) {
+        host->configure_pending = false;
+        host->configure_force_resize = false;
+        blood_android_configure_window_pinned(host, true);
+    }
+    (void)blood_android_unpin(host);
+}
+
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+static void blood_android_retry_cb(int64_t frame_time_ns, void *data) {
+#else
+static void blood_android_retry_cb(long frame_time_ns, void *data) {
+#endif
+    (void)frame_time_ns;
+    blood_android_retry_now(data);
+}
+
+// Has the window configured again, which creates a renderer when there is none: at once the first
+// time, then ever more slowly. Without a renderer the screen stays blank, so this never gives up.
+static void blood_android_retry_renderer(BloodAndroidHost *host) {
+    if (host->renderer_fails < 100u) host->renderer_fails++;
+    host->renderer_failed_ns = blood_android_mono_ns();
+    if (host->renderer_fails == 1u) {
+        host->configure_pending = true;
+        host->configure_force_resize = true;
+        return;
+    }
+    if (host->renderer_retry_posted) return;
+    if (host->choreographer == NULL) host->choreographer = AChoreographer_getInstance();
+    if (host->choreographer == NULL) return;
+    const uint32_t doublings = host->renderer_fails - 2u;
+    const uint32_t delay_ms = doublings < 4u ? 250u << doublings : 4000u;
+    host->renderer_retry_posted = true;
+    void *token_ptr = (void *)(uintptr_t)host->frame_token;
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    AChoreographer_postFrameCallbackDelayed64(host->choreographer, blood_android_retry_cb, token_ptr, delay_ms);
+#else
+    AChoreographer_postFrameCallbackDelayed(host->choreographer, blood_android_retry_cb, token_ptr, (long)delay_ms);
+#endif
 }
 
 static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool force_resize) {
@@ -1164,6 +1257,7 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
             host->configured = false;
             host->wants_frame = false;
             host->retry = false;
+            blood_android_retry_renderer(host);
             goto done;
         }
         ANativeWindow_acquire(win);
@@ -1176,6 +1270,20 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
         host->renderer_ops = ops;
         host->renderer_retire_node = node;
         host->has_renderer = true;
+    } else if (host->renderer != NULL && host->renderer_parked) {
+        BloodAndroidRenderer *r = host->renderer;
+        host->renderer_retire_node->window = win;
+        ANativeWindow_acquire(win);
+        host->renderer_parked = false;
+        if (!host->renderer_ops.attach(r, win, w_px, h_px, scale)) {
+            __android_log_print(ANDROID_LOG_WARN, BLOOD_ANDROID_LOG_TAG, "Renderer lost while in the background");
+            blood_android_retire_renderer(host);
+            host->configured = false;
+            host->wants_frame = false;
+            host->retry = false;
+            blood_android_retry_renderer(host);
+            goto done;
+        }
     } else if (host->renderer != NULL) {
         if (!host->configured || host->width_px != w_px || host->height_px != h_px ||
             host->scale != scale || force_resize) {
@@ -1497,6 +1605,15 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         clips_ptr,
         (uint32_t)clips_len,
         offscreen);
+    if (us > 0uLL && !offscreen) {
+        if (s->renderer_fails != 0u &&
+            blood_android_mono_ns() - s->renderer_failed_ns > BLOOD_ANDROID_RENDERER_STABLE_NS) s->renderer_fails = 0u;
+        if (s->window_shown_ns != 0uLL) {
+            __android_log_print(ANDROID_LOG_INFO, BLOOD_ANDROID_LOG_TAG, "First frame %llu ms after the window opened",
+                (unsigned long long)((blood_android_mono_ns() - s->window_shown_ns) / 1000000uLL));
+            s->window_shown_ns = 0uLL;
+        }
+    }
 #ifdef BLOOD_ANDROID_VIEW
     if (us > 0uLL && !offscreen) s->view_presented = true;
 #endif
@@ -2423,7 +2540,9 @@ static void blood_android_on_native_window_created(ANativeActivity *activity, AN
     ANativeWindow *old_win = host->window;
     host->window = NULL;
     blood_android_next_gen(&host->window_gen);
-    blood_android_retire_renderer(host);
+    blood_android_park_renderer(host);
+    host->renderer_fails = 0u;
+    host->window_shown_ns = blood_android_mono_ns();
     ANativeWindow_acquire(window);
     host->window = window;
     host->configured = false;
@@ -2478,7 +2597,7 @@ static void blood_android_on_native_window_destroyed(ANativeActivity *activity, 
     blood_android_reset_pointer(host);
     game_host_reset_ext_input();
     game_audio_pause();
-    blood_android_retire_renderer(host);
+    blood_android_park_renderer(host);
     if (old_win != NULL) {
         ANativeWindow_release(old_win);
     }
@@ -2617,6 +2736,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
 
     host->activity = activity;
     game_host_set_activity(activity->vm, activity->clazz);
+    game_host_set_shader_cache_dir(activity->internalDataPath);
     host->ui_thread = pthread_self();
     host->looper = ALooper_forThread();
     platform_android_init(activity, host->looper);

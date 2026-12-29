@@ -185,6 +185,7 @@ pub struct Model {
 
     pub stats: game_core.NerdStats
     pub chip: str = ""
+    pub scene_status: u32 = 1u32
     pub last_physics_ms: f32 = 0.0f32
     pub last_steps: u32 = 0u32
     pub updates: game_hud.Updates
@@ -802,6 +803,7 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
         m.toasts.step(dt)
         m.shake.step(dt)
     }
+    if m.scene is .Water && steps > 0u32 { m.sea.water.drift(dt * steps.to_f32()) }
     let t1 = std.perf.now_ns()
     m.last_physics_ms = if t1 >= t0 { ((t1 - t0).to_f64() / 1_000_000.0).to_f32() } else { 0.0f32 }
 }
@@ -984,6 +986,7 @@ pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game
     if m.chip.len() == 0u64 {
         m.chip = game_render.gpu_chip_name()
     }
+    m.scene_status = game_render.Scene3D.status()
     let tel = game_render.HostTelemetry {}
     game_render.Scene3D.telemetry(mut tel)
     let (bodies, awake, contacts, joints, islands) = match m.scene {
@@ -2487,6 +2490,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             let plain: [u32; 0] = []
             game_hud.virtual_controls(mut v, m.sea.stick, game_core.ActionPad { count: 0u32 }, none, plain)
         }
+
+        game_hud.scene_status_note(mut v, m.scene_status, m.vp_h)
 
         // Non-blocking toast notification pills (Checkpoints, Backups, i18n, Time presets).
         if m.toasts.active_count() > 0u64 {

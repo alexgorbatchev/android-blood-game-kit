@@ -56,6 +56,7 @@ typedef struct BloodVkText BloodVkText;
 
 typedef struct BloodVkTextVk {
     VkDevice device;
+    VkPipelineCache cache;
     bool encoded;
     VkPhysicalDeviceMemoryProperties mem_props;
 #define BLOOD_VK_TEXT_FIELD(s) PFN_vk##s s;

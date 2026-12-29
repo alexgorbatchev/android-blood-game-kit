@@ -21,6 +21,24 @@ pub struct FoamMap {
     pending: f32 = 0.0f32
     live: bool = false
     laid: bool = false
+    /// How often `texels` has changed.
+    pub turn: u64 = 0u64
+    /// The picture in the making: cells done, and what it brings the foam to.
+    solving: bool = false
+    done: u64 = 0u64
+    goal: FoamGoal = FoamGoal {}
+}
+
+/// The cells are worked out over this many calls of `step`, to keep frames short.
+const FOAM_PARTS: u64 = 2u64
+
+@derive(Copy)
+struct FoamGoal {
+    dt: f32 = 0.0f32
+    cycles: f32 = 0.0f32
+    /// Cycles per second.
+    rate: f32 = 0.0f32
+    seed: bool = false
 }
 
 /// What never changes about a cell while the window stands still.
@@ -32,9 +50,40 @@ struct FoamPlace {
     depth: f32
     sea_x: f32
     sea_z: f32
-    along: f32
-    group: f32
+    /// Delay of the waves along the shore and on their way in (cycles).
+    delay: f32
     noise: f32
+    sin_group: f32
+    cos_group: f32
+    /// Speed of the water under a wave, per metre of its height.
+    sway: f32
+    /// 0 where the sheet on the sand sets the speed, 1 where the waves do.
+    offshore: f32
+}
+
+/// `bore_energy` without a sine per cell: what depends on the wave alone, for the waves about now.
+struct BoreTable {
+    first: f32
+    waves: Vec<[f32; 3]>
+}
+
+fn BoreTable.new(cycles: f32, rate: f32) -> BoreTable {
+    let first = cycles.floor() - 8.0f32
+    let waves: Vec<[f32; 3]> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        let n = first + i.to_f32()
+        let a = rate * n - 1.1f32
+        let v = n * 0.618034f32
+        waves.push([a.sin(), a.cos(), 0.8f32 + 0.4f32 * (v - v.floor())])
+    }
+    BoreTable { first, waves }
+}
+
+fn BoreTable.energy(t: BoreTable, n: f32, p: FoamPlace) -> f32 {
+    let i = n - t.first
+    let top = (t.waves.len() - 1u64).to_f32()
+    let w = t.waves[(if i < 0.0f32 { 0.0f32 } else if i > top { top } else { i }).to_u64()]
+    (0.8f32 + 0.27f32 * (w[0] * p.cos_group + w[1] * p.sin_group) + 0.08f32 * p.noise) * w[2]
 }
 
 pub fn FoamMap.new(n: u64, center_x: f32, center_z: f32, size: f32) -> FoamMap requires n >= 16u64 {
@@ -73,6 +122,30 @@ pub fn FoamMap.follow(mut f: FoamMap, x: f32, z: f32) {
     f.x0 += di.to_f32() * f.cell
     f.z0 += dj.to_f32() * f.cell
     f.laid = false
+    if f.solving {
+        f.solving = false
+        f.pending += f.goal.dt
+    }
+}
+
+fn foam_place(x: f32, z: f32, shore: f32, depth: f32, sea_x: f32, sea_z: f32) -> FoamPlace {
+    let (along, group, noise) = surf_place(x, z)
+    let out = if shore > 0.0f32 { shore } else { 0.0f32 }
+    let shallow = if depth > 0.06f32 { depth } else { 0.06f32 }
+    FoamPlace {
+        x,
+        z,
+        shore,
+        depth,
+        sea_x,
+        sea_z,
+        delay: along + CROWDING * ((out + 1.0f32).sqrt() - 1.0f32),
+        noise,
+        sin_group: group.sin(),
+        cos_group: group.cos(),
+        sway: if shore > 0.0f32 { (GRAVITY / shallow).sqrt() } else { 0.0f32 },
+        offshore: ramp(0.0f32, 4.5f32, shore),
+    }
 }
 
 fn FoamMap.lay(mut f: FoamMap, map: WaterMap, look: WaterLook) {
@@ -91,9 +164,8 @@ fn FoamMap.lay(mut f: FoamMap, map: WaterMap, look: WaterLook) {
             let gz = map.sample(x, z + e, look.open_depth).shore - map.sample(x, z - e, look.open_depth).shore
             let l = (gx * gx + gz * gz).sqrt()
             let g = if l > 1e-3f32 { l } else { 1e-3f32 }
-            let (along, group, noise) = surf_place(x, z)
             f.active.push((j * f.n + i).to_u32())
-            f.places.push(FoamPlace { x, z, shore: p.shore, depth: -p.bed, sea_x: gx / g, sea_z: gz / g, along, group, noise })
+            f.places.push(foam_place(x, z, p.shore, -p.bed, gx / g, gz / g))
         }
     }
     for i in 0u64..f.texels.len() { f.next[i] = 0.0f32 }
@@ -105,33 +177,55 @@ pub fn foam_carry(look: WaterLook) -> f32 {
     ramp(0.25f32, 0.5f32, surf_forcing(look).strength)
 }
 
-/// Brings the foam to the waves of `cycles`. After a long gap it starts again from those waves.
+/// Brings the foam towards the waves of `cycles`. Call once per frame: the picture is ready after
+/// `FOAM_PARTS` calls. After a long gap it starts again from those waves, at once.
 pub fn FoamMap.step(mut f: FoamMap, map: WaterMap, look: WaterLook, dt: f32, cycles: f32) {
     f.pending += dt
-    if f.live && f.pending < 0.008f32 { return }
-    if !f.laid { f.lay(map, look) }
-    let span = f.pending
-    let turned = cycles - f.cycles
-    let seed = !f.live || span > 0.25f32 || turned < 0.0f32 || turned > 1.0f32
-    let steps = if seed { 1u64 } else { (span / 0.05f32 - 1e-4f32).ceil().to_u64() }
-    let parts = if steps == 0u64 { 1.0f32 } else { steps.to_f32() }
-    let k = 0.0f32
-    while k < parts {
-        k += 1.0f32
-        f.solve(look, if seed { 0.0f32 } else { span / parts }, cycles - turned * (parts - k) / parts,
-            if seed || span <= 0.0f32 { 0.0f32 } else { turned / span }, seed)
+    if !f.solving {
+        if f.live && f.pending < 0.008f32 { return }
+        if !f.laid { f.lay(map, look) }
+        let span = f.pending
+        let turned = cycles - f.cycles
+        let seed = !f.live || span > 0.4f32 || turned < 0.0f32 || turned > 1.0f32
+        f.goal = if seed { FoamGoal { cycles, seed } } else { FoamGoal { dt: span, cycles, rate: turned / span, seed } }
+        f.solving = true
+        f.done = 0u64
+        f.pending = 0.0f32
     }
-    f.cycles = cycles
-    f.pending = 0.0f32
+    let cells = f.active.len()
+    let upto = if f.goal.seed { cells } else { f.done + cells / FOAM_PARTS + 1u64 }
+    if upto > cells { upto = cells }
+    f.solve(look, f.done, upto)
+    f.done = upto
+    if upto < cells { return }
+    std.mem.swap(mut f.texels, mut f.next)
+    f.solving = false
+    f.cycles = f.goal.cycles
     f.live = true
+    f.turn += 1u64
 }
 
 fn clamp_to(v: f32, limit: f32) -> f32 { if v > limit { limit } else if v < -limit { -limit } else { v } }
 
-fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f32, seed: bool) {
+/// `surf_state` for a cell of the map.
+fn foam_waves(p: FoamPlace, bores: BoreTable, look: WaterLook, top: f32, clock: f32) -> (SurfState, f32) {
+    let psi = clock + p.delay
+    let n = psi.floor()
+    let a = bores.energy(n, p)
+    let shoal = 1.0f32 - ramp(0.0f32, look.surf_reach, p.shore)
+    if top <= 0.0f32 || shoal <= 0.0f32 || p.depth <= 0.0f32 { return (SurfState { psi }, a) }
+    (surf_shape(top * shoal, p.depth, psi, a, bores.energy(n + 1.0f32, p)), a)
+}
+
+/// Works out the cells `from`..`to` of the next picture.
+fn FoamMap.solve(mut f: FoamMap, look: WaterLook, from: u64, to: u64) {
+    let FoamGoal { dt, cycles, rate, seed } = f.goal
     let forcing = surf_forcing(look)
     let run = look.surf_run * forcing.strength.sqrt()
     let sets = std.f32.TAU * look.surf_period / look.surf_set_period
+    let bores = BoreTable.new(cycles, sets)
+    let sin_now = (sets * cycles).sin()
+    let cos_now = (sets * cycles).cos()
     let fresh_keep = (-dt / 0.3f32).exp()
     let hold_slow = (-dt * 14.0f32).exp()
     let hold_fast = (-dt * 40.0f32).exp()
@@ -141,14 +235,14 @@ fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f3
     let rest_bare = (-dt / 0.6f32).exp()
     let n = f.n
     let inv = 1.0f32 / f.cell
-    for a in 0u64..f.active.len() {
+    for a in from..to {
         let c = f.active[a].to_u64() * 4u64
         let p = f.places[a]
-        let s = surf_state(look, forcing.height, p.shore, p.depth, p.along, p.group, p.noise, cycles, sets)
+        let clock = cycles + 0.2f32 * (sin_now * p.cos_group + cos_now * p.sin_group)
+        let (s, newest) = foam_waves(p, bores, look, forcing.height, clock)
         let count = s.psi.floor()
         let g = s.psi - count
         // The sheet: the newest bore over this point sets its speed and its new foam.
-        let inland = if p.shore < 0.0f32 { -p.shore } else { 0.0f32 }
         let sea = p.shore >= 0.0f32
         let speed = 0.0f32
         let wet = if sea { 1.0f32 } else { 0.0f32 }
@@ -157,23 +251,31 @@ fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f3
         for back in 0u64..3u64 {
             let j = (2u64 - back).to_f32()
             let age = g + j
-            let energy = bore_energy(count - j, p.group, p.noise, sets)
+            let energy = if back == 2u64 { newest } else { bores.energy(count - j, p) }
             let (front, peak) = bore_front(age, energy, run)
-            let ins = front - inland
-            let over = if sea { 1.0f32 } else if front > 1e-4f32 { ramp(-0.05f32, 0.12f32, ins) } else { 0.0f32 }
+            if sea {
+                // Water all the way: only the last bore's speed counts, and there is no sand to cover.
+                if back == 2u64 && p.offshore < 1.0f32 { speed = bore_speed(age, energy, run, peak) * rate }
+                let lands = run_foam(age, peak)
+                if lands > born {
+                    let news = lands * (1.0f32 - ramp(0.06f32, 0.34f32, front))
+                    if news > born { born = news }
+                }
+                continue
+            }
+            let ins = front + p.shore
+            let over = if front > 1e-4f32 { ramp(-0.05f32, 0.12f32, ins) } else { 0.0f32 }
             speed = mix(speed, bore_speed(age, energy, run, peak) * rate, over)
             if over > wet { wet = over }
             if age <= peak {
                 let near = ramp(-0.8f32, -0.3f32, ins)
                 if near > ahead { ahead = near }
             }
-            let news = over * ramp(-0.3f32, 0.0f32, inland) * (1.0f32 - ramp(0.06f32, 0.34f32, ins)) * run_foam(age, peak)
+            let news = over * ramp(-0.3f32, 0.0f32, -p.shore) * (1.0f32 - ramp(0.06f32, 0.34f32, ins)) * run_foam(age, peak)
             if news > born { born = news }
         }
         // Offshore the water only sways under each wave: forward below the crest, back in the trough.
-        let shallow = if p.depth > 0.06f32 { p.depth } else { 0.06f32 }
-        let sway = if p.shore > 0.0f32 { s.height * (GRAVITY / shallow).sqrt() } else { 0.0f32 }
-        let going = -clamp_to(mix(speed, sway, ramp(0.0f32, 4.5f32, p.shore)), 2.5f32) * dt
+        let going = -clamp_to(mix(speed, s.height * p.sway, p.offshore), 2.5f32) * dt
         let mx = p.sea_x * going
         let mz = p.sea_z * going
         let fresh = if sea && s.crest > born { s.crest } else { born }
@@ -185,14 +287,14 @@ fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f3
             // The lace hangs together up and down the beach, so it is never squeezed into streaks.
             let px = p.sea_x * 0.4f32 * inv
             let pz = p.sea_z * 0.4f32 * inv
-            let below = sample4(f.texels, n, gx + px, gz + pz)
-            let above = sample4(f.texels, n, gx - px, gz - pz)
+            let below = sample_carried(f.texels, n, gx + px, gz + pz)
+            let above = sample_carried(f.texels, n, gx - px, gz - pz)
             // Bare sand just ahead of an uprush takes over the offset of the water about to cover it.
             let soon = ahead * (1.0f32 - wet)
             let hold = mix(hold_slow, hold_fast, soon)
-            for k in 2u64..4u64 {
+            for k in 0u64..2u64 {
                 let around = (below[k] + above[k]) * 0.5f32
-                was[k] = mix(mix(around, below[k], soon), was[k], hold)
+                was[k + 2u64] = mix(mix(around, below[k], soon), was[k + 2u64], hold)
             }
         }
         let left = was[0] * fresh_keep
@@ -204,7 +306,23 @@ fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f3
         f.next[c + 2u64] = (was[2] + mx) * rest
         f.next[c + 3u64] = (was[3] + mz) * rest
     }
-    std.mem.swap(mut f.texels, mut f.next)
+}
+
+/// The last two values of `sample4`.
+fn sample_carried(v: [f32], n: u64, gx: f32, gz: f32) -> [f32; 2] {
+    let top = (n - 2u64).to_f32()
+    if gx < 0.0f32 || gz < 0.0f32 || gx > top || gz > top { return [0.0f32; 2] }
+    let i = gx.to_u64()
+    let j = gz.to_u64()
+    let fx = gx - i.to_f32()
+    let fz = gz - j.to_f32()
+    let o = (j * n + i) * 4u64 + 2u64
+    let d = o + n * 4u64
+    let x0 = v[o] + (v[o + 4u64] - v[o]) * fx
+    let x1 = v[d] + (v[d + 4u64] - v[d]) * fx
+    let z0 = v[o + 1u64] + (v[o + 5u64] - v[o + 1u64]) * fx
+    let z1 = v[d + 1u64] + (v[d + 5u64] - v[d + 1u64]) * fx
+    [x0 + (x1 - x0) * fz, z0 + (z1 - z0) * fz]
 }
 
 fn sample4(v: [f32], n: u64, gx: f32, gz: f32) -> [f32; 4] {

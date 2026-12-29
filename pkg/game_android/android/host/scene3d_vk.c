@@ -8,15 +8,22 @@
 //   Pass 6:  5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom (1/2..1/32, threshold 2.45)
 //   Pass 7:  Swapchain Final Composite + SSGI + SSR + God-Rays + Optical CA + AgX Punchy + Vignette + Grain + Dither
 #include "scene3d_vk.h"
+#include "render_load.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
 #define S3D_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "GameRender3D", __VA_ARGS__)
+#define S3D_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GameRender3D", __VA_ARGS__)
 #else
+#define S3D_LOGI(...) ((void)0)
 #define S3D_LOGW(...) ((void)0)
 #endif
 
@@ -31,6 +38,10 @@
 #define WATER_BIND_SCENE  (1u + SCENE3D_WATER_TEXTURES)
 #define WATER_BIND_MIRROR (2u + SCENE3D_WATER_TEXTURES)
 #define ENV_CUBE_MIPS         5u
+// An app that draws nothing new by itself gets this many frames to take its loading note away.
+#define SHOWN_FRAMES          3u
+// Six faces, then the blurred mips one by one.
+#define ENV_CUBE_PARTS        (6u + ENV_CUBE_MIPS - 1u)
 #define BLOOM_MIPS            5u
 #define PBR_TEX_DIM           512u
 #define PBR_TEX_LAYERS        8u
@@ -145,6 +156,17 @@ typedef struct S3DMeshRange {
     int32_t vertex_offset;
 } S3DMeshRange;
 
+// In the order they are compiled. Scenes without water wait only for the first PIPE_CORE_COUNT.
+enum {
+    PIPE_OPAQUE, PIPE_CUBE_OPAQUE, PIPE_ALPHA, PIPE_CUBE_ALPHA, PIPE_SSGI, PIPE_SSR, PIPE_GTAO, PIPE_SKY,
+    PIPE_CUBE_SKY, PIPE_PREFILTER, PIPE_SSGI_BLUR, PIPE_SSR_BLUR, PIPE_GTAO_BLUR, PIPE_BLOOM_DOWN,
+    PIPE_BLOOM_UP, PIPE_SHADOW,
+    PIPE_CORE_COUNT,
+    PIPE_WATER = PIPE_CORE_COUNT, PIPE_SHORE, PIPE_SCENE_COPY,
+    PIPE_COUNT
+};
+#define SCENE3D_COMPILE_THREADS 4u
+
 struct Scene3DVk {
     VkPhysicalDevice phys_device;
     VkDevice device;
@@ -240,7 +262,17 @@ struct Scene3DVk {
     VkPipelineLayout post_single_layout;
     VkPipelineLayout tonemap_layout;
 
-    // Fixed pipelines
+    // Fixed pipelines, written by the compile threads and read once `s3d_pipes_ready` says so
+    PipelineCacheVk *pipeline_cache;
+    VkPipelineCache cache;
+    pthread_t workers[SCENE3D_COMPILE_THREADS];
+    uint32_t worker_count;
+    atomic_uint next_pipe, core_left, pipes_left;
+    atomic_bool stop_compiling, pipes_failed;
+    atomic_uint_fast64_t cache_saved_ms;
+    uint64_t compile_start_ms;
+    bool scene_shown;
+    uint32_t shown_frames;
     VkPipeline shadow_pipeline;
     VkPipeline sky_pipeline;
     VkPipeline pipeline;
@@ -296,6 +328,8 @@ struct Scene3DVk {
     VkFramebuffer cube_prefilter_fb[ENV_CUBE_MIPS - 1u][6];
     uint64_t env_cube_hash;
     bool env_cube_valid;
+    bool env_cube_water;
+    uint32_t env_cube_part;
     bool fixed_layouts_init;
 
     // Persistent 512x512x8 Mipmapped 2D PBR Texture Arrays (10 mips, CPU box-filtered)
@@ -425,10 +459,16 @@ static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
 static float g_render_scale = 1.0f;
+// Outlives the renderer, so that a slow phone does not have to find its level again.
+static RenderLoad g_load = RENDER_LOAD_INIT;
+
+static float s3d_target_scale(void) { return render_load_scale(g_load.level, g_render_scale); }
+static bool s3d_cut(uint32_t cut) { return (k_render_levels[g_load.level].cuts & cut) != 0u; }
 // The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
 #define WATER_PARAM_REFRACTION (13u * 4u + 2u)
 #define WATER_PARAM_MIRROR     (14u * 4u)
 static bool g_water_on = false;
+static uint32_t g_status = SCENE3D_LOADING;
 static uint64_t g_gen_counter = 1u;
 
 static float g_inset_top_dp = 0.0f;
@@ -485,6 +525,8 @@ static uint16_t s3d_half_from_float(float f) {
 }
 
 uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len);
+
+uint32_t game_render_status(void) { return g_status; }
 
 // Share of the screen's resolution at which the scene is drawn. The interface keeps all of it.
 void game_render_set_scale(float scale) {
@@ -1075,7 +1117,8 @@ static bool s3d_create_fullscreen_pipeline(
     };
     const VkPipelineDepthStencilStateCreateInfo ds = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = VK_FALSE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+        // The sky, at the far plane, goes only where nothing else was drawn.
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
     };
     const VkPipelineColorBlendAttachmentState batts[2] = {
         {
@@ -1106,7 +1149,7 @@ static bool s3d_create_fullscreen_pipeline(
         .pColorBlendState = &blend, .pDynamicState = &dyn,
         .layout = layout, .renderPass = rp,
     };
-    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, out_pipe);
+    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u, &pci, NULL, out_pipe);
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     s->vk.DestroyShaderModule(s->device, vert, NULL);
     return rc == VK_SUCCESS;
@@ -1135,16 +1178,16 @@ static bool s3d_create_pipeline_with(
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main" },
     };
     pci.pStages = stages;
-    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, out);
+    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u, &pci, NULL, out);
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     if (own_vert != VK_NULL_HANDLE) s->vk.DestroyShaderModule(s->device, own_vert, NULL);
     return rc == VK_SUCCESS;
 }
 
-static bool s3d_create_scene_pipelines(
-    const Scene3DVk *s, VkRenderPass rp, VkFrontFace front_face,
-    VkPipeline *out_opaque, VkPipeline *out_alpha, VkPipeline *out_sky,
-    VkPipeline *out_shore, VkPipeline *out_water) {
+typedef enum ScenePipe { SCENE_PIPE_OPAQUE, SCENE_PIPE_ALPHA, SCENE_PIPE_SHORE, SCENE_PIPE_WATER } ScenePipe;
+
+static bool s3d_create_scene_pipeline(
+    const Scene3DVk *s, VkRenderPass rp, VkFrontFace front_face, ScenePipe which, VkPipeline *out) {
     const VkShaderModuleCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = sizeof(k_scene3d_vert_spv), .pCode = k_scene3d_vert_spv,
@@ -1232,8 +1275,6 @@ static bool s3d_create_scene_pipelines(
         .pColorBlendState = &blend, .pDynamicState = &dyn,
         .layout = s->pipeline_layout, .renderPass = rp,
     };
-    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, out_opaque);
-
     const VkPipelineDepthStencilStateCreateInfo ds_alpha = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_LESS,
@@ -1267,17 +1308,18 @@ static bool s3d_create_scene_pipelines(
         .pColorBlendState = &blend_alpha, .pDynamicState = &dyn,
         .layout = s->pipeline_layout, .renderPass = rp,
     };
-    VkResult rc_alpha = (rc == VK_SUCCESS)
-        ? s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci_alpha, NULL, out_alpha)
-        : rc;
-    bool ok = rc == VK_SUCCESS && rc_alpha == VK_SUCCESS;
-    if (ok && out_shore) {
+    bool ok = false;
+    if (which == SCENE_PIPE_OPAQUE || which == SCENE_PIPE_ALPHA) {
+        ok = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u,
+            which == SCENE_PIPE_ALPHA ? &pci_alpha : &pci, NULL, out) == VK_SUCCESS;
+    }
+    if (which == SCENE_PIPE_SHORE) {
         VkGraphicsPipelineCreateInfo shore = pci;
         shore.layout = s->water_layout;
         ok = s3d_create_pipeline_with(s, shore, vert,
-            NULL, 0u, k_scene3d_shore_frag_spv, sizeof(k_scene3d_shore_frag_spv), out_shore);
+            NULL, 0u, k_scene3d_shore_frag_spv, sizeof(k_scene3d_shore_frag_spv), out);
     }
-    if (ok && out_water) {
+    if (which == SCENE_PIPE_WATER) {
         // Water covers the bed by its own opacity but always owns the normal and the depth, so the
         // screen-space reflections see the surface and not what lies under it.
         VkPipelineColorBlendAttachmentState batts_water[2] = { batts_alpha[0], batts[1] };
@@ -1289,20 +1331,22 @@ static bool s3d_create_scene_pipelines(
         water.layout = s->water_layout;
         ok = s3d_create_pipeline_with(s, water, VK_NULL_HANDLE,
             k_scene3d_water_vert_spv, sizeof(k_scene3d_water_vert_spv),
-            k_scene3d_water_frag_spv, sizeof(k_scene3d_water_frag_spv), out_water);
+            k_scene3d_water_frag_spv, sizeof(k_scene3d_water_frag_spv), out);
     }
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     s->vk.DestroyShaderModule(s->device, vert, NULL);
-    if (!ok) return false;
+    return ok;
+}
 
+static bool s3d_create_sky_pipeline(const Scene3DVk *s, VkRenderPass rp, VkPipeline *out) {
     return s3d_create_fullscreen_pipeline(
         s, rp, s->pipeline_layout,
         k_scene3d_sky_vert_spv, sizeof(k_scene3d_sky_vert_spv),
         k_scene3d_sky_frag_spv, sizeof(k_scene3d_sky_frag_spv),
-        false, true, 2u, out_sky);
+        false, true, 2u, out);
 }
 
-static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
+static bool s3d_init_fixed_passes(Scene3DVk *s) {
     // 1. Shadow Render Pass (shared by Pass 1 directional & Pass 2 point atlas)
     {
         const VkAttachmentDescription att = {
@@ -1549,132 +1593,202 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
         if (s->vk.CreateRenderPass(s->device, &rpci, NULL, &s->bloom_add_pass) != VK_SUCCESS) return false;
     }
 
-    // 6. Shadow Pipeline (depth-only, CCW, depth bias)
-    {
-        const VkShaderModuleCreateInfo vci = {
-            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = sizeof(k_scene3d_shadow_vert_spv), .pCode = k_scene3d_shadow_vert_spv,
-        };
-        VkShaderModule vert = VK_NULL_HANDLE;
-        if (s->vk.CreateShaderModule(s->device, &vci, NULL, &vert) != VK_SUCCESS) return false;
-        const VkPipelineShaderStageCreateInfo stage = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main",
-        };
-        const VkVertexInputBindingDescription bindings[2] = {
-            { 0u, sizeof(Scene3DVertex), VK_VERTEX_INPUT_RATE_VERTEX },
-            { 1u, sizeof(Scene3DInstance), VK_VERTEX_INPUT_RATE_INSTANCE },
-        };
-        const VkVertexInputAttributeDescription attrs[8] = {
-            { 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, pos) },
-            { 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, normal) },
-            { 2u, 0u, VK_FORMAT_R32G32_SFLOAT,    (uint32_t)offsetof(Scene3DVertex, uv) },
-            { 3u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, pos) },
-            { 4u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, quat) },
-            { 5u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, scale) },
-            { 6u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, material) },
-            { 7u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, uv_rect) },
-        };
-        const VkPipelineVertexInputStateCreateInfo vi = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .vertexBindingDescriptionCount = 2u, .pVertexBindingDescriptions = bindings,
-            .vertexAttributeDescriptionCount = 8u, .pVertexAttributeDescriptions = attrs,
-        };
-        const VkPipelineInputAssemblyStateCreateInfo ia = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        };
-        const VkPipelineViewportStateCreateInfo vp = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = 1u, .scissorCount = 1u,
-        };
-        const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-        const VkPipelineDynamicStateCreateInfo dyn = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            .dynamicStateCount = 2u, .pDynamicStates = dyn_states,
-        };
-        const VkPipelineRasterizationStateCreateInfo rast = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .polygonMode = VK_POLYGON_MODE_FILL,
-            .cullMode = VK_CULL_MODE_BACK_BIT,
-            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            .depthBiasEnable = VK_TRUE,
-            .depthBiasConstantFactor = 1.5f,
-            .depthBiasSlopeFactor = 2.0f,
-            .lineWidth = 1.0f,
-        };
-        const VkPipelineMultisampleStateCreateInfo ms = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-        };
-        const VkPipelineDepthStencilStateCreateInfo ds = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-            .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS,
-        };
-        const VkGraphicsPipelineCreateInfo pci = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .stageCount = 1u, .pStages = &stage,
-            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-            .pViewportState = &vp, .pRasterizationState = &rast,
-            .pMultisampleState = &ms, .pDepthStencilState = &ds,
-            .pDynamicState = &dyn,
-            .layout = s->shadow_layout, .renderPass = s->shadow_pass,
-        };
-        VkResult rc = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &pci, NULL, &s->shadow_pipeline);
-        s->vk.DestroyShaderModule(s->device, vert, NULL);
-        if (rc != VK_SUCCESS) return false;
-    }
-
-    // 7. Main HDR Scene Pipelines (CCW) & Cubemap Capture Pipelines (CW matching Vulkan cube faces)
-    if (!s3d_create_scene_pipelines(s, s->hdr_pass, VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            &s->pipeline, &s->pipeline_alpha, &s->sky_pipeline,
-            &s->shore_pipeline, &s->water_pipeline)) return false;
-    if (!s3d_create_scene_pipelines(s, s->cube_capture_pass, VK_FRONT_FACE_CLOCKWISE,
-            &s->cube_pipeline, &s->cube_pipeline_alpha, &s->cube_sky_pipeline, NULL, NULL)) return false;
-
-    // 8. Post & IBL Fullscreen Pipelines
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->prefilter_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_cubemap_prefilter_frag_spv, sizeof(k_scene3d_cubemap_prefilter_frag_spv),
-            false, false, 1u, &s->prefilter_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->gtao_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_gtao_frag_spv, sizeof(k_scene3d_gtao_frag_spv),
-            false, false, 1u, &s->gtao_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post_single_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_gtao_blur_frag_spv, sizeof(k_scene3d_gtao_blur_frag_spv),
-            false, false, 1u, &s->gtao_blur_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_scene_copy_frag_spv, sizeof(k_scene3d_scene_copy_frag_spv),
-            false, false, 1u, &s->scene_copy_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_ssr_frag_spv, sizeof(k_scene3d_ssr_frag_spv),
-            false, false, 1u, &s->ssr_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_ssr_blur_frag_spv, sizeof(k_scene3d_ssr_blur_frag_spv),
-            false, false, 1u, &s->ssr_blur_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_ssgi_frag_spv, sizeof(k_scene3d_ssgi_frag_spv),
-            false, false, 1u, &s->ssgi_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_ssgi_blur_frag_spv, sizeof(k_scene3d_ssgi_blur_frag_spv),
-            false, false, 1u, &s->ssgi_blur_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post_single_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_bloom_down_frag_spv, sizeof(k_scene3d_bloom_down_frag_spv),
-            false, false, 1u, &s->bloom_down_pipeline)) return false;
-    if (!s3d_create_fullscreen_pipeline(s, s->bloom_add_pass, s->post_single_layout,
-            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
-            k_scene3d_bloom_up_frag_spv, sizeof(k_scene3d_bloom_up_frag_spv),
-            true, false, 1u, &s->bloom_up_pipeline)) return false;
-
     return true;
+}
+
+// Shadow pipeline (depth only, CCW, depth bias)
+static bool s3d_create_shadow_pipeline(const Scene3DVk *s, VkPipeline *out) {
+    const VkShaderModuleCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(k_scene3d_shadow_vert_spv), .pCode = k_scene3d_shadow_vert_spv,
+    };
+    VkShaderModule vert = VK_NULL_HANDLE;
+    if (s->vk.CreateShaderModule(s->device, &vci, NULL, &vert) != VK_SUCCESS) return false;
+    const VkPipelineShaderStageCreateInfo stage = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main",
+    };
+    const VkVertexInputBindingDescription bindings[2] = {
+        { 0u, sizeof(Scene3DVertex), VK_VERTEX_INPUT_RATE_VERTEX },
+        { 1u, sizeof(Scene3DInstance), VK_VERTEX_INPUT_RATE_INSTANCE },
+    };
+    const VkVertexInputAttributeDescription attrs[8] = {
+        { 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, pos) },
+        { 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Scene3DVertex, normal) },
+        { 2u, 0u, VK_FORMAT_R32G32_SFLOAT,    (uint32_t)offsetof(Scene3DVertex, uv) },
+        { 3u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, pos) },
+        { 4u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, quat) },
+        { 5u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, scale) },
+        { 6u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, material) },
+        { 7u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(Scene3DInstance, uv_rect) },
+    };
+    const VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 2u, .pVertexBindingDescriptions = bindings,
+        .vertexAttributeDescriptionCount = 8u, .pVertexAttributeDescriptions = attrs,
+    };
+    const VkPipelineInputAssemblyStateCreateInfo ia = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    };
+    const VkPipelineViewportStateCreateInfo vp = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1u, .scissorCount = 1u,
+    };
+    const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    const VkPipelineDynamicStateCreateInfo dyn = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2u, .pDynamicStates = dyn_states,
+    };
+    const VkPipelineRasterizationStateCreateInfo rast = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL,
+        .cullMode = VK_CULL_MODE_BACK_BIT,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .depthBiasEnable = VK_TRUE,
+        .depthBiasConstantFactor = 1.5f,
+        .depthBiasSlopeFactor = 2.0f,
+        .lineWidth = 1.0f,
+    };
+    const VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    const VkPipelineDepthStencilStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS,
+    };
+    const VkGraphicsPipelineCreateInfo pci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 1u, .pStages = &stage,
+        .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rast,
+        .pMultisampleState = &ms, .pDepthStencilState = &ds,
+        .pDynamicState = &dyn,
+        .layout = s->shadow_layout, .renderPass = s->shadow_pass,
+    };
+    VkResult rc = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u, &pci, NULL, out);
+    s->vk.DestroyShaderModule(s->device, vert, NULL);
+    return rc == VK_SUCCESS;
+}
+
+static bool s3d_create_post_pipeline(
+    const Scene3DVk *s, VkRenderPass rp, VkPipelineLayout layout,
+    const uint32_t *frag_spv, size_t frag_bytes, bool additive, VkPipeline *out) {
+    return s3d_create_fullscreen_pipeline(s, rp, layout,
+        k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+        frag_spv, frag_bytes, additive, false, 1u, out);
+}
+
+// The cube faces wind the other way round on screen, so their pipelines are CW and the main ones CCW.
+static bool s3d_create_pipe(Scene3DVk *s, uint32_t pipe) {
+    const VkFrontFace ccw = VK_FRONT_FACE_COUNTER_CLOCKWISE, cw = VK_FRONT_FACE_CLOCKWISE;
+    switch (pipe) {
+    case PIPE_OPAQUE: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE, &s->pipeline);
+    case PIPE_ALPHA: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_ALPHA, &s->pipeline_alpha);
+    case PIPE_CUBE_OPAQUE:
+        return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_OPAQUE, &s->cube_pipeline);
+    case PIPE_CUBE_ALPHA:
+        return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_ALPHA, &s->cube_pipeline_alpha);
+    case PIPE_SHORE: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_SHORE, &s->shore_pipeline);
+    case PIPE_WATER: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_WATER, &s->water_pipeline);
+    case PIPE_SKY: return s3d_create_sky_pipeline(s, s->hdr_pass, &s->sky_pipeline);
+    case PIPE_CUBE_SKY: return s3d_create_sky_pipeline(s, s->cube_capture_pass, &s->cube_sky_pipeline);
+    case PIPE_SHADOW: return s3d_create_shadow_pipeline(s, &s->shadow_pipeline);
+    case PIPE_PREFILTER:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->prefilter_layout,
+            k_scene3d_cubemap_prefilter_frag_spv, sizeof(k_scene3d_cubemap_prefilter_frag_spv), false, &s->prefilter_pipeline);
+    case PIPE_GTAO:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->gtao_layout,
+            k_scene3d_gtao_frag_spv, sizeof(k_scene3d_gtao_frag_spv), false, &s->gtao_pipeline);
+    case PIPE_GTAO_BLUR:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post_single_layout,
+            k_scene3d_gtao_blur_frag_spv, sizeof(k_scene3d_gtao_blur_frag_spv), false, &s->gtao_blur_pipeline);
+    case PIPE_SSR:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_ssr_frag_spv, sizeof(k_scene3d_ssr_frag_spv), false, &s->ssr_pipeline);
+    case PIPE_SSR_BLUR:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_ssr_blur_frag_spv, sizeof(k_scene3d_ssr_blur_frag_spv), false, &s->ssr_blur_pipeline);
+    case PIPE_SSGI:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_ssgi_frag_spv, sizeof(k_scene3d_ssgi_frag_spv), false, &s->ssgi_pipeline);
+    case PIPE_SSGI_BLUR:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_ssgi_blur_frag_spv, sizeof(k_scene3d_ssgi_blur_frag_spv), false, &s->ssgi_blur_pipeline);
+    case PIPE_BLOOM_DOWN:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post_single_layout,
+            k_scene3d_bloom_down_frag_spv, sizeof(k_scene3d_bloom_down_frag_spv), false, &s->bloom_down_pipeline);
+    case PIPE_BLOOM_UP:
+        return s3d_create_post_pipeline(s, s->bloom_add_pass, s->post_single_layout,
+            k_scene3d_bloom_up_frag_spv, sizeof(k_scene3d_bloom_up_frag_spv), true, &s->bloom_up_pipeline);
+    case PIPE_SCENE_COPY:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_scene_copy_frag_spv, sizeof(k_scene3d_scene_copy_frag_spv), false, &s->scene_copy_pipeline);
+    default: return false;
+    }
+}
+
+static uint64_t s3d_now_ms(void) {
+    struct timespec ts = { 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000uLL + (uint64_t)ts.tv_nsec / 1000000uLL;
+}
+
+static void *s3d_compile_worker(void *arg) {
+    Scene3DVk *s = arg;
+    for (;;) {
+        const uint32_t pipe = atomic_fetch_add_explicit(&s->next_pipe, 1u, memory_order_relaxed);
+        if (pipe >= PIPE_COUNT || atomic_load_explicit(&s->stop_compiling, memory_order_relaxed)) break;
+        if (!s3d_create_pipe(s, pipe)) {
+            S3D_LOGW("the graphics driver rejected scene pipeline %u", pipe);
+            atomic_store_explicit(&s->pipes_failed, true, memory_order_release);
+        }
+        // Release: whoever sees the count drop also sees the pipelines.
+        if (pipe < PIPE_CORE_COUNT) atomic_fetch_sub_explicit(&s->core_left, 1u, memory_order_release);
+        const uint32_t left = atomic_fetch_sub_explicit(&s->pipes_left, 1u, memory_order_acq_rel) - 1u;
+        const uint64_t now = s3d_now_ms();
+        if (left == 0u) S3D_LOGI("scene pipelines ready after %llu ms", (unsigned long long)(now - s->compile_start_ms));
+        // Someone who closes the app during a long first compile keeps what is done so far.
+        uint64_t saved = atomic_load_explicit(&s->cache_saved_ms, memory_order_relaxed);
+        if (left == 0u || (now - saved > 1000uLL &&
+                atomic_compare_exchange_strong(&s->cache_saved_ms, &saved, now))) {
+            pipeline_cache_save(s->pipeline_cache);
+        }
+    }
+    return NULL;
+}
+
+// Compiling takes a phone from a fraction of a second to many seconds, so it never runs on the UI
+// thread. Until it is done `scene3d_vk_record` leaves the scene out and only the interface shows.
+bool scene3d_vk_start_compiling(Scene3DVk *s) {
+    if (!s || s->worker_count > 0u) return false;
+    atomic_store(&s->core_left, PIPE_CORE_COUNT);
+    atomic_store(&s->pipes_left, PIPE_COUNT);
+    s->compile_start_ms = s3d_now_ms();
+    atomic_store(&s->cache_saved_ms, s->compile_start_ms);
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t want = cores > 3 ? (uint32_t)(cores - 2) : 1u;
+    if (want > SCENE3D_COMPILE_THREADS) want = SCENE3D_COMPILE_THREADS;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    // Shader compilers recurse deeply. The default stack of a thread is 1 MB, the UI thread has 8.
+    (void)pthread_attr_setstacksize(&attr, 8u << 20);
+    while (s->worker_count < want &&
+           pthread_create(&s->workers[s->worker_count], &attr, s3d_compile_worker, s) == 0) s->worker_count++;
+    pthread_attr_destroy(&attr);
+    return s->worker_count > 0u;
+}
+
+static void s3d_stop_compiling(Scene3DVk *s) {
+    atomic_store_explicit(&s->stop_compiling, true, memory_order_relaxed);
+    for (uint32_t i = 0u; i < s->worker_count; i++) (void)pthread_join(s->workers[i], NULL);
+    s->worker_count = 0u;
+}
+
+static bool s3d_pipes_ready(const Scene3DVk *s) {
+    if (atomic_load_explicit(&s->pipes_failed, memory_order_acquire)) return false;
+    return atomic_load_explicit(g_water_on ? &s->pipes_left : &s->core_left, memory_order_acquire) == 0u;
 }
 
 static bool s3d_init_fixed_targets(Scene3DVk *s) {
@@ -2467,10 +2581,12 @@ static void s3d_write_frame_set(
 
 Scene3DVk *scene3d_vk_create(
     VkPhysicalDevice phys_device, VkDevice device,
-    const VkPhysicalDeviceMemoryProperties *mem_props, const Scene3DVkFns *fns) {
+    const VkPhysicalDeviceMemoryProperties *mem_props, const Scene3DVkFns *fns, PipelineCacheVk *cache) {
     Scene3DVk *s = calloc(1u, sizeof(*s));
     if (!s) return NULL;
     s->phys_device = phys_device; s->device = device; s->mem_props = *mem_props; s->vk = *fns;
+    s->pipeline_cache = cache;
+    s->cache = pipeline_cache_handle(cache);
     s->depth_format = s3d_pick_depth_format(s);
 
     // Samplers
@@ -2670,8 +2786,8 @@ Scene3DVk *scene3d_vk_create(
         }
     }
 
-    // Fixed Render Passes, Pipelines, and Offscreen Targets (Passes 1, 2, 3, 4-6 pipelines)
-    if (!s3d_init_fixed_passes_and_pipelines(s) || !s3d_init_fixed_targets(s)) {
+    // Fixed render passes and offscreen targets
+    if (!s3d_init_fixed_passes(s) || !s3d_init_fixed_targets(s)) {
         S3D_LOGW("scene3d fixed pass/target init failed");
         scene3d_vk_destroy(s); return NULL;
     }
@@ -2988,7 +3104,19 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (s->hdr_color_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->hdr_color_mem, NULL); s->hdr_color_mem = VK_NULL_HANDLE; }
 }
 
-bool scene3d_vk_wants_rescale(const Scene3DVk *s) { return s && s->framebuffers && s->scale != g_render_scale; }
+bool scene3d_vk_wants_frame(const Scene3DVk *s) {
+    if (!s || atomic_load_explicit(&s->pipes_failed, memory_order_acquire)) return false;
+    return s->shown_frames < SHOWN_FRAMES;
+}
+
+bool scene3d_vk_wants_rescale(const Scene3DVk *s) { return s && s->framebuffers && s->scale != s3d_target_scale(); }
+
+void scene3d_vk_frame_time(const Scene3DVk *s, float gpu_ms, float interval_ms) {
+    if (s == NULL || !s->scene_shown || !render_load_frame(&g_load, gpu_ms, interval_ms, g_render_scale)) return;
+    S3D_LOGI("detail level %u: %.0f%% resolution", g_load.level, (double)(s3d_target_scale() * 100.0f));
+}
+
+VkExtent2D scene3d_vk_extent(const Scene3DVk *s) { return s ? s->extent : (VkExtent2D){ 0u, 0u }; }
 
 bool scene3d_vk_on_swapchain(
     Scene3DVk *s, const VkImageView *color_views, uint32_t image_count,
@@ -2996,7 +3124,7 @@ bool scene3d_vk_on_swapchain(
     if (!s || !color_views || image_count == 0u || out_extent.width == 0u || out_extent.height == 0u) return false;
     scene3d_vk_destroy_swapchain(s);
     s->encoded = encoded;
-    s->scale = g_render_scale;
+    s->scale = s3d_target_scale();
     s->out_extent = out_extent;
     const VkExtent2D extent = {
         (uint32_t)fmaxf(roundf((float)out_extent.width * s->scale), 1.0f),
@@ -3300,6 +3428,7 @@ bool scene3d_vk_on_swapchain(
 
 void scene3d_vk_destroy(Scene3DVk *s) {
     if (!s) return;
+    s3d_stop_compiling(s);
     scene3d_vk_destroy_swapchain(s);
 
     for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) s3d_free_gpu_mesh(s, &s->custom_meshes[m]);
@@ -3935,10 +4064,10 @@ static void s3d_record_mirror(
     s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
     s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
         0u, 1u, &s->mirror_frame_sets[fi], 0u, NULL);
-    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
-    s3d_draw_fullscreen_tri(s, cmd);
     s3d_draw_opaque(s, cmd, s->mirror_inst_vb[fi], dst, offsets, counts,
         s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
+    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
+    s3d_draw_fullscreen_tri(s, cmd);
     s3d_draw_alpha(s, cmd, s->mirror_inst_vb[fi], dst, total, alpha_count,
         s->pipeline_layout, s->cube_pipeline_alpha);
     s->vk.CmdEndRenderPass(cmd);
@@ -3946,11 +4075,34 @@ static void s3d_record_mirror(
 
 // --- 7-Pass Frame Recording ---
 
+// What the last pass takes as "nothing here" from the light and reflections found on screen.
+static void s3d_clear_ao_target(const Scene3DVk *s, VkCommandBuffer cmd) {
+    const VkClearAttachment none = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+    const VkClearRect all = { .rect = { .extent = s->ao_extent }, .layerCount = 1u };
+    s->vk.CmdClearAttachments(cmd, 1u, &none, 1u, &all);
+}
+
 void scene3d_vk_record(
     Scene3DVk *s, VkCommandBuffer cmd, uint32_t frame_idx, uint32_t img_idx, uint32_t rot_bits) {
     if (!s || img_idx >= s->fb_count || s->swapchain_pass == VK_NULL_HANDLE ||
         s->tonemap_pipeline == VK_NULL_HANDLE || s->hdr_fb == VK_NULL_HANDLE) return;
     uint32_t fi = frame_idx % SCENE3D_FRAMES;
+    s->scene_shown = s3d_pipes_ready(s);
+    if (s->scene_shown && s->shown_frames < SHOWN_FRAMES) s->shown_frames++;
+    g_status = s->scene_shown ? SCENE3D_READY
+        : atomic_load_explicit(&s->pipes_failed, memory_order_acquire) ? SCENE3D_FAILED : SCENE3D_LOADING;
+    if (!s->scene_shown) {
+        const VkClearValue clear = { .color = { .float32 = {
+            g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f } } };
+        const VkRenderPassBeginInfo rp = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = s->swapchain_pass, .framebuffer = s->framebuffers[img_idx],
+            .renderArea = { .extent = s->out_extent }, .clearValueCount = 1u, .pClearValues = &clear,
+        };
+        s->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdEndRenderPass(cmd);
+        return;
+    }
 
     s3d_init_fixed_layouts_once(s, cmd);
     s3d_sync_resources(s, cmd, fi);
@@ -4180,7 +4332,17 @@ void scene3d_vk_record(
             ? s3d_env_water_hash(&g_atmo, g_point_light_count, s)
             : s3d_env_cube_hash(&g_atmo, g_point_lights, g_point_light_count,
                 g_insts, g_inst_count, shash, pt_hash, s);
-        if (!s->env_cube_valid || s->env_cube_hash != chash) {
+        // A new scene gets its map at once. Later changes are spread over ENV_CUBE_PARTS frames, one
+        // part each: in a scene that moves the map changes every frame, and drawing all of it
+        // took a quarter of the GPU's time.
+        if (s->env_cube_water != water_on) s->env_cube_valid = false;
+        s->env_cube_water = water_on;
+        const bool whole_cube = !s->env_cube_valid;
+        if (whole_cube || s->env_cube_part >= ENV_CUBE_PARTS) {
+            s->env_cube_part = whole_cube || s->env_cube_hash != chash ? 0u : ENV_CUBE_PARTS;
+        }
+        const uint32_t part = s->env_cube_part;
+        if (part < ENV_CUBE_PARTS) {
             static const float k_probe[3] = { 0.0f, 2.25f, 0.0f };
             // Pack all courtyard instances outside 1.45m of probe center into cube_inst_vb[fi]
             // (skips orb, gold collar & central pedestal so -Y cubemap face reflects sunlit turquoise fountain water!)
@@ -4229,7 +4391,8 @@ void scene3d_vk_record(
             uint32_t cube_flags = (want_shadows ? 8u : 0u)
                 | (shadow_is_moon ? 16u : 0u)
                 | 32u /* cubemap_pass: disables recursive env_cube sampling */
-                | (pt_shadows_ready ? 128u : 0u);
+                | (pt_shadows_ready ? 128u : 0u)
+                | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u);
             const VkExtent2D cube_ext = { ENV_CUBE_DIM, ENV_CUBE_DIM };
             const VkViewport cvp = { 0.0f, 0.0f, (float)ENV_CUBE_DIM, (float)ENV_CUBE_DIM, 0.0f, 1.0f };
             const VkRect2D csc = { .extent = cube_ext };
@@ -4240,6 +4403,7 @@ void scene3d_vk_record(
             };
 
             for (uint32_t face = 0u; face < 6u; face++) {
+                if (!whole_cube && part != face) continue;
                 float fvp[16];
                 s3d_build_env_cube_vp(k_probe, face, 0.2f, 140.0f, fvp);
                 s3d_fill_common_ubo(s->cube_ubo_mapped[fi][face], fvp, light_vp, k_probe, cube_flags, cube_ext, s->pbr_layer_mask);
@@ -4256,11 +4420,10 @@ void scene3d_vk_record(
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
                     0u, 1u, &s->cube_frame_sets[fi][face], 0u, NULL);
 
-                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
-                s3d_draw_fullscreen_tri(s, cmd);
-
                 s3d_draw_opaque(s, cmd, s->cube_inst_vb[fi], cdst, c_op_offsets, c_op_counts,
                     s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
+                s3d_draw_fullscreen_tri(s, cmd);
                 s3d_draw_alpha(s, cmd, s->cube_inst_vb[fi], cdst, c_op_total, c_alpha_count,
                     s->pipeline_layout, s->cube_pipeline_alpha);
                 s->vk.CmdEndRenderPass(cmd);
@@ -4269,6 +4432,7 @@ void scene3d_vk_record(
             // 3b. Prefilter mips 1..4 (roughness = 0.25, 0.50, 0.75, 1.0; mip 4 = cosine GI irradiance)
             static const float k_rough[4] = { 0.25f, 0.50f, 0.75f, 1.00f };
             for (uint32_t m = 1u; m < ENV_CUBE_MIPS; m++) {
+                if (!whole_cube && part != 5u + m) continue;
                 uint32_t dim = ENV_CUBE_DIM >> m;
                 const VkViewport pvp = { 0.0f, 0.0f, (float)dim, (float)dim, 0.0f, 1.0f };
                 const VkRect2D psc = { .extent = { dim, dim } };
@@ -4293,9 +4457,13 @@ void scene3d_vk_record(
                 }
             }
 
-            s->env_cube_hash = chash;
+            // The hash of the first part: what changed since is still to do.
+            if (part == 0u) s->env_cube_hash = chash;
+            s->env_cube_part = whole_cube ? ENV_CUBE_PARTS : part + 1u;
             s->env_cube_valid = true;
         }
+    } else {
+        s->env_cube_valid = false;
     }
 
     // Update Main Frame UBO (shared by Pass 4, Pass 5 GTAO, Pass 5B SSR/SSGI, and Pass 7 Tonemap)
@@ -4304,7 +4472,8 @@ void scene3d_vk_record(
         | (want_shadows ? 8u : 0u)
         | (shadow_is_moon ? 16u : 0u)
         | ((draw_sky && s->env_cube_valid) ? 64u : 0u)
-        | (pt_shadows_ready ? 128u : 0u);
+        | (pt_shadows_ready ? 128u : 0u)
+        | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u);
     s3d_fill_common_ubo(s->ubo_mapped[fi], g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent, s->pbr_layer_mask);
 
     if (water_on && water_count > 0u && draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f) {
@@ -4338,17 +4507,17 @@ void scene3d_vk_record(
             s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                 0u, 1u, &s->frame_sets[fi], 0u, NULL);
 
-            if (draw_sky) {
-                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->sky_pipeline);
-                s3d_draw_fullscreen_tri(s, cmd);
-            }
-
             if (water_on) {
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                     2u, 1u, &s->water_sets[fi], 0u, NULL);
             }
             s3d_draw_opaque(s, cmd, s->inst_vb[fi], dst, opaque_offsets, vis_opaque_counts,
                 layout, s->pipeline, water_on ? s->shore_pipeline : VK_NULL_HANDLE);
+            // After the solid things, or its costly clouds would be worked out behind them too.
+            if (draw_sky) {
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->sky_pipeline);
+                s3d_draw_fullscreen_tri(s, cmd);
+            }
             if (water_on && water_count > 0u && g_water_params[WATER_PARAM_REFRACTION] > 0.0f) {
                 // The water bends what lies behind it, so take a copy of that and go on.
                 s->vk.CmdEndRenderPass(cmd);
@@ -4438,14 +4607,16 @@ void scene3d_vk_record(
             .renderPass = s->post_write_pass, .framebuffer = s->ssr_fb,
             .renderArea = { .extent = s->ao_extent },
         };
-        s->vk.CmdBeginRenderPass(cmd, &ssrrp, VK_SUBPASS_CONTENTS_INLINE);
-        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
-        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_pipeline);
-        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
-            0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
-        s3d_draw_fullscreen_tri(s, cmd);
-        s->vk.CmdEndRenderPass(cmd);
+        if (!s3d_cut(RENDER_CUT_SSR)) {
+            s->vk.CmdBeginRenderPass(cmd, &ssrrp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
+        }
 
         // 5B-2. 3x3 Roughness/Depth/Normal Bilateral SSR Denoise
         const VkRenderPassBeginInfo ssrbrp = {
@@ -4456,10 +4627,14 @@ void scene3d_vk_record(
         s->vk.CmdBeginRenderPass(cmd, &ssrbrp, VK_SUBPASS_CONTENTS_INLINE);
         s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
         s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_blur_pipeline);
-        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
-            0u, 1u, &s->ssr_blur_sets[fi], 0u, NULL);
-        s3d_draw_fullscreen_tri(s, cmd);
+        if (!s3d_cut(RENDER_CUT_SSR)) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_blur_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssr_blur_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+        } else {
+            s3d_clear_ao_target(s, cmd);
+        }
         s->vk.CmdEndRenderPass(cmd);
 
         // 5B-3. Raw Screen-Space Global Illumination (6 cosine rays x 8 steps)
@@ -4468,14 +4643,16 @@ void scene3d_vk_record(
             .renderPass = s->post_write_pass, .framebuffer = s->ssgi_fb,
             .renderArea = { .extent = s->ao_extent },
         };
-        s->vk.CmdBeginRenderPass(cmd, &ssgirp, VK_SUBPASS_CONTENTS_INLINE);
-        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
-        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_pipeline);
-        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
-            0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
-        s3d_draw_fullscreen_tri(s, cmd);
-        s->vk.CmdEndRenderPass(cmd);
+        if (!s3d_cut(RENDER_CUT_SSGI)) {
+            s->vk.CmdBeginRenderPass(cmd, &ssgirp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
+        }
 
         // 5B-4. 5x5 Cross-Bilateral Depth+Normal SSGI Denoise
         const VkRenderPassBeginInfo ssgibrp = {
@@ -4486,10 +4663,14 @@ void scene3d_vk_record(
         s->vk.CmdBeginRenderPass(cmd, &ssgibrp, VK_SUBPASS_CONTENTS_INLINE);
         s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
         s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_blur_pipeline);
-        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
-            0u, 1u, &s->ssgi_blur_sets[fi], 0u, NULL);
-        s3d_draw_fullscreen_tri(s, cmd);
+        if (!s3d_cut(RENDER_CUT_SSGI)) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_blur_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssgi_blur_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+        } else {
+            s3d_clear_ao_target(s, cmd);
+        }
         s->vk.CmdEndRenderPass(cmd);
     }
 
