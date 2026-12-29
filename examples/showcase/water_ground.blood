@@ -1,0 +1,280 @@
+namespace showcase
+
+// The ground of the water scenes, as heights over still water. The shapes follow the examples of
+// Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)). See LICENSES/cozywater.txt.
+
+const GROUND_STOPS: u64 = 64u64
+const GROUND_ROWS: u64 = 16u64
+
+fn smooth(a: f32, b: f32, v: f32) -> f32 { game_water.ramp(a, b, v) }
+
+fn bell(v: f32) -> f32 { (-(v * v)).exp() }
+
+fn island_height(x: f32, z: f32) -> f32 {
+    let dx = x + 1.0f32
+    let dz = (z + 2.0f32) * 1.2f32
+    let d = 6.0f32 - (dx * dx + dz * dz).sqrt() + 0.38f32 * (1.25f32 * x + z).sin() + 0.26f32 * (z * 1.9f32).cos()
+    if d < 0.0f32 {
+        let steep = -d * 0.092f32
+        d * (0.135f32 + (if steep < 0.45f32 { steep } else { 0.45f32 }))
+    } else {
+        d * (0.135f32 + 0.025f32 * d)
+    }
+}
+
+fn cove_height(x: f32, z: f32) -> f32 {
+    let d = 0.052f32 * x * x - z + 0.28f32 * (x * 1.4f32).sin() + 0.17f32 * (x + z).cos()
+    let h = d * (if d > 0.0f32 { 0.19f32 } else { 0.32f32 })
+    if h > 1.6f32 { 1.6f32 } else if h < -9.0f32 { -9.0f32 } else { h }
+}
+
+fn islet_height(x: f32, z: f32) -> f32 {
+    let dx = x + 4.0f32
+    let dz = z + 8.0f32
+    let d = 8.2f32 - (dx * dx + dz * dz).sqrt() + 0.48f32 * (x * 0.91f32 + z * 0.4f32).sin() + 0.32f32 * (z * 1.3f32).sin()
+    if d >= 0.0f32 { return d * 0.155f32 }
+    let steep = -d * 0.052f32
+    d * (0.18f32 + (if steep < 0.38f32 { steep } else { 0.38f32 }))
+}
+
+/// Middle of the river: a cubic spline through control points eight metres apart.
+fn river_center(z: f32) -> f32 {
+    let knots: [f32; 8] = [-2.0, 4.0, 1.0, -3.0, 0.0, 2.0, -1.0, 1.0]
+    let k = z / 8.0f32 + 3.0f32
+    let i = k.floor()
+    let t = k - i
+    let at = i.to_i32() + 800i32
+    let a = knots[(at % 8i32).to_u64()]
+    let b = knots[((at + 1i32) % 8i32).to_u64()]
+    let m = (b - knots[((at + 7i32) % 8i32).to_u64()]) * 0.5f32
+    let n = (knots[((at + 2i32) % 8i32).to_u64()] - a) * 0.5f32
+    a + t * (m + t * (3.0f32 * (b - a) - 2.0f32 * m - n + t * (2.0f32 * (a - b) + m + n)))
+}
+
+fn river_height(x: f32, z: f32) -> f32 {
+    let d = (x - river_center(z)).abs() - 5.0f32 + 0.35f32 * (1.45f32 * z).sin()
+    d * (if d < 0.0f32 { 0.56f32 } else { 0.24f32 })
+}
+
+fn river_flow(x: f32, z: f32) -> (f32, f32) {
+    let dx = (river_center(z + 0.1f32) - river_center(z - 0.1f32)) * 5.0f32
+    let speed = 1.5f32 - 0.9f32 * smooth(0.0f32, 5.0f32, (x - river_center(z)).abs())
+    let depth = -river_height(x, z)
+    let dz = speed * smooth(0.0f32, 0.95f32, depth) / (dx * dx + 1.0f32).sqrt()
+    (dx * dz, dz)
+}
+
+/// Middle of the valley: a lake that narrows into a winding river.
+fn tarn_center(z: f32) -> f32 {
+    2.0f32 * (z * 0.14f32).sin() + 16.0f32 * smooth(34.0f32, 67.0f32, -z) - 18.0f32 * smooth(72.0f32, 112.0f32, -z) +
+        24.0f32 * smooth(112.0f32, 144.0f32, -z)
+}
+
+/// Line that the current and the film follow.
+fn tarn_course(z: f32) -> f32 { game_water.mix(1.6f32, tarn_center(z), smooth(12.0f32, 31.0f32, -z)) }
+
+fn tarn_tangent(z: f32) -> f32 { (tarn_course(z - 0.1f32) - tarn_course(z + 0.1f32)) * 5.0f32 }
+
+fn tarn_flow(x: f32, z: f32) -> (f32, f32) {
+    let dx = tarn_tangent(z)
+    let speed = smooth(18.0f32, 39.0f32, -z) * smooth(0.0f32, 1.2f32, -tarn_height(x, z)) *
+        (1.94f32 - 1.55f32 * smooth(0.0f32, 9.0f32, (x - tarn_course(z)).abs()))
+    let v = speed / hypot2(1.0f32, dx)
+    (dx * v, -v)
+}
+
+fn tarn_width(z: f32) -> f32 {
+    10.0f32 + 14.0f32 * smooth(-43.0f32, -7.0f32, z) + 3.0f32 * (z * 0.18f32).sin()
+}
+
+fn tarn_height(x: f32, z: f32) -> f32 {
+    let bank = (x - tarn_center(z)).abs() - tarn_width(z) + (0.59f32 * z).sin() * 0.65f32
+    let bx = (x + 9.0f32) * 0.42f32
+    let bz = z - 24.0f32 + (x * 0.7f32).sin() * 0.48f32
+    let beach = 3.13f32 - (bx * bx + bz * bz).sqrt()
+    let sx = (x + 5.6f32) * 0.34f32
+    let sz = (z - 38.6f32) * 0.48f32
+    let shoal = -0.36f32 - (sx * sx + sz * sz).sqrt()
+    let dry = if beach > shoal { beach } else { shoal }
+    let a = if bank > dry { bank } else { dry }
+    let d = if a > z - 52.0f32 { a } else { z - 52.0f32 }
+    let slope = 1.0f32 - 0.72f32 * smooth(22.0f32, 56.0f32, bank)
+    let bed = d * (0.17f32 + 0.6f32 * smooth(0.0f32, 3.0f32, -d))
+    let over = if bank > 0.0f32 { bank } else { 0.0f32 }
+    slope * ((if bed > -5.0f32 { bed } else { -5.0f32 }) + over * (0.23f32 + 0.09f32 * (z * 0.3f32).sin()) +
+        0.04f32 * (x * 2.0f32).sin() * (z * 2.0f32).cos())
+}
+
+fn shallows_sand(x: f32, z: f32) -> f32 {
+    let centre = -1.68f32 + 0.34f32 * (1.2f32 * x).cos()
+    let pool = bell((x - 0.85f32) / 4.9f32) * bell((z - centre) / 1.55f32)
+    let bars = (x * 3.0f32 + z).sin() * (z * 4.0f32 - x).cos() + 0.5f32 * (7.0f32 * x + 3.0f32 * z).sin()
+    pool * (0.45f32 + 0.14f32 * bars)
+}
+
+fn shallows_height(x: f32, z: f32) -> f32 {
+    let shelf = bell((x + 1.15f32) / 2.15f32) * bell((z + 1.6f32) / 1.9f32)
+    let floor = 0.21f32 * smooth(0.0f32, 4.0f32, z) - 0.53f32 - 0.06f32 * (2.0f32 * x + z).sin() - 0.24f32 * shelf -
+        0.31f32 * bell((x - 2.0f32) / 2.3f32) * bell((z - 2.1f32) / 1.35f32) - 1.52f32 * smooth(-3.0f32, 5.0f32, x - 0.32f32 * z)
+    let ford = -0.59f32 + 0.045f32 * (x * 1.4f32 + z).sin() + 0.035f32 * (3.0f32 * z).sin()
+    let ez = (z + 1.65f32 + 0.14f32 * (x * 2.0f32).sin()) / 1.92f32
+    let ex = (x - 1.05f32) / 5.05f32
+    let k = smooth(0.34f32, 1.86f32, (ex * ex + ez * ez).sqrt())
+    let cove = ford + (floor - 0.68f32 * smooth(3.0f32, 8.0f32, z) - ford) * k
+    // The bluff on the left rises out of the water, and the sea floor falls away on the right.
+    let bank = -5.9f32 - 0.29f32 * z - x
+    cove + 1.5f32 * smooth(-0.6f32, 2.2f32, bank) - 3.5f32 * smooth(8.0f32, 24.0f32, x)
+}
+
+fn beach_edge(z: f32) -> f32 {
+    0.44f32 * (0.4f32 * z).sin() + 0.22f32 * (0.93f32 * z).sin() + 2.3f32 * smooth(26.5f32, 30.5f32, -z)
+}
+
+fn beach_bluff(z: f32) -> f32 {
+    (2.25f32 + 0.31f32 * (z * 0.44f32).cos()) * (1.0f32 - smooth(17.0f32, 33.0f32, -z))
+}
+
+fn beach_height(x: f32, z: f32) -> f32 {
+    let d = beach_edge(z) - x
+    if d < 0.0f32 {
+        let s = -d
+        let wet = if s > 0.7f32 { s - 0.7f32 } else { 0.0f32 }
+        let far = wet * wet / (wet + 2.0f32)
+        let bar = 13.0f32 + 1.5f32 * (0.13f32 * z).sin()
+        return -(0.031f32 * s - 0.019f32 * far + 0.085f32 * ((far + 1.0f32).pow(0.6666667f32) - 1.0f32) -
+            0.09f32 * bell((s - bar) / 2.6f32) + 0.05f32 * bell((s - bar + 4.5f32) / 2.4f32) +
+            2.2f32 * smooth(25.0f32, 46.0f32, s))
+    }
+    let near = if d < 6.0f32 { d } else { 6.0f32 }
+    let r = d - 0.2f32
+    let rise = if r < 0.0f32 { 0.0f32 } else if r > 1.6f32 { 1.6f32 } else { r }
+    let walk = if near > 1.8f32 { near - 1.8f32 } else { 0.0f32 }
+    let inland = if d < 6.0f32 { 0.0f32 } else if d > 15.0f32 { 1.0f32 } else { (d - 6.0f32) / 9.0f32 }
+    near * 0.031f32 + (rise * rise / 3.2f32 + walk) * 0.065f32 + inland * beach_bluff(z)
+}
+
+/// Height of the ground above still water.
+pub fn water_ground(s: WaterScene, x: f32, z: f32) -> f32 {
+    match s {
+        .Island => island_height(x, z)
+        .Cove => cove_height(x, z)
+        .Islet => islet_height(x, z)
+        .River => river_height(x, z)
+        .Tarn => tarn_height(x, z)
+        .Shallows => shallows_height(x, z)
+        .Beach => beach_height(x, z)
+        _ => -8.0f32
+    }
+}
+
+@derive(Copy)
+struct GroundPlan {
+    cx: f32
+    cz: f32
+    half: f32
+    inner: f32
+    /// The land reaches the edge of the map instead of ending in open water.
+    endless: bool
+    /// Half side (m) and samples per side of the water map.
+    reach: f32
+    samples: u64 = 256u64
+}
+
+fn ground_plan(s: WaterScene) -> Option<GroundPlan> {
+    match s {
+        .Island => .Some(GroundPlan { cx: -1.0, cz: -1.0, half: 17.0, inner: 0.14, endless: false, reach: 17.0 })
+        .Islet => .Some(GroundPlan { cx: -2.0, cz: -4.0, half: 22.0, inner: 0.16, endless: false, reach: 22.0 })
+        .Cove => .Some(GroundPlan { cx: 0.0, cz: 0.0, half: 60.0, inner: 0.13, endless: true, reach: 40.0 })
+        .River => .Some(GroundPlan { cx: 0.0, cz: 0.0, half: 70.0, inner: 0.16, endless: true, reach: 40.0 })
+        .Tarn => .Some(GroundPlan { cx: 4.0, cz: -48.0, half: 102.0, inner: 0.4, endless: true, reach: 102.0, samples: 512u64 })
+        .Shallows => .Some(GroundPlan { cx: 0.0, cz: 0.0, half: 40.0, inner: 0.13, endless: true, reach: 40.0 })
+        .Beach => .Some(GroundPlan { cx: 6.0, cz: -20.0, half: 60.0, inner: 0.2, endless: true, reach: 50.0, samples: 384u64 })
+        _ => .None
+    }
+}
+
+fn ground_mesh_of(s: WaterScene, g: GroundPlan) -> WaterMesh {
+    let (verts, inds) = match s {
+        .Tarn => {
+            // Narrow columns on both banks, which lie 7 to 27 metres from the middle.
+            let (steps, count) = ([1.0f32, 0.42f32, 2.4f32, 7.0f32], [6u32, 52u32, 8u32, 8u32])
+            game_water.ground_strip(mirrored(steps, count), 420u64, 58.0f32, -152.0f32,
+                { z => tarn_center(z) }, { x, z => water_ground(s, x, z) }, { x, y, z => ground_uv(s, x, y, z) })
+        }
+        .Beach => {
+            let line: Vec<f32> = [-62.0, -48.0, -38.0, -31.0, -26.0, -22.0, -19.0]
+            while line[line.len() - 1u64] < -6.2f32 { line.push(line[line.len() - 1u64] + 0.8f32) }
+            while line[line.len() - 1u64] < 7.0f32 { line.push(line[line.len() - 1u64] + 0.2f32) }
+            while line[line.len() - 1u64] < 70.0f32 { line.push(line[line.len() - 1u64] * 1.16f32) }
+            game_water.ground_strip(line, 360u64, 34.0f32, -86.0f32,
+                { z => beach_edge(z) }, { x, z => water_ground(s, x, z) }, { x, y, z => ground_uv(s, x, y, z) })
+        }
+        _ => game_water.ground_mesh(250u64, g.cx, g.cz, g.half, g.inner,
+            { x, z => water_ground(s, x, z) }, { x, y, z => ground_uv(s, x, y, z) })
+    }
+    WaterMesh { verts: move verts, inds: move inds }
+}
+
+/// Column offsets that grow outwards from 0 to both sides, `count[i]` columns of width `steps[i]`.
+fn mirrored(steps: [f32; 4], count: [u32; 4]) -> Vec<f32> {
+    let half: Vec<f32> = []
+    let at = 0.0f32
+    for i in 0u64..4u64 {
+        for _ in 0u32..count[i] {
+            at += steps[i]
+            half.push(at)
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(half.len() * 2u64 + 1u64)
+    for i in 0u64..half.len() { out.push(-half[half.len() - 1u64 - i]) }
+    out.push(0.0f32)
+    for h in half { out.push(h) }
+    move out
+}
+
+/// Colours of the ground: bare, and overgrown in its dark and its light patches.
+fn ground_colors(s: WaterScene) -> [u32; 3] {
+    match s {
+        .Tarn => [0x857c70u32, 0x35501fu32, 0x5c7030u32]
+        .Shallows => [0x97794cu32, 0xd9c89cu32, 0xd9c89cu32]
+        .Beach => [0xe3b27cu32, 0x8a7350u32, 0x8a7350u32]
+        _ => [0xf1bf80u32, 0xf1bf80u32, 0xf1bf80u32]
+    }
+}
+
+/// 0 in the dark patches of the sward, 1 in the light ones.
+fn sward(x: f32, z: f32) -> f32 {
+    let k = 1.0f32 / 7.0f32
+    let v = (x * k + (z * k * 0.7f32).sin() * 1.3f32).sin() + (z * k * 1.13f32 - x * k * 0.41f32).cos() +
+        0.5f32 * ((x * 0.83f32 + z * 1.27f32) * k * 2.1f32).sin()
+    smooth(-1.1f32, 1.3f32, v)
+}
+
+/// Texture coordinates of the ground: how overgrown, and how light the patch.
+fn ground_uv(s: WaterScene, x: f32, y: f32, z: f32) -> [f32; 2] {
+    let grown = match s {
+        .Tarn => smooth(0.07f32, 0.3f32, y)
+        .Shallows => smooth(0.12f32, 0.6f32, shallows_sand(x, z))
+        .Beach => smooth(0.9f32, 1.9f32, y)
+        _ => 0.0f32
+    }
+    [0.01f32 + 0.98f32 * grown, 0.04f32 + 0.92f32 * (if s is .Tarn { sward(x, z) } else { 0.5f32 })]
+}
+
+fn ground_texels(colors: [u32; 3]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(GROUND_STOPS * GROUND_ROWS * 4u64)
+    for j in 0u64..GROUND_ROWS {
+        let light = j.to_f32() / (GROUND_ROWS - 1u64).to_f32()
+        for i in 0u64..GROUND_STOPS {
+            let t = i.to_f32() / (GROUND_STOPS - 1u64).to_f32()
+            for shift in [16u32, 8u32, 0u32] {
+                let a = ((colors[0] >> shift) & 0xFFu32).to_f32()
+                let b = ((colors[1] >> shift) & 0xFFu32).to_f32()
+                let c = ((colors[2] >> shift) & 0xFFu32).to_f32()
+                out.push((a + (b + (c - b) * light - a) * t + 0.5f32).to_u8())
+            }
+            out.push(255u8)
+        }
+    }
+    move out
+}

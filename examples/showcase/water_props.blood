@@ -518,3 +518,151 @@ pub fn PropKit.ridge(mut k: PropKit, z: f32, half: f32, top: f32, phase: f32, ro
         }
     }
 }
+
+/// Storm lantern on the raft. Its glow is a separate, glowing instance.
+pub fn PropKit.deck_lantern(mut k: PropKit, x: f32, y: f32, z: f32) {
+    k.reserve(1200u64)
+    k.b.set_group(math.Vec3.new(x, y, z), math.Quat.IDENTITY, 1.0f32)
+    k.post(0.1f32, 0.11f32, 0.035f32, 8u32, 0x51331au32, 0.0f32, 0.018f32, 0.0f32)
+    k.post(0.083f32, 0.093f32, 0.038f32, 8u32, 0x744423u32, 0.0f32, 0.21f32, 0.0f32)
+    k.b.at_rotated(0.0f32, 0.26f32, 0.0f32, rot_x(QUARTER))
+    k.b.torus(0.05f32, 0.009f32, 14u32, 6u32, 0x51331au32)
+    for px in [-0.07f32, 0.07f32] {
+        for pz in [-0.07f32, 0.07f32] { k.post(0.009f32, 0.009f32, 0.17f32, 6u32, 0x362518u32, px, 0.11f32, pz) }
+    }
+    k.b.set_group(math.Vec3.ZERO, math.Quat.IDENTITY, 1.0f32)
+}
+
+/// Log on the bed of the ford, with a stub of a branch at either end.
+pub fn PropKit.sunken_log(mut k: PropKit, x: f32, y: f32, z: f32, turn: f32, long: f32) {
+    k.reserve(500u64)
+    let (s, c) = std.f32.sin_cos(turn)
+    let along = math.Quat.mul(rot_y(turn), rot_z(-QUARTER))
+    k.b.at_rotated(x, y, z, along)
+    k.b.cylinder(0.12f32, 0.17f32, long, 12u32, 0x583627u32)
+    for side in [-1.0f32, 1.0f32] {
+        k.b.at_rotated(x + side * c * long * 0.502f32, y, z - side * s * long * 0.502f32, along)
+        k.b.cylinder(0.106f32, 0.106f32, 0.012f32, 12u32, 0xcb9152u32)
+        k.b.at_rotated(x + side * 0.35f32 * c, y + 0.065f32, z - side * 0.35f32 * s, math.Quat.mul(rot_y(turn + side * 0.9f32), rot_z(side * 1.15f32)))
+        k.b.cylinder(0.034f32, 0.07f32, 0.44f32, 8u32, 0x634124u32)
+    }
+}
+
+/// Fir for the far side of a valley: the outline of `forest_fir` with half its triangles.
+pub fn PropKit.distant_fir(mut k: PropKit, dark: u32, light: u32) {
+    k.reserve(200u64)
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..7u32 {
+        let t = i.to_f32() / 6.0f32
+        let y = 0.12f32 + 0.72f32 * t
+        let r = 0.18f32 * (1.0f32 - t).pow(0.85f32) + 0.026f32
+        let peak = math.Vec3.new(0.0f32, y + 0.18f32 - 0.03f32 * t, 0.0f32)
+        for j in 0u32..6u32 {
+            let a = j.to_f32() * std.f32.TAU / 6.0f32 + i.to_f32() * 0.9f32
+            let b = a + std.f32.TAU / 6.0f32
+            k.b.tri(peak, math.Vec3.new(r * a.sin(), y, r * a.cos()), math.Vec3.new(r * b.sin(), y, r * b.cos()),
+                if (i + j) % 3u32 == 0u32 { light } else { dark })
+        }
+    }
+}
+
+/// Tuft of short grass around its root, white so that an instance colour can tint it.
+pub fn PropKit.tuft(mut k: PropKit, blades: u32) {
+    k.reserve((blades * 9u32).to_u64())
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..blades {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.4f32)
+        let r = 0.3f32 * (i.to_f32() / blades.to_f32()).sqrt()
+        let h = 0.3f32 + 0.08f32 * (i.to_f32() * 37.0f32).sin() - 0.25f32 * r
+        let reach = 0.05f32 + r * 0.7f32
+        let w = 0.024f32
+        let tone = if i % 3u32 == 0u32 { 0xe6e6dcu32 } else { 0xf6f4e4u32 }
+        let low = math.Vec3.new(c * r, -0.03f32, s * r)
+        let mid = math.Vec3.new(c * (r + reach * 0.36f32), h * 0.67f32, s * (r + reach * 0.36f32))
+        let tip = math.Vec3.new(c * (r + reach), h, s * (r + reach))
+        let side = math.Vec3.new(-s * w, 0.0f32, c * w)
+        k.b.quad(low.sub(side), mid.sub(side), mid.add(side), low.add(side), 0xc4ccc0u32)
+        k.b.tri(mid.sub(side), tip, mid.add(side), tone)
+    }
+}
+
+pub const RAIN_DEEP: f32 = 12.0f32
+/// How far a drop blows sideways per metre of fall.
+pub const RAIN_LEAN: f32 = 0.054f32
+
+/// Streaks of rain in a box `RAIN_DEEP` metres high. Drawn twice, one box above the other, they
+/// fall without a seam.
+pub fn rain_mesh(mut k: PropKit) -> WaterMesh {
+    let verts: Vec<game_render.Scene3DVertex> = []
+    let inds: Vec<u16> = []
+    let w = 0.0045f32
+    for _ in 0u32..4200u32 {
+        let x = k.rand() * 32.0f32 - 16.0f32
+        let y = k.rand() * RAIN_DEEP
+        let z = k.rand() * 44.0f32 - 30.0f32
+        let long = 0.12f32 + 0.2f32 * k.rand()
+        // Every other streak faces sideways, so that rain shows whichever way the camera looks.
+        let (dx, dz) = if inds.len() % 12u64 == 0u64 { (w, 0.0f32) } else { (0.0f32, w) }
+        let base = verts.len().to_u16()
+        for up in [0.0f32, long] {
+            for side in [-1.0f32, 1.0f32] {
+                verts.push(game_render.Scene3DVertex {
+                    pos: [x + (y + up) * RAIN_LEAN + side * dx, y + up, z + side * dz],
+                    normal: [0.0f32, 1.0f32, 0.0f32],
+                    uv: [0.5f32, 0.5f32],
+                })
+            }
+        }
+        for c in [0u16, 1u16, 2u16, 1u16, 3u16, 2u16] { inds.push(base + c) }
+    }
+    WaterMesh { verts: move verts, inds: move inds }
+}
+
+/// Soft sheets of mist across the valley, one bank at each change in elevation.
+pub fn mist_mesh(mut k: PropKit) -> WaterMesh {
+    let verts: Vec<game_render.Scene3DVertex> = []
+    let inds: Vec<u16> = []
+    // Distance down the valley, height over the water, height of the sheets.
+    let banks: [[f32; 3]; 4] = [[-72.0, 14.0, 13.0], [-44.0, 5.0, 9.0], [-18.0, 1.0, 5.0], [11.0, 0.5, 2.0]]
+    for b in banks {
+        for i in 0u32..19u32 {
+            let half = 16.0f32 + k.rand() * 8.0f32
+            let tall = b[2] * (1.0f32 + k.rand()) * 0.5f32
+            // Near the lake the mist keeps to the banks.
+            let aside = if b[0] <= -50.0f32 { 0.0f32 } else if i < 9u32 { -11.0f32 } else { 11.0f32 }
+            let x = i.to_f32() * 7.0f32 - 63.0f32 + aside
+            let y = b[1] + k.rand() * 0.3f32 * b[2]
+            let z = b[0] + k.rand() * 4.0f32
+            let base = verts.len().to_u16()
+            for v in [0.0f32, 1.0f32] {
+                for u in [0.0f32, 1.0f32] {
+                    verts.push(game_render.Scene3DVertex {
+                        pos: [x + (u * 2.0f32 - 1.0f32) * half, y + (v * 2.0f32 - 1.0f32) * tall, z],
+                        normal: [0.0f32, 0.0f32, 1.0f32],
+                        uv: [u, v],
+                    })
+                }
+            }
+            for c in [0u16, 1u16, 2u16, 1u16, 3u16, 2u16] { inds.push(base + c) }
+        }
+    }
+    WaterMesh { verts: move verts, inds: move inds }
+}
+
+pub const MIST_SIZE: u64 = 64u64
+
+/// White disc that fades to nothing at its rim.
+pub fn mist_texels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(MIST_SIZE * MIST_SIZE * 4u64)
+    let half = MIST_SIZE.to_f32() * 0.5f32
+    for j in 0u64..MIST_SIZE {
+        for i in 0u64..MIST_SIZE {
+            let x = (i.to_f32() + 0.5f32 - half) / half
+            let y = (j.to_f32() + 0.5f32 - half) / half
+            let fade = 1.0f32 - (x * x + y * y).sqrt()
+            out.push(255u8); out.push(255u8); out.push(255u8)
+            out.push(if fade > 0.0f32 { (fade * 255.0f32).to_u8() } else { 0u8 })
+        }
+    }
+    move out
+}

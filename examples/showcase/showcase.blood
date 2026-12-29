@@ -1,6 +1,9 @@
 namespace showcase
 
 const SAVE_SLOT: str = "showcase_state"
+/// Room (points) that the dock of the water scenes takes at the bottom.
+const SEA_DOCK_HEIGHT: f32 = 172.0f32
+const SEA_WIDE_DOCK_HEIGHT: f32 = 100.0f32
 
 @derive(Copy, Eq)
 pub enum ModalPreview {
@@ -66,6 +69,10 @@ pub enum Msg {
     WaterSetHour(f32),
     WaterSetCalm(f32),
     WaterSetWind(f32),
+    WaterToggle(WaterSwitch),
+    WaterTurnKnob { what: WaterKnob, value: f32 },
+    WaterSetQuality(u64),
+    WaterFaceAhead,
 
     // Kit Lab controls
     LabSelectTab(LabTab),
@@ -594,9 +601,8 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
         m.last_sensors = game_platform.SensorState {}
     }
 
-    // Multi-touch polling for Arena 2D VirtualStick + ActionPad (with desktop mouse fallback).
-    if m.scene is .Arena {
-        m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+    // Multi-touch polling for the sticks of Arena 2D and the water trips (with desktop mouse fallback).
+    if m.scene is .Arena || m.scene is .Water {
         let raw = game_platform.poll_touches()
         let samples: Vec<game_core.TouchSample> = Vec.with_capacity(raw.len() + 1u64)
         for i in 0u64..raw.len() {
@@ -618,12 +624,29 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
                 active: true,
             })
         }
-        m.arena.update_touches(samples.view_of())
+        if m.scene is .Arena {
+            m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+            m.arena.update_touches(samples.view_of())
+        } else {
+            let (x, y) = sea_stick_home(m)
+            if m.menu_open { samples.clear() }
+            m.sea.update_stick(x, y, samples.view_of())
+            if m.sea.stick.active { m.sea_dragging = false }
+        }
     }
 
     if game_platform.poll_back_pressed() {
         handle_back_action(mut m)
     }
+}
+
+priv fn is_wide(m: Model) -> bool { !(game_hud.viewport_class(m.vp_w) is .Compact) }
+
+/// Middle of the stick that steers a trip over the water: above the dock, on the left.
+priv fn sea_stick_home(m: Model) -> (f32, f32) {
+    let r = m.sea.stick.radius
+    let dock = if is_wide(m) { SEA_WIDE_DOCK_HEIGHT } else { SEA_DOCK_HEIGHT }
+    (m.safe_area.left + r + 20.0f32, m.vp_h - m.safe_area.bottom - dock - r - 20.0f32)
 }
 
 pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) needs { game_platform.PlatformHost } {
@@ -1464,13 +1487,28 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             game_platform.haptic(.Tap, m.lab.haptic_strength * 0.55f32)
         }
         .WaterSetHour(h) => {
-            m.sea.tod.set_hour(h)
+            m.sea.set_hour(h)
         }
         .WaterSetCalm(c) => {
-            m.sea.calm = c
+            m.sea.set_calm(c)
         }
         .WaterSetWind(v) => {
-            m.sea.wind = v
+            m.sea.set_wind(v)
+        }
+        .WaterToggle(what) => {
+            m.sea.toggle(what)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.45f32)
+        }
+        .WaterTurnKnob { what, value } => {
+            m.sea.turn_knob(what, value)
+        }
+        .WaterSetQuality(level) => {
+            m.sea.set_quality(level)
+            m.stats.restart()
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.45f32)
+        }
+        .WaterFaceAhead => {
+            m.sea.look_ahead()
         }
 
         // Kit Lab controls
@@ -1737,6 +1775,14 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     m.world_last_y = y
                 }
                 .Water => {
+                    let (sx, sy) = sea_stick_home(m)
+                    let grip = m.sea.stick.radius * 1.25f32
+                    if m.sea.has_stick() && !m.menu_open && (x - sx).abs() < grip && (y - sy).abs() < grip {
+                        m.mouse_touch_down = true
+                        m.mouse_touch_x = x
+                        m.mouse_touch_y = y
+                        return move cmds
+                    }
                     m.sea_dragging = true
                     m.sea_travel = 0.0f32
                     m.sea_last_x = x
@@ -1775,7 +1821,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     }
                 }
                 .Water => {
-                    if m.sea_dragging {
+                    if m.mouse_touch_down {
+                        m.mouse_touch_x = x
+                        m.mouse_touch_y = y
+                    } else if m.sea_dragging {
                         let dx = x - m.sea_last_x
                         let dy = y - m.sea_last_y
                         m.sea_travel += dx.abs() + dy.abs()
@@ -1885,8 +1934,70 @@ priv fn scene_subtitle(m: Model) -> str {
         .Arena => m.arena.subtitle()
         .World => "${m.world.tod.formatted_clock()} · ${fps_s}"
         .Lab => "${m.lab.tab.title()} · ${fps_s}"
-        .Water => "${m.sea.which.title()} · ${fps_s}"
+        .Water => "${m.sea.title()} · ${fps_s}"
     }
+}
+
+/// One decimal, such as "5.8".
+priv fn tenths(v: f32) -> str {
+    let t = (v * 10.0f32).round().to_u32()
+    "${t / 10u32}.${t % 10u32}"
+}
+
+priv fn draw_water_buttons(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
+    if m.sea.which.is_journey() {
+        let film = m.sea.film_on()
+        compact_btn(mut v, st, "wt_film", if film { "Stop film" } else { "Play film" }, film, .WaterToggle(.Film))
+        if !film { compact_btn(mut v, st, "wt_ahead", "Face ahead", false, .WaterFaceAhead) }
+    } else {
+        compact_btn(mut v, st, "wt_gold", "Golden hour", m.sea.is_golden(), .WaterToggle(.Golden))
+    }
+    compact_btn(mut v, st, "wt_rain", "Rain", m.sea.raining, .WaterToggle(.Rain))
+}
+
+priv fn draw_water_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
+    let levels: [str; 4] = ["Low", "Med", "High", "Ultra"]
+    game_hud.segment_row(mut v, st, "row_quality", "Water quality", levels, m.sea.quality) { i => Msg.WaterSetQuality(i) }
+    if m.sea.which is .FastBoat {
+        let b = m.sea.boat
+        game_hud.slider_row(mut v, st, "row_speed", "Speed: ${tenths(b.speed)} m/s", b.speed, 1.0f32, 10.0f32, 0.1f32) {
+            val => Msg.WaterTurnKnob { what: .BoatSpeed, value: val }
+        }
+        game_hud.toggle_row(mut v, st, "row_trail", "Trail", b.on, .WaterToggle(.Trail))
+        let pct = (b.strength * 100.0f32).round().to_u32()
+        game_hud.slider_row(mut v, st, "row_strength", "Trail strength: ${pct}%", b.strength, 0.0f32, 1.0f32, 0.05f32) {
+            val => Msg.WaterTurnKnob { what: .TrailStrength, value: val }
+        }
+        game_hud.slider_row(mut v, st, "row_from", "Trail starts: ${tenths(b.start_speed)} m/s", b.start_speed, 0.0f32, 6.0f32, 0.1f32) {
+            val => Msg.WaterTurnKnob { what: .TrailStart, value: val }
+        }
+        game_hud.slider_row(mut v, st, "row_full", "Full trail: ${tenths(b.full_speed)} m/s", b.full_speed, 0.5f32, 10.0f32, 0.1f32) {
+            val => Msg.WaterTurnKnob { what: .TrailFull, value: val }
+        }
+        game_hud.slider_row(mut v, st, "row_life", "Trail lasts: ${tenths(b.lifetime)} s", b.lifetime, 0.5f32, 5.0f32, 0.05f32) {
+            val => Msg.WaterTurnKnob { what: .TrailLife, value: val }
+        }
+        return
+    }
+    let calm_pct = (m.sea.calm * 100.0f32).round().to_u32()
+    game_hud.slider_row(mut v, st, "row_calm", "Calm: ${calm_pct}%", m.sea.calm, 0.0f32, 1.0f32, 0.02f32) {
+        val => Msg.WaterSetCalm(val)
+    }
+    let wind_pct = (m.sea.wind * 100.0f32).round().to_u32()
+    game_hud.slider_row(mut v, st, "row_wind", "Wind: ${wind_pct}%", m.sea.wind, 0.0f32, 1.0f32, 0.02f32) {
+        val => Msg.WaterSetWind(val)
+    }
+    if m.sea.which is .HexaBlock {
+        let life = (m.sea.ring_life * 100.0f32).round().to_u32()
+        game_hud.slider_row(mut v, st, "row_rings", "Ring range: ${life}%", m.sea.ring_life, 0.1f32, 1.0f32, 0.05f32) {
+            val => Msg.WaterTurnKnob { what: .RingLife, value: val }
+        }
+        let back = (m.sea.ring_reflect * 100.0f32).round().to_u32()
+        game_hud.slider_row(mut v, st, "row_back", "Reflected waves: ${back}%", m.sea.ring_reflect, 0.0f32, 1.0f32, 0.05f32) {
+            val => Msg.WaterTurnKnob { what: .RingReflect, value: val }
+        }
+    }
+    game_hud.toggle_row(mut v, st, "row_ripples", "Ripples from movement", m.sea.ripples, .WaterToggle(.Ripples))
 }
 
 priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
@@ -1915,12 +2026,7 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             game_hud.toggle_row(mut v, st, "row_cycle", "Auto 24h cycle", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
         } else if m.scene is .Water {
-            let calm_pct = (m.sea.calm * 100.0f32).round().to_u32()
-            game_hud.slider_row(mut v, st, "row_calm", "Calm: ${calm_pct}%",
-                m.sea.calm, 0.0f32, 1.0f32, 0.02f32) { val => Msg.WaterSetCalm(val) }
-            let wind_pct = (m.sea.wind * 100.0f32).round().to_u32()
-            game_hud.slider_row(mut v, st, "row_wind", "Wind: ${wind_pct}%",
-                m.sea.wind, 0.0f32, 1.0f32, 0.02f32) { val => Msg.WaterSetWind(val) }
+            draw_water_menu(m, mut v, st)
         } else {
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
             game_hud.toggle_row(mut v, st, "row_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
@@ -2313,14 +2419,20 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             draw_lab_dock(m, mut v, st)
         }
         .Water => {
+            let wide = is_wide(m)
             v.col("water_dock", ui.Box { w: .Fill, gap: 6.0f32, style: st.panel }) { mut v =>
                 v.row("wt_pick", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
                     hug_btn(mut v, st, "wt_prev", "‹", false, .WaterStep(-1i32))
                     v.col("wt_name", ui.Box { w: .Fill, gap: 2.0f32, align: .Center }) { mut v =>
-                        v.text("t", "${m.sea.which.title()} · ${m.sea.which.to_index() + 1u64}/${WATER_SCENE_COUNT}", st.label)
-                        v.text("h", m.sea.which.hint(), st.sub)
+                        v.text("t", "${m.sea.title()} · ${m.sea.which.to_index() + 1u64}/${WATER_SCENE_COUNT}", st.label)
+                        if !wide { v.text("h", m.sea.hint(), st.sub) }
                     }
+                    if wide { draw_water_buttons(m, mut v, st) }
                     hug_btn(mut v, st, "wt_next", "›", false, .WaterStep(1i32))
+                }
+                // A wide screen is a low one, so there the buttons share the row of the name.
+                if !wide {
+                    v.row("wt_mood", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v => draw_water_buttons(m, mut v, st) }
                 }
                 game_hud.slider_row(
                     mut v,
@@ -2341,7 +2453,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let st = game_hud.styles(mut v)
     let title = m.scene.title()
     let subtitle = scene_subtitle(m)
-    let is_wide = !(game_hud.viewport_class(m.vp_w) is .Compact)
+    let is_wide = is_wide(m)
     let max_panel_w = game_hud.hud_panel_max_width(m.vp_w, m.safe_area)
 
     v.stack("showcase_root_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -2368,6 +2480,12 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             let labels: [str; 2] = ["FIRE", "DASH"]
             let colors: [u32; 2] = [0xff7a6bu32, 0x5fd4f0u32]
             game_hud.virtual_controls(mut v, m.arena.stick, m.arena.pad, labels, colors)
+        }
+
+        if m.scene is .Water && m.sea.has_stick() && !m.menu_open {
+            let none: [str; 0] = []
+            let plain: [u32; 0] = []
+            game_hud.virtual_controls(mut v, m.sea.stick, game_core.ActionPad { count: 0u32 }, none, plain)
         }
 
         // Non-blocking toast notification pills (Checkpoints, Backups, i18n, Time presets).

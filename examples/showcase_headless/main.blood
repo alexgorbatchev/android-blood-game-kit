@@ -77,10 +77,50 @@ fn capture_world(
     render_png(mut m, w, h, path)
 }
 
+/// A water scene to render, written as its number and options: `8f30` is thirty seconds into the
+/// film of scene 8. `r` adds rain, `g` the golden hour, and `q0` to `q3` set the quality.
+@derive(Copy)
+struct WaterShot {
+    scene: u64 = 0u64
+    seconds: u32 = 7u32
+    film: bool = false
+    rain: bool = false
+    golden: bool = false
+    quality: u64 = 2u64
+}
+
+fn parse_water_shot(text: str) -> WaterShot {
+    let shot = WaterShot {}
+    let option = 0u8
+    let number = 0u64
+    let digits = false
+    for i in 0u64..=text.len() {
+        let c = if i < text.len() { text.byte(i) } else { 0u8 }
+        if c >= 48u8 && c <= 57u8 {
+            number = number * 10u64 + (c - 48u8).to_u64()
+            digits = true
+            continue
+        }
+        if option == 0u8 {
+            shot.scene = number
+        } else if option == 113u8 {
+            shot.quality = number
+        } else if digits {
+            shot.seconds = number.to_u32()
+        }
+        if c == 102u8 { shot.film = true }
+        if c == 114u8 { shot.rain = true }
+        if c == 103u8 { shot.golden = true }
+        option = c
+        number = 0u64
+        digits = false
+    }
+    shot
+}
+
 fn capture_water(
     mut m: showcase.Model,
-    scene: showcase.WaterScene,
-    steps: u32,
+    shot: WaterShot,
     mut t_ns: u64,
     w: u32,
     h: u32,
@@ -93,16 +133,20 @@ fn capture_water(
 } {
     m.vp_w = 430.0f32
     m.vp_h = 860.0f32
-    showcase.prepare_headless_water(mut m, scene)
-    for _ in 0u32..steps {
+    showcase.prepare_headless_water(mut m, showcase.WaterScene.from_index(shot.scene))
+    m.sea.set_quality(shot.quality)
+    m.sea.raining = shot.rain
+    if shot.golden { m.sea.toggle_golden() }
+    m.sea.play_film(shot.film)
+    for _ in 0u32..(shot.seconds * 60u32) {
         t_ns += 16_666_667u64
         showcase.step_physics(mut m, t_ns)
     }
     render_png(mut m, w, h, path)
 }
 
-/// Renders every scene, or only the water scenes when the first argument is `water`. Numbers after
-/// it pick single water scenes.
+/// Renders every scene, or only the water scenes when the first argument is `water`. Further
+/// arguments pick single water scenes; see `WaterShot`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
     provide { game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         defer game_mac.MacHost.shutdown()
@@ -117,12 +161,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
         let args = std.os.args()
         let water_only = args.len() > 0u64 && args[0] == "water"
 
-        for i in 0u64..showcase.WATER_SCENE_COUNT {
-            if water_only && args.len() > 1u64 && !args.contains("${i}") { continue }
-            let scene = showcase.WaterScene.from_index(i)
-            if !capture_water(mut m, scene, 420u32, mut t_ns, w, h, "${out_dir}/showcase_water_${i}.png") {
-                return 10u8 + i.to_u8()
-            }
+        let shots: Vec<str> = []
+        for i in 1u64..args.len() { shots.push(args[i].clone()) }
+        if shots.len() == 0u64 {
+            for i in 0u64..showcase.WATER_SCENE_COUNT { shots.push("${i}") }
+        }
+        for name in shots {
+            let path = "${out_dir}/showcase_water_${name}.png"
+            if !capture_water(mut m, parse_water_shot(name), mut t_ns, w, h, path) { return 10u8 }
         }
         if water_only { return 0u8 }
 

@@ -1,0 +1,467 @@
+namespace showcase
+
+// From Tarn to Tide: a raft and a duck travel through three scenes, steered by the player or by a
+// film. Routes, helm, cameras and story follow the example of the same name in Cozywater
+// (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)). See LICENSES/cozywater.txt.
+
+/// Length (m) of the filmed trip down the valley and along the beach.
+const TARN_TRIP: f32 = 116.0f32
+const TARN_START: f32 = 24.0f32
+const BEACH_TRIP: f32 = 33.0f32
+const BEACH_START: f32 = 3.0f32
+const DUCK_OFFSHORE: f32 = 4.2f32
+/// Seconds that a film holds its last picture before the next scene.
+const FILM_HOLD: f32 = 3.0f32
+
+/// How a vessel answers the helm. Speeds in m/s, rates per second.
+@derive(Copy)
+struct Rig {
+    speed: f32
+    reverse: f32
+    accel: f32
+    drag: f32
+    turn: f32
+    /// Chase camera: distance, height, height of the point it looks at, and how far that is ahead.
+    chase: [f32; 4]
+}
+
+fn rig_of(s: WaterScene) -> Rig {
+    match s {
+        .Tarn => Rig { speed: 2.65, reverse: 1.3, accel: 1.6, drag: 0.9, turn: 1.05, chase: [7.4, 3.0, 0.9, 1.6] }
+        .Beach => Rig { speed: 1.45, reverse: 0.7, accel: 1.9, drag: 1.2, turn: 1.15, chase: [8.2, 2.1, 0.45, 1.2] }
+        _ => Rig { speed: 1.7, reverse: 0.9, accel: 1.7, drag: 1.0, turn: 1.1, chase: [5.6, 3.6, 0.0, 1.1] }
+    }
+}
+
+/// State of a trip. At yaw 0 the bow points along +z.
+struct Journey {
+    film: bool = false
+    x: f32 = 0.0f32
+    z: f32 = 0.0f32
+    yaw: f32 = 0.0f32
+    speed: f32 = 0.0f32
+    spin: f32 = 0.0f32
+    /// Metres along the route of the film.
+    distance: f32 = 0.0f32
+    /// Seconds since the film reached the end of its route.
+    ended: f32 = 0.0f32
+    /// Metres into the story. It follows where the vessel is, not how it got there.
+    progress: f32 = 0.0f32
+    /// Where a tap sent the vessel.
+    goal: Option<[f32; 2]> = .None
+    look_yaw: f32 = 0.0f32
+    look_tilt: f32 = 0.0f32
+    chase_yaw: f32 = 0.0f32
+    eye: math.Vec3 = math.Vec3.ZERO
+    /// The camera jumps to its place instead of gliding there.
+    cut: bool = true
+    found_wreck: bool = false
+    at_jetty: bool = false
+    in_cove: bool = false
+    /// Seconds since all lanterns burn.
+    rain_time: f32 = 0.0f32
+    /// Points along the route of the shallows film: x, z and metres from its start.
+    route: Vec<[f32; 3]> = []
+}
+
+fn damp(from: f32, to: f32, rate: f32, dt: f32) -> f32 { to + (from - to) * (-rate * dt).exp() }
+
+fn wrap_turn(a: f32) -> f32 { (a + std.f32.PI).rem_euclid(std.f32.TAU) - std.f32.PI }
+
+fn smoother(a: f32, b: f32, v: f32) -> f32 {
+    let t = game_water.clamp01((v - a) / (b - a))
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn clamp_in(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Free distance (m) to the shore, the obstacles and the edge of the playable water. Negative
+/// where the vessel cannot be.
+fn journey_room(s: WaterScene, stops: [[f32; 3]], x: f32, z: f32) -> f32 {
+    let hull = match s {
+        .Tarn => 0.95f32
+        .Shallows => 0.86f32
+        _ => 0.7f32
+    }
+    let room = match s {
+        .Tarn => least(-tarn_height(x, z) - 0.45f32, z + 144.0f32)
+        .Beach => {
+            let out = x - beach_edge(z)
+            least(least(out - 3.4f32, 14.0f32 - out), least(z + 38.0f32, 12.0f32 - z))
+        }
+        _ => least(least(x - shallows_bank(z), 9.6f32 - x), least(z + 7.0f32, 12.5f32 - z))
+    }
+    for c in stops { room = least(room, hypot2(x - c[0], z - c[1]) - c[2] - hull) }
+    room
+}
+
+/// Foot of the boulders on the left of the ford.
+fn shallows_bank(z: f32) -> f32 {
+    let foot = -4.2f32 - 0.29f32 * z + 2.65f32 * smooth(1.0f32, 4.0f32, z)
+    let near = if z < -1.5f32 { -2.7f32 } else { -9.0f32 }
+    game_water.mix(if foot > near { foot } else { near }, -6.9f32, smooth(5.2f32, 7.0f32, z)) + 0.9f32
+}
+
+/// Eases the vessel in and out of speed and lets it glance along what it bumps into. `ahead` and
+/// `turn` are the helm, -1..1; a positive turn goes to starboard.
+fn Journey.steer(mut j: Journey, s: WaterScene, stops: [[f32; 3]], dt: f32, ahead: f32, turn: f32, drift: (f32, f32)) {
+    let o = rig_of(s)
+    let target = if ahead > 0.0f32 { ahead * o.speed } else { ahead * o.reverse }
+    j.speed = damp(j.speed, target, if ahead != 0.0f32 { o.accel } else { o.drag }, dt)
+    // A paddled raft still pivots when stopped, but turns best under way.
+    let grip = 0.45f32 + 0.55f32 * least(1.0f32, j.speed.abs() / o.speed)
+    j.spin = damp(j.spin, -turn * o.turn * grip, 4.5f32, dt)
+    j.yaw = wrap_turn(j.yaw + j.spin * dt)
+    let (sin, cos) = std.f32.sin_cos(j.yaw)
+    let vx = sin * j.speed + drift.0
+    let vz = cos * j.speed + drift.1
+    let e = 0.05f32
+    let gx = journey_room(s, stops, j.x + e, j.z) - journey_room(s, stops, j.x - e, j.z)
+    let gz = journey_room(s, stops, j.x, j.z + e) - journey_room(s, stops, j.x, j.z - e)
+    let g = hypot2(gx, gz)
+    let nx = if g > 0.0f32 { gx / g } else { 0.0f32 }
+    let nz = if g > 0.0f32 { gz / g } else { 0.0f32 }
+    if journey_room(s, stops, j.x + vx * dt, j.z + vz * dt) > 0.0f32 {
+        j.x += vx * dt
+        j.z += vz * dt
+    } else {
+        let into = least(0.0f32, vx * nx + vz * nz)
+        let sx = j.x + (vx - nx * into) * dt
+        let sz = j.z + (vz - nz * into) * dt
+        if journey_room(s, stops, sx, sz) > 0.0f32 {
+            j.x = sx
+            j.z = sz
+        }
+        let way = hypot2(vx, vz)
+        let head_on = if way > 0.0f32 { into.abs() / way } else { 0.0f32 }
+        j.speed *= 1.0f32 - least(1.0f32, dt * 6.0f32 * head_on)
+    }
+    let inside = journey_room(s, stops, j.x, j.z)
+    if inside < 0.0f32 {
+        let push = least(-inside, dt * 2.0f32) + 1e-3f32
+        j.x += nx * push
+        j.z += nz * push
+    }
+}
+
+/// Helm that takes the vessel to the goal of the last tap.
+fn Journey.pilot(mut j: Journey) -> (f32, f32) {
+    let .Some(goal) = j.goal else { return (0.0f32, 0.0f32) }
+    let dx = goal[0] - j.x
+    let dz = goal[1] - j.z
+    let far = hypot2(dx, dz)
+    if far < 0.6f32 {
+        j.goal = .None
+        return (0.0f32, 0.0f32)
+    }
+    let off = wrap_turn(std.f32.atan2(dx, dz) - j.yaw)
+    let ahead = clamp_in(off.cos(), 0.12f32, 1.0f32) * clamp_in(far / 1.6f32, 0.25f32, 1.0f32)
+    (ahead, clamp_in(-off * 1.8f32, -1.0f32, 1.0f32))
+}
+
+/// Where a trip starts, for the film and for the player.
+fn journey_start(s: WaterScene) -> [f32; 3] {
+    match s {
+        .Tarn => [tarn_course(TARN_START), TARN_START, std.f32.PI]
+        .Beach => [beach_edge(BEACH_START) + DUCK_OFFSHORE, BEACH_START, std.f32.PI]
+        _ => [1.75f32, 9.0f32, std.f32.PI + 0.4f32]
+    }
+}
+
+fn Journey.rewind(mut j: Journey, s: WaterScene) {
+    let at = journey_start(s)
+    j.x = at[0]
+    j.z = at[1]
+    j.yaw = at[2]
+    j.speed = 0.0f32
+    j.spin = 0.0f32
+    j.distance = 0.0f32
+    j.ended = 0.0f32
+    j.progress = 0.0f32
+    j.rain_time = 0.0f32
+    j.goal = .None
+    j.look_yaw = 0.0f32
+    j.look_tilt = 0.0f32
+    j.cut = true
+    j.found_wreck = false
+    if s is .Shallows && j.route.len() == 0u64 { j.route = shallows_route() }
+}
+
+/// Centripetal Catmull-Rom curve through the ford, sampled so that the raft keeps an even speed.
+fn shallows_route() -> Vec<[f32; 3]> {
+    let knots: [[f32; 2]; 8] = [
+        [3.32, 12.7], [1.75, 9.0], [0.18, 5.3], [-1.6, 0.0], [-0.55, -1.65], [1.6, -2.0], [3.35, -1.64], [5.1, -1.28],
+    ]
+    let out: Vec<[f32; 3]> = []
+    let way = 0.0f32
+    for i in 1u64..6u64 {
+        let p = [knots[i - 1u64], knots[i], knots[i + 1u64], knots[i + 2u64]]
+        let gap: [f32; 3] = [0.0f32; 3]
+        for k in 0u64..3u64 { gap[k] = hypot2(p[k + 1u64][0] - p[k][0], p[k + 1u64][1] - p[k][1]).sqrt() }
+        let steps = if i == 5u64 { 33u32 } else { 32u32 }
+        for q in 0u32..steps {
+            let t = q.to_f32() / 32.0f32
+            let at: [f32; 2] = [0.0f32; 2]
+            for a in 0u64..2u64 {
+                let v = [p[0][a], p[1][a], p[2][a], p[3][a]]
+                let m = ((v[1] - v[0]) / gap[0] - (v[2] - v[0]) / (gap[0] + gap[1]) + (v[2] - v[1]) / gap[1]) * gap[1]
+                let n = ((v[2] - v[1]) / gap[1] - (v[3] - v[1]) / (gap[1] + gap[2]) + (v[3] - v[2]) / gap[2]) * gap[1]
+                at[a] = v[1] + t * (m + t * (3.0f32 * (v[2] - v[1]) - 2.0f32 * m - n + t * (2.0f32 * (v[1] - v[2]) + m + n)))
+            }
+            if out.len() > 0u64 {
+                let last = out[out.len() - 1u64]
+                way += hypot2(at[0] - last[0], at[1] - last[1])
+            }
+            out.push([at[0], at[1], way])
+        }
+    }
+    move out
+}
+
+/// Position and heading `way` metres along the route.
+fn route_at(route: [[f32; 3]], way: f32) -> (f32, f32, f32) {
+    let i = 1u64
+    while i + 1u64 < route.len() && route[i][2] < way { i += 1u64 }
+    let a = route[i - 1u64]
+    let b = route[i]
+    let t = game_water.clamp01((way - a[2]) / (b[2] - a[2]))
+    let from = if i > 1u64 { route[i - 2u64] } else { a }
+    let to = if i + 1u64 < route.len() { route[i + 1u64] } else { b }
+    let yaw_a = std.f32.atan2(b[0] - from[0], b[1] - from[1])
+    let yaw_b = std.f32.atan2(to[0] - a[0], to[1] - a[1])
+    (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, yaw_a + wrap_turn(yaw_b - yaw_a) * t)
+}
+
+/// A camera position, the point it looks at and its field of view (degrees).
+@derive(Copy)
+struct Shot {
+    eye: [f32; 3]
+    at: [f32; 3]
+    fov: f32
+}
+
+/// Moves the vessel along the film and frames it.
+fn Journey.play(mut j: Journey, s: WaterScene, w: game_water.Water, dt: f32) -> Shot {
+    match s {
+        .Tarn => {
+            let from = TARN_START - j.distance
+            let current = w.map.sample(tarn_course(from), from, 8.0f32)
+            let slope = tarn_tangent(from)
+            let speed = (if current.flow_z < 0.0f32 { -current.flow_z } else { 0.0f32 }) + 2.65f32 / hypot2(1.0f32, slope)
+            j.distance = clamp_in(j.distance + speed * dt, 0.0f32, TARN_TRIP)
+            j.z = TARN_START - j.distance
+            j.x = tarn_course(j.z)
+            j.yaw = std.f32.PI - tarn_tangent(j.z).atan()
+            if j.distance >= TARN_TRIP { j.ended += dt }
+            let near = smooth(0.0f32, 18.0f32, j.distance)
+            let radius = 19.0f32 - 11.0f32 * near
+            let focus = j.x - 1.6f32 * (1.0f32 - near)
+            let angle = -((tarn_course(j.z - 4.0f32) - tarn_course(j.z + 4.0f32)) / 8.0f32).atan()
+            Shot {
+                eye: [focus + radius * angle.sin(), 1.5f32 + 1.95f32 * near, j.z + radius * angle.cos()],
+                at: [focus + 1.8f32 * near * j.yaw.sin(), 1.5f32 - 0.66f32 * near, j.z + 1.8f32 * near * j.yaw.cos()],
+                fov: 45.0f32,
+            }
+        }
+        .Beach => {
+            j.distance = clamp_in(j.distance + 1.35f32 * dt, 0.0f32, BEACH_TRIP)
+            if j.distance >= BEACH_TRIP { j.ended += dt }
+            let z = BEACH_START - j.distance
+            let x = beach_edge(z) + DUCK_OFFSHORE
+            if hypot2(x - j.x, z - j.z) > 1e-4f32 {
+                j.yaw += wrap_turn(std.f32.atan2(x - j.x, z - j.z) - j.yaw) * (1.0f32 - (-5.0f32 * dt).exp())
+            }
+            j.x = x
+            j.z = z
+            // From behind, a little inland, so that the lanterns stand left of the duck.
+            let behind = z + 13.0f32
+            let eye: [f32; 3] = [beach_edge(behind) * 0.45f32 + 0.35f32 + 0.5f32 * (DUCK_OFFSHORE - 2.2f32), 1.49f32, behind]
+            let arc = smoother(11.0f32, BEACH_TRIP, j.distance)
+            eye = blend3(eye, [7.4f32, 1.25f32, -8.8f32], arc)
+            let pitch = -0.197f32 + 0.047f32 * arc
+            let yaw = -0.064f32 + 0.62f32 * arc
+            let reach = hypot2(x - eye[0], z - eye[2])
+            Shot {
+                eye,
+                at: [eye[0] - yaw.sin() * reach, eye[1] + pitch.tan() * reach, eye[2] - yaw.cos() * reach],
+                fov: 40.0f32 + 5.0f32 * arc,
+            }
+        }
+        _ => {
+            if j.route.len() < 2u64 { j.route = shallows_route() }
+            let length = j.route[j.route.len() - 1u64][2]
+            j.distance = clamp_in(j.distance + 1.62f32 * dt, 0.0f32, length)
+            if j.distance >= length { j.ended += dt }
+            let (x, z, yaw) = route_at(j.route, j.distance)
+            j.x = x
+            j.z = z
+            j.yaw = yaw
+            let u = j.distance / length
+            let t = smooth(0.0f32, 9.0f32, z)
+            let fx = x * 0.66f32 * t + 0.56f32 * (1.0f32 - t) + 2.53f32 * smooth(0.68f32, 1.0f32, u)
+            let arrival = smooth(0.76f32, 1.0f32, u)
+            let fz = z * 0.93f32 + 0.3f32 * (1.0f32 - t) - 0.88f32 * arrival
+            let angle = std.f32.atan2(7.0f32, 9.0f32) + 0.32f32 * t + 0.1f32 * (1.0f32 - t)
+            let radius = 11.401754f32 - 2.25f32 * t + 0.54f32 * (1.0f32 - t) - 0.45f32 * arrival
+            Shot { eye: [fx, radius * angle.sin(), fz + radius * angle.cos()], at: [fx, 0.0f32, fz], fov: 45.0f32 }
+        }
+    }
+}
+
+/// Third-person camera behind the vessel. It trails the heading, and the player's look adds to it.
+fn Journey.chase(mut j: Journey, s: WaterScene, y: f32, zoom: f32, dt: f32) -> Shot {
+    let c = rig_of(s).chase
+    if j.cut { j.chase_yaw = j.yaw } else { j.chase_yaw += wrap_turn(j.yaw - j.chase_yaw) * (1.0f32 - (-2.6f32 * dt).exp()) }
+    let angle = j.chase_yaw + j.look_yaw
+    let lift = clamp_in(std.f32.atan2(c[1], c[0]) + j.look_tilt, -0.05f32, 1.35f32)
+    let reach = hypot2(c[0], c[1]) / zoom
+    let eye = math.Vec3.new(
+        j.x - angle.sin() * lift.cos() * reach,
+        y + lift.sin() * reach,
+        j.z - angle.cos() * lift.cos() * reach,
+    )
+    let ground = water_ground(s, eye.x, eye.z)
+    let floor = (if ground > 0.0f32 { ground } else { 0.0f32 }) + 0.6f32
+    if eye.y < floor { eye.y = floor }
+    j.eye = if j.cut { eye } else { j.eye.add(eye.sub(j.eye).scale(1.0f32 - (-8.0f32 * dt).exp())) }
+    j.cut = false
+    Shot {
+        eye: [j.eye.x, j.eye.y, j.eye.z],
+        at: [j.x + j.chase_yaw.sin() * c[3], y + c[2], j.z + j.chase_yaw.cos() * c[3]],
+        fov: if s is .Beach { 40.0f32 } else { 45.0f32 },
+    }
+}
+
+fn Journey.follow_story(mut j: Journey, s: WaterScene) {
+    match s {
+        .Tarn => { j.progress = if j.film { j.distance } else { clamp_in(TARN_START - j.z, 0.0f32, TARN_TRIP) } }
+        .Beach => {
+            let at = clamp_in(BEACH_START - j.z, 0.0f32, BEACH_TRIP)
+            // The film starts in daylight. The player keeps the furthest dusk reached.
+            j.progress = if j.film { j.distance } else if at > j.progress { at } else { j.progress }
+        }
+        _ => {
+            j.at_jetty = hypot2(j.x - 3.35f32, j.z + 1.64f32) < 1.1f32
+            j.in_cove = j.at_jetty || (j.z < 0.2f32 && j.x > -0.8f32)
+            if hypot2(j.x - 1.56f32, j.z - 1.99f32) < 2.0f32 { j.found_wreck = true }
+        }
+    }
+}
+
+// --- The story: looks, light and words ---
+
+fn tarn_morning(j: Journey) -> f32 { smooth(18.0f32, 82.0f32, j.progress) }
+
+fn beach_dusk(j: Journey) -> f32 { smoother(12.0f32, 29.0f32, j.progress) }
+
+/// Glass at dawn, a breeze on the lake, then the river.
+fn tarn_look(j: Journey) -> game_water.WaterLook {
+    let valley = water_look(.Tarn)
+    let lake = game_water.WaterLook {
+        glitter: 0.15, fine_glitter: 1.0, clarity: 1.0, wake_foam: 0.22, wind_waves: 1.25, post_rings: 2.0, post_streaks: 0.55,
+        sheet: valley.sheet, shallow: valley.shallow, deep: valley.deep, shelf: valley.shelf, sheet_amount: valley.sheet_amount,
+        scenery: 1.0, scenery_distance: 70.0, caustics: valley.caustics, sand_grain: valley.sand_grain,
+        ..game_water.WaterLook.lake()
+    }
+    if j.progress < 44.0f32 { return game_water.WaterLook.blend(valley, lake, smooth(9.0f32, 44.0f32, j.progress)) }
+    let river = game_water.WaterLook {
+        swell: 0.32, swell_depth: 2.0, fine_glitter: 1.0, clarity: 1.0, wake_foam: 0.35, post_rings: 2.0, post_streaks: 0.55,
+        sheet: valley.sheet, shallow: valley.shallow, deep: valley.deep, shelf: valley.shelf, sheet_amount: valley.sheet_amount,
+        scenery: 0.7, scenery_distance: 70.0, caustics: 0.3, sand_grain: valley.sand_grain,
+        ..game_water.WaterLook.river()
+    }
+    game_water.WaterLook.blend(lake, river, smooth(44.0f32, 64.0f32, j.progress))
+}
+
+fn beach_look(j: Journey) -> game_water.WaterLook {
+    let look = water_look(.Beach)
+    look.reflection = 0.23f32 + 1.12f32 * beach_dusk(j)
+    look
+}
+
+/// Clock that fits the light of the story.
+fn story_hour(s: WaterScene, j: Journey) -> f32 {
+    match s {
+        .Tarn => 6.4f32 + 3.0f32 * tarn_morning(j)
+        .Beach => 18.1f32 + 1.4f32 * beach_dusk(j)
+        _ => water_view(s).hour
+    }
+}
+
+/// Sky, sun and mist that a scene has at its own hour. They fade out as the clock moves away.
+@derive(Copy)
+struct Mood {
+    zenith: [f32; 3]
+    horizon: [f32; 3]
+    sun: [f32; 3]
+    /// Direction to the sun.
+    sun_at: [f32; 3]
+    strength: f32
+    ambient: f32
+    mist: f32
+}
+
+fn mix1(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn water_mood(s: WaterScene, j: Journey) -> Option<Mood> {
+    match s {
+        .Tarn => {
+            let m = tarn_morning(j)
+            .Some(Mood {
+                zenith: blend3([0.13, 0.21, 0.36], [0.13, 0.32, 0.62], m),
+                horizon: blend3([0.62, 0.50, 0.50], [0.50, 0.66, 0.80], m),
+                sun: blend3([1.0, 0.70, 0.42], [1.0, 0.90, 0.74], m),
+                sun_at: [36.0f32, 18.0f32 + 28.0f32 * m, -26.0f32],
+                strength: mix1(1.5f32, 2.7f32, m),
+                ambient: mix1(0.85f32, 1.0f32, m),
+                mist: mix1(0.022f32, 0.007f32, m),
+            })
+        }
+        .Beach => {
+            let k = beach_dusk(j)
+            .Some(Mood {
+                zenith: blend3([0.17, 0.19, 0.33], [0.035, 0.040, 0.13], k),
+                horizon: blend3([1.0, 0.50, 0.22], [0.52, 0.20, 0.24], k),
+                sun: [1.0, 0.60, 0.28],
+                sun_at: [0.307f32, 0.078f32 - 0.119f32 * k, -1.0f32],
+                strength: 3.2f32 * (1.0f32 - smooth(0.1f32, 0.7f32, k)),
+                ambient: mix1(1.7f32, 0.62f32, k),
+                mist: 0.006f32 + 0.004f32 * k,
+            })
+        }
+        _ => .None
+    }
+}
+
+fn WaterDemo.journey_title(w: WaterDemo) -> str {
+    match w.which {
+        .Tarn if w.trip.progress >= 52.0f32 => "The Narrows"
+        .Shallows if w.trip.in_cove => "Post Cove"
+        .Beach if w.lit_total() > 0u64 => "Lantern Dusk"
+        _ => w.which.title()
+    }
+}
+
+fn WaterDemo.journey_hint(w: WaterDemo) -> str {
+    let lit = w.lit_total()
+    let done = if w.which is .Beach && lit == 5u64 { "All five lanterns are lit · " } else { "" }
+    if w.trip.film { return "${done}Playing the film" }
+    match w.which {
+        .Tarn => if w.trip.progress >= 52.0f32 { "Ride the current · Tap or stick to paddle" } else { "Tap or stick to paddle · drag to look" }
+        .Shallows => {
+            let story = if w.trip.at_jetty {
+                "Jetty reached · "
+            } else if w.trip.in_cove {
+                ""
+            } else if w.trip.found_wreck {
+                "You found the sunken boat · "
+            } else {
+                "Find the sunken boat · "
+            }
+            "${story}Tap or stick to paddle"
+        }
+        _ => if lit == 5u64 { "${done}drag to look" } else if lit > 0u64 { "${lit} of 5 lit · Swim up to each lantern" } else { "Swim up to each lantern" }
+    }
+}
