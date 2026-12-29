@@ -61,6 +61,12 @@ pub enum Msg {
     WorldSetClouds(f32),
     WorldJump,
 
+    // Water scenes
+    WaterStep(i32),
+    WaterSetHour(f32),
+    WaterSetCalm(f32),
+    WaterSetWind(f32),
+
     // Kit Lab controls
     LabSelectTab(LabTab),
     LabHaptic(game_platform.HapticKind),
@@ -112,6 +118,7 @@ pub struct Model {
     pub arena: ArenaDemo
     pub world: WorldDemo
     pub lab: LabDemo
+    pub sea: WaterDemo
 
     pub insts: Vec<game_render.Scene3DInstance>
     pub last_vp: math.Mat4 = math.Mat4.IDENTITY
@@ -163,6 +170,11 @@ pub struct Model {
     pub world_dragging: bool = false
     pub world_last_x: f32 = 0.0f32
     pub world_last_y: f32 = 0.0f32
+    pub sea_dragging: bool = false
+    pub sea_last_x: f32 = 0.0f32
+    pub sea_last_y: f32 = 0.0f32
+    /// How far the finger has moved. A short touch is a tap.
+    pub sea_travel: f32 = 0.0f32
 
     pub stats: game_core.NerdStats
     pub chip: str = ""
@@ -183,6 +195,7 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         arena: ArenaDemo.new(0i64),
         world: WorldDemo.new(),
         lab: LabDemo.new(),
+        sea: WaterDemo.new(),
         insts: move insts,
         mixer: game_audio.SfxMixer.new(),
         clip_bank: game_audio.ClipBank.new(),
@@ -656,6 +669,14 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) needs { game_p
                 m.lab.orbit.distance = if d < 6.0f32 { 6.0f32 } else if d > 18.0f32 { 18.0f32 } else { d }
             }
         }
+        .Water => {
+            if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
+                m.sea.orbit_drag(inp.pan_x, inp.pan_y)
+            }
+            if (inp.pinch_scale - 1.0f32).abs() > 0.001f32 {
+                m.sea.zoom_delta(inp.pinch_scale)
+            }
+        }
         .Tilt | .Arena => {}
     }
 }
@@ -668,7 +689,7 @@ pub fn Model.needs_continuous_frames(m: Model) -> bool {
     if m.callouts.active_count() > 0u64 { return true }
     if m.toasts.active_count() > 0u64 { return true }
     if m.shake.is_active() { return true }
-    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging || m.world_dragging || m.arena.stick.active { return true }
+    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging || m.world_dragging || m.sea_dragging || m.arena.stick.active { return true }
     match m.updates.state {
         .Checking | .Downloading { .. } | .Installing(_) => true
         _ => false
@@ -746,6 +767,11 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
             }
             .Lab => {
                 m.lab.step(dt, m.last_sensors)
+            }
+            .Water => {
+                let kx = m.stick_x + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_x } else { 0.0f32 })
+                let ky = m.stick_y + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_y } else { 0.0f32 })
+                m.sea.step(dt, kx, ky)
             }
         }
         m.particles.step(dt)
@@ -891,10 +917,18 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             lights = m.lab.point_lights()
             m.lab.build_scene(m.vp_w, m.vp_h, m.shadows, mut m.insts)
         }
+        .Water => {
+            m.sea.upload()
+            let (sc, svp, sa, sl) = m.sea.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+            atmo = sa
+            lights = move sl
+            (sc, svp)
+        }
     }
+    if !(m.scene is .Water) { m.sea.hide() }
     m.last_vp = vp
 
-    // Append active particles from the shared ParticlePool across all 6 scenes.
+    // Append active particles from the shared ParticlePool across all scenes.
     let p_count = m.particles.particles.len()
     for i in 0u64..p_count {
         let pt = m.particles.particles[i]
@@ -936,6 +970,7 @@ pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game
         .Arena => (m.arena.world.bodies.len().to_u32(), m.arena.world.bodies.len().to_u32(), 0u64, 0u64, 1u32)
         .World => (m.insts.len().to_u32(), m.world.skel.len().to_u32(), 0u64, m.world.skel.len(), 1u32)
         .Lab => (m.insts.len().to_u32(), 5u32, 0u64, 0u64, 1u32)
+        .Water => (m.insts.len().to_u32(), 0u32, 0u64, 0u64, 1u32)
     }
     let ui_ms = if tel.is_shared_route != 0u32 { tel.ui_ms } else { ui_ms_override }
     m.stats.record(game_core.StatsSample {
@@ -1025,6 +1060,9 @@ pub fn prepare_headless_scene(mut m: Model, scene: DemoScene) {
             m.lab.tab = .Feel
             m.lab.trigger_pulse()
         }
+        .Water => {
+            m.sea.reset()
+        }
     }
 }
 
@@ -1035,6 +1073,12 @@ pub fn prepare_headless_world(mut m: Model, preset: game_core.TimePreset) {
     m.world.tod.cloud_time = 2.4f32
 }
 
+/// Configures one of the water scenes for headless renders.
+pub fn prepare_headless_water(mut m: Model, scene: WaterScene) {
+    prepare_headless_scene(mut m, .Water)
+    m.sea.select(scene)
+}
+
 priv fn switch_scene(mut m: Model, next: DemoScene) {
     if m.scene == next { return }
     m.scene = next
@@ -1043,6 +1087,7 @@ priv fn switch_scene(mut m: Model, next: DemoScene) {
     m.modal_preview = .None
     m.lab_dragging = false
     m.world_dragging = false
+    m.sea_dragging = false
     m.mouse_touch_down = false
     m.pile.ptr_up()
     m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
@@ -1209,6 +1254,9 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         fov_y: 0.85f32,
                     }
                     m.lab.trigger_pulse()
+                }
+                .Water => {
+                    m.sea.reset()
                 }
             }
             if m.chime_clip is .Some(cid) {
@@ -1405,6 +1453,24 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .WorldJump => {
             m.world.queue_jump()
             game_platform.haptic(.Light, m.lab.haptic_strength * 0.6f32)
+        }
+
+        // Water scenes
+        .WaterStep(by) => {
+            let n = WATER_SCENE_COUNT.to_i64()
+            let next = (m.sea.which.to_index().to_i64() + by.to_i64() + n) % n
+            m.sea.select(WaterScene.from_index(next.to_u64()))
+            m.stats.restart()
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.55f32)
+        }
+        .WaterSetHour(h) => {
+            m.sea.tod.set_hour(h)
+        }
+        .WaterSetCalm(c) => {
+            m.sea.calm = c
+        }
+        .WaterSetWind(v) => {
+            m.sea.wind = v
         }
 
         // Kit Lab controls
@@ -1670,6 +1736,12 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     m.world_last_x = x
                     m.world_last_y = y
                 }
+                .Water => {
+                    m.sea_dragging = true
+                    m.sea_travel = 0.0f32
+                    m.sea_last_x = x
+                    m.sea_last_y = y
+                }
                 .Lab => {
                     m.lab_dragging = true
                     m.lab_last_x = x
@@ -1702,6 +1774,16 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         m.world_last_y = y
                     }
                 }
+                .Water => {
+                    if m.sea_dragging {
+                        let dx = x - m.sea_last_x
+                        let dy = y - m.sea_last_y
+                        m.sea_travel += dx.abs() + dy.abs()
+                        if m.sea_travel > 8.0f32 { m.sea.orbit_drag(dx, dy) }
+                        m.sea_last_x = x
+                        m.sea_last_y = y
+                    }
+                }
                 .Lab => {
                     if m.lab_dragging {
                         let dx = x - m.lab_last_x
@@ -1715,6 +1797,12 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .PtrUp => {
+            if m.sea_dragging {
+                m.sea_dragging = false
+                if m.sea_travel <= 8.0f32 && m.sea.tap(m.sea_last_x, m.sea_last_y, m.vp_w, m.vp_h) {
+                    game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+                }
+            }
             m.pile.ptr_up()
             m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
             m.mouse_touch_down = false
@@ -1726,6 +1814,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 .Pile => m.pile.zoom_delta(factor)
                 .Ortho => m.ortho.set_zoom(m.ortho.cam.zoom * factor)
                 .World => m.world.zoom_delta(factor)
+                .Water => m.sea.zoom_delta(factor)
                 .Lab => {
                     let d = m.lab.orbit.distance / factor
                     m.lab.orbit.distance = if d < 6.0f32 { 6.0f32 } else if d > 18.0f32 { 18.0f32 } else { d }
@@ -1772,7 +1861,7 @@ priv fn hug_btn<Msg>(
 priv fn scene_switcher(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     let active_idx = m.scene.to_index()
     v.row("scene_bar", ui.Box { w: .Fill, gap: 2.0f32, align: .Center, style: st.seg_track }) { mut v =>
-        for i in 0u64..6u64 {
+        for i in 0u64..DEMO_SCENE_COUNT {
             let sc = DemoScene.from_index(i)
             let active = i == active_idx
             let cell_st = if active { st.seg_on } else { st.seg_off }
@@ -1796,6 +1885,7 @@ priv fn scene_subtitle(m: Model) -> str {
         .Arena => m.arena.subtitle()
         .World => "${m.world.tod.formatted_clock()} · ${fps_s}"
         .Lab => "${m.lab.tab.title()} · ${fps_s}"
+        .Water => "${m.sea.which.title()} · ${fps_s}"
     }
 }
 
@@ -1824,6 +1914,13 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                 m.world.tod.cloud_coverage, 0.0f32, 1.0f32, 0.05f32) { val => Msg.WorldSetClouds(val) }
             game_hud.toggle_row(mut v, st, "row_cycle", "Auto 24h cycle", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
+        } else if m.scene is .Water {
+            let calm_pct = (m.sea.calm * 100.0f32).round().to_u32()
+            game_hud.slider_row(mut v, st, "row_calm", "Calm: ${calm_pct}%",
+                m.sea.calm, 0.0f32, 1.0f32, 0.02f32) { val => Msg.WaterSetCalm(val) }
+            let wind_pct = (m.sea.wind * 100.0f32).round().to_u32()
+            game_hud.slider_row(mut v, st, "row_wind", "Wind: ${wind_pct}%",
+                m.sea.wind, 0.0f32, 1.0f32, 0.02f32) { val => Msg.WaterSetWind(val) }
         } else {
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
             game_hud.toggle_row(mut v, st, "row_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
@@ -2215,6 +2312,28 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
         .Lab => {
             draw_lab_dock(m, mut v, st)
         }
+        .Water => {
+            v.col("water_dock", ui.Box { w: .Fill, gap: 6.0f32, style: st.panel }) { mut v =>
+                v.row("wt_pick", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                    hug_btn(mut v, st, "wt_prev", "‹", false, .WaterStep(-1i32))
+                    v.col("wt_name", ui.Box { w: .Fill, gap: 2.0f32, align: .Center }) { mut v =>
+                        v.text("t", "${m.sea.which.title()} · ${m.sea.which.to_index() + 1u64}/${WATER_SCENE_COUNT}", st.label)
+                        v.text("h", m.sea.which.hint(), st.sub)
+                    }
+                    hug_btn(mut v, st, "wt_next", "›", false, .WaterStep(1i32))
+                }
+                game_hud.slider_row(
+                    mut v,
+                    st,
+                    "sl_wt_tod",
+                    "Time: ${m.sea.tod.formatted_clock()}",
+                    m.sea.tod.hour,
+                    0.0f32,
+                    23.75f32,
+                    0.25f32,
+                ) { val => Msg.WaterSetHour(val) }
+            }
+        }
     }
 }
 
@@ -2287,6 +2406,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                         .Arena => "World2D + TileMap"
                         .World => "PBR Sky + Skeleton + Level"
                         .Lab => "Kit Hardware Lab"
+                        .Water => "game_water"
                     }
                     game_hud.nerd_stats(mut v, m.stats, m.chip, eng, m.menu_open)
                 }

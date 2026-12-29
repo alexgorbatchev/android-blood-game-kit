@@ -1,0 +1,520 @@
+namespace showcase
+
+// The props copy the examples of Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)).
+// See LICENSES/cozywater.txt.
+
+pub struct WaterMesh {
+    pub verts: Vec<game_render.Scene3DVertex>
+    pub inds: Vec<u16>
+}
+
+/// Collects coloured parts into as few meshes as the index type allows.
+pub struct PropKit {
+    pub b: game_render.ModelBuilder
+    pub full: Vec<WaterMesh>
+    pub seed: u64 = 21u64
+}
+
+pub fn PropKit.new() -> PropKit {
+    PropKit { b: game_render.ModelBuilder.new(), full: [] }
+}
+
+/// Starts another mesh when fewer than `count` vertices are left in this one.
+pub fn PropKit.reserve(mut k: PropKit, count: u64) {
+    if k.b.verts.len() + count > 65000u64 { k.full.push(k.cut()) }
+}
+
+/// Ends the current mesh and returns it.
+pub fn PropKit.cut(mut k: PropKit) -> WaterMesh {
+    let (verts, inds) = k.b.take_mesh()
+    WaterMesh { verts: move verts, inds: move inds }
+}
+
+/// Everything collected so far.
+pub fn PropKit.finish(mut k: PropKit) -> Vec<WaterMesh> {
+    let out = std.mem.replace(mut k.full, [])
+    if k.b.verts.len() > 0u64 { out.push(k.cut()) }
+    move out
+}
+
+/// Repeatable random number in 0..1.
+pub fn PropKit.rand(mut k: PropKit) -> f32 {
+    k.seed = (k.seed * 16807u64) % 2147483647u64
+    (k.seed.to_f64() / 2147483647.0).to_f32()
+}
+
+fn rot_x(a: f32) -> math.Quat { math.Quat.from_rotation_x(a) }
+fn rot_y(a: f32) -> math.Quat { math.Quat.from_rotation_y(a) }
+fn rot_z(a: f32) -> math.Quat { math.Quat.from_rotation_z(a) }
+
+const QUARTER: f32 = 1.5707964f32
+
+fn PropKit.block(mut k: PropKit, w: f32, h: f32, d: f32, rgb: u32, x: f32, y: f32, z: f32) {
+    k.b.at(x, y, z)
+    k.b.box(w, h, d, rgb)
+}
+
+fn PropKit.post(mut k: PropKit, top: f32, bottom: f32, h: f32, sides: u32, rgb: u32, x: f32, y: f32, z: f32) {
+    k.b.at(x, y, z)
+    k.b.cylinder(top, bottom, h, sides, rgb)
+}
+
+fn PropKit.oval(mut k: PropKit, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, rgb: u32, tilt: f32) {
+    k.b.at_scaled(x, y, z, rot_x(tilt), math.Vec3.new(w, h, d))
+    k.b.sphere(18u32, 12u32, rgb)
+}
+
+/// A boulder with a flattened top. `detail` 0 suits pebbles, 1 anything larger than a fist.
+pub fn PropKit.rock(mut k: PropKit, x: f32, y: f32, z: f32, r: f32, detail: u32) {
+    let tints: [u32; 4] = [0x726363u32, 0x99847au32, 0x726e70u32, 0xb49d89u32]
+    let rgb = tints[(k.rand() * 3.99f32).to_u64()]
+    let turn = k.rand() * 6.0f32
+    k.rock_of(x, y, z, r, detail, rgb, turn, 1.0f32)
+}
+
+pub fn PropKit.rock_of(
+    mut k: PropKit, x: f32, y: f32, z: f32, r: f32, detail: u32, rgb: u32, turn: f32, stretch: f32,
+) {
+    k.reserve(960u64)
+    let first = k.b.verts.len()
+    k.b.at_rotated(0.0f32, 0.0f32, 0.0f32, rot_y(turn))
+    k.b.icosahedron(detail, rgb)
+    let i = first
+    while i + 2u64 < k.b.verts.len() {
+        for c in i..(i + 3u64) {
+            let p = k.b.verts[c].pos
+            let top = if p[1] < 0.73f32 { p[1] } else { 0.73f32 }
+            let h = top * 0.87f32 + p[0] * 0.19f32 + (p[2] * 6.0f32 + p[0] * 4.0f32).sin() * 0.062f32
+            k.b.verts[c].pos = [x + p[0] * r, y + h * r, z + p[2] * r * stretch]
+        }
+        let p = vec_of(k.b.verts[i].pos)
+        let n = vec_of(k.b.verts[i + 1u64].pos).sub(p).cross(vec_of(k.b.verts[i + 2u64].pos).sub(p)).normalize_or_zero()
+        for c in i..(i + 3u64) { k.b.verts[c].normal = [n.x, n.y, n.z] }
+        i += 3u64
+    }
+}
+
+fn vec_of(p: [f32; 3]) -> math.Vec3 { math.Vec3.new(p[0], p[1], p[2]) }
+
+/// Smooth pebble of twelve vertices, for beds that hold thousands of them.
+pub fn PropKit.pebble(mut k: PropKit, x: f32, y: f32, z: f32, r: f32, flat: f32, rgb: u32) {
+    k.reserve(20u64)
+    k.b.at_scaled(
+        x, y, z,
+        math.Quat.mul(rot_y(k.rand() * 6.0f32), rot_x(k.rand() * 0.36f32)),
+        math.Vec3.new(r * 1.25f32, r * flat, r),
+    )
+    k.b.sphere(5u32, 3u32, rgb)
+}
+
+/// Rocks strewn over the dry part of a bank.
+pub fn PropKit.strew(mut k: PropKit, count: u32, cx: f32, cz: f32, half_x: f32, half_z: f32, height: (f32, f32) -> f32) {
+    for _ in 0u32..count {
+        let u = k.rand() * 2.0f32 - 1.0f32
+        let v = k.rand() * 2.0f32 - 1.0f32
+        let x = cx + u * half_x
+        let z = cz + v * half_z
+        let h = height(x, z)
+        let grade = k.rand().pow(5.0f32)
+        // They thin out towards the edge of the area, so that it shows no straight line.
+        let edge = if u.abs() > v.abs() { u.abs() } else { v.abs() }
+        if h <= 0.06f32 || k.rand() * 0.45f32 < edge - 0.55f32 { continue }
+        let r = 0.025f32 + grade * (if h > 0.35f32 { 0.55f32 } else { 0.13f32 })
+        k.rock(x, h, z, r, if r > 0.16f32 { 1u32 } else { 0u32 })
+    }
+}
+
+/// A mooring post with `rings` turns of rope.
+pub fn PropKit.mooring(mut k: PropKit, x: f32, z: f32, r: f32, top: f32, foot: f32, rings: u32) {
+    k.reserve(1200u64)
+    k.post(r * 0.88f32, r * 1.12f32, top - foot, 14u32, 0x763d28u32, x, (top + foot) * 0.5f32, z)
+    k.post(r * 0.8f32, r * 0.8f32, 0.014f32, 14u32, 0xffcc86u32, x, top + 0.004f32, z)
+    for i in 0u32..rings {
+        k.b.at(x, top - 0.13f32 - i.to_f32() * r * 0.32f32, z)
+        k.b.torus(r * 0.98f32, r * 0.16f32, 16u32, 6u32, 0xf5c37cu32)
+    }
+}
+
+/// A fir with drooping tips, `h` metres tall.
+pub fn PropKit.pine(mut k: PropKit, x: f32, y: f32, z: f32, h: f32) {
+    let greens: [u32; 5] = [0x124537u32, 0x186448u32, 0x277951u32, 0x478945u32, 0x86b147u32]
+    k.reserve(3400u64)
+    k.post(h * 0.018f32, h * 0.046f32, h * 0.72f32, 9u32, 0x744229u32, x, y + h * 0.32f32, z)
+    for i in 0u64..5u64 {
+        let f = i.to_f32()
+        let r = h * (0.253f32 - f * 0.037f32)
+        let base = y + h * (0.37f32 + f * 0.115f32)
+        for b in 0u32..9u32 {
+            let a = b.to_f32() * std.f32.TAU / 9.0f32 + f * 1.8f32
+            let l = r * (0.62f32 + k.rand() * 0.22f32)
+            let droop = 0.65f32 + k.rand() * 0.22f32
+            k.b.at_scaled(
+                x + l * 0.73f32 * a.sin(), base - h * 0.065f32, z + l * 0.73f32 * a.cos(),
+                math.Quat.mul(rot_y(a), rot_x(droop)),
+                math.Vec3.new(r * 0.44f32, r * 0.38f32, l),
+            )
+            k.b.icosahedron(0u32, greens[i])
+        }
+        k.b.at_rotated(x, base, z, rot_y(k.rand() * 6.0f32))
+        k.b.cylinder(0.0f32, r * 0.84f32, h * 0.34f32, 11u32, greens[i])
+    }
+}
+
+/// Round shrub with a few blades of grass sticking out.
+pub fn PropKit.shrub(mut k: PropKit, x: f32, y: f32, z: f32, r: f32) {
+    k.reserve(200u64)
+    let rgb = if k.rand() < 0.3f32 { 0xb5c645u32 } else { 0x719934u32 }
+    k.b.at_scaled(x, y, z, rot_y(k.rand() * 6.0f32), math.Vec3.new(r, r * 0.64f32, r))
+    k.b.icosahedron(0u32, rgb)
+    for j in 0u32..5u32 {
+        let lean = j.to_f32() - 2.0f32
+        k.b.at_rotated(x - lean * 0.1f32, y + r * 0.51f32, z, rot_z(lean * 0.4f32))
+        k.b.cylinder(0.0f32, 0.06f32, r * 1.6f32, 4u32, 0xc4cd47u32)
+    }
+}
+
+/// Reeds and cattails around the head of a cove.
+pub fn PropKit.reeds(mut k: PropKit, height: (f32, f32) -> f32) {
+    let greens: [u32; 3] = [0x769343u32, 0xc0b434u32, 0x456934u32]
+    for i in 0u32..215u32 {
+        let x = k.rand() * 19.0f32 - 9.5f32
+        let z = k.rand() * 6.0f32 - 5.0f32
+        let y = height(x, z)
+        if y < -0.05f32 || y > 1.15f32 || (z > -1.6f32 && (x + 2.0f32).abs() < 1.65f32) { continue }
+        k.reserve(420u64)
+        for j in 0u64..12u64 {
+            let a = k.rand() * 6.28f32
+            let r = k.rand() * 0.4f32
+            let h = 0.26f32 + k.rand() * 0.52f32
+            k.b.at_rotated(
+                x + r * a.cos(), y + h * 0.36f32 - 0.06f32, z + r * a.sin(),
+                math.Quat.mul(rot_y(-a), rot_z(-r * 1.7f32)),
+            )
+            k.b.cylinder(0.0f32, 0.058f32, h, 4u32, greens[j % 3u64])
+        }
+        if i % 3u32 != 0u32 { continue }
+        k.post(0.018f32, 0.025f32, 0.97f32, 6u32, 0x778337u32, x, y + 0.42f32, z)
+        k.post(0.048f32, 0.05f32, 0.23f32, 8u32, 0x86422au32, x, y + 0.87f32, z)
+    }
+}
+
+pub fn PropKit.crate(mut k: PropKit) {
+    let oak = 0xe29042u32
+    k.reserve(2600u64)
+    let planks: [u32; 5] = [0xcf692cu32, 0xb95323u32, 0xc56127u32, 0xd47036u32, 0xc35a2au32]
+    k.block(1.19f32, 1.19f32, 1.19f32, 0x522e28u32, 0.0f32, 0.0f32, 0.0f32)
+    for p in 0u64..5u64 {
+        let at = (p.to_f32() - 2.0f32) * 0.235f32
+        k.block(0.229f32, 0.04f32, 1.18f32, planks[p], at, 0.6f32, 0.0f32)
+        for side in [-0.6f32, 0.6f32] {
+            k.block(0.04f32, 0.229f32, 1.18f32, planks[p], side, at, 0.0f32)
+            k.block(1.18f32, 0.229f32, 0.04f32, planks[p], 0.0f32, at, side)
+        }
+    }
+    for s in [-1.0f32, 1.0f32] {
+        k.block(1.35f32, 0.14f32, 0.14f32, oak, 0.0f32, 0.59f32, s * 0.59f32)
+        k.block(0.14f32, 0.14f32, 1.05f32, oak, s * 0.59f32, 0.59f32, 0.0f32)
+        k.b.at_rotated(0.0f32, 0.0f32, s * 0.64f32, rot_z(0.75f32 * s))
+        k.b.box(1.42f32, 0.13f32, 0.07f32, oak)
+        k.b.at_rotated(s * 0.64f32, 0.0f32, 0.0f32, rot_x(0.75f32 * s))
+        k.b.box(0.07f32, 0.13f32, 1.42f32, oak)
+        for t in [-1.0f32, 1.0f32] {
+            k.block(0.14f32, 1.14f32, 0.14f32, oak, t * 0.59f32, -0.05f32, s * 0.59f32)
+            k.block(0.23f32, 0.195f32, 0.23f32, 0x334351u32, t * 0.565f32, 0.575f32, s * 0.565f32)
+            k.post(0.029f32, 0.034f32, 0.015f32, 8u32, 0xf6c473u32, t * 0.59f32, 0.68f32, s * 0.59f32)
+        }
+    }
+    k.b.at_rotated(0.0f32, 0.645f32, 0.0f32, rot_y(0.785f32))
+    k.b.box(1.36f32, 0.06f32, 0.14f32, oak)
+}
+
+pub fn PropKit.raft(mut k: PropKit) {
+    k.reserve(6000u64)
+    for i in 0u32..5u32 {
+        let n = i.to_f32() - 2.0f32
+        let x = n * 0.31f32
+        k.b.at_rotated(x, 0.0f32, 0.0f32, rot_x(QUARTER))
+        k.b.cylinder(0.153f32, 0.153f32, 2.08f32, 12u32, if i % 2u32 == 1u32 { 0x994f2fu32 } else { 0xb96836u32 })
+        for s in [-1.0f32, 1.0f32] {
+            k.b.at_rotated(x, 0.0f32, s * 1.042f32, rot_x(QUARTER))
+            k.b.cylinder(0.125f32, 0.125f32, 0.012f32, 12u32, 0xf5bb70u32)
+            for j in 0u32..3u32 {
+                k.b.at_rotated(x, 0.0f32, s * (0.78f32 + j.to_f32() * 0.04f32), rot_x(QUARTER))
+                k.b.torus(0.157f32, 0.022f32, 14u32, 5u32, 0xedb965u32)
+            }
+        }
+        k.block(1.52f32, 0.075f32, 0.274f32, if i % 2u32 == 1u32 { 0xe6974fu32 } else { 0xd58745u32 }, 0.0f32, 0.17f32, 0.29f32 * n)
+    }
+}
+
+pub fn PropKit.duckling(mut k: PropKit) {
+    k.reserve(3600u64)
+    k.oval(0.0f32, 0.08f32, 0.0f32, 0.34f32, 0.29f32, 0.46f32, 0xffb526u32, 0.0f32)
+    k.oval(0.0f32, 0.4f32, 0.22f32, 0.295f32, 0.287f32, 0.29f32, 0xffcf39u32, 0.0f32)
+    k.oval(0.0f32, 0.34f32, 0.51f32, 0.148f32, 0.052f32, 0.137f32, 0xef631eu32, 0.0f32)
+    k.oval(0.0f32, 0.19f32, -0.39f32, 0.14f32, 0.1f32, 0.155f32, 0xffc839u32, 0.0f32)
+    for s in [-1.0f32, 1.0f32] {
+        k.oval(0.146f32 * s, -0.18f32, 0.154f32, 0.108f32, 0.045f32, 0.17f32, 0xe7631bu32, 0.0f32)
+        k.oval(0.283f32 * s, 0.12f32, -0.05f32, 0.104f32, 0.17f32, 0.28f32, 0xf99a19u32, 0.0f32)
+        k.oval(0.159f32 * s, 0.445f32, 0.454f32, 0.044f32, 0.055f32, 0.04f32, 0x271c29u32, 0.0f32)
+        k.oval(0.159f32 * s, 0.46f32, 0.49f32, 0.012f32, 0.014f32, 0.011f32, 0xfffaf0u32, 0.0f32)
+    }
+}
+
+/// The bath toy that travels through all three Tarn to Tide scenes. It rests on y = 0.
+pub fn PropKit.rubber_duck(mut k: PropKit) {
+    let yellow = 0xffcc1fu32
+    let orange = 0xf26a17u32
+    k.reserve(3600u64)
+    k.oval(0.0f32, 0.15f32, 0.0f32, 0.36f32, 0.24f32, 0.47f32, yellow, 0.0f32)
+    k.oval(0.0f32, 0.3f32, -0.4f32, 0.13f32, 0.08f32, 0.17f32, yellow, 0.75f32)
+    k.oval(0.0f32, 0.53f32, 0.17f32, 0.25f32, 0.24f32, 0.24f32, yellow, 0.0f32)
+    k.oval(0.0f32, 0.5f32, 0.43f32, 0.13f32, 0.028f32, 0.12f32, orange, 0.0f32)
+    k.oval(0.0f32, 0.468f32, 0.415f32, 0.105f32, 0.02f32, 0.1f32, orange, 0.0f32)
+    for s in [-1.0f32, 1.0f32] {
+        k.oval(0.29f32 * s, 0.22f32, -0.04f32, 0.09f32, 0.12f32, 0.24f32, yellow, -0.25f32)
+        k.oval(0.125f32 * s, 0.6f32, 0.37f32, 0.042f32, 0.05f32, 0.03f32, 0x1d1a22u32, 0.0f32)
+        k.oval(0.132f32 * s, 0.615f32, 0.393f32, 0.012f32, 0.014f32, 0.008f32, 0xffffffu32, 0.0f32)
+    }
+}
+
+pub fn PropKit.driftwood(mut k: PropKit) {
+    k.reserve(500u64)
+    k.b.at_rotated(0.0f32, 0.0f32, 0.0f32, rot_x(QUARTER))
+    k.b.cylinder(0.27f32, 0.33f32, 2.6f32, 14u32, 0x803e24u32)
+    for s in [-1.0f32, 1.0f32] {
+        for i in 0u32..4u32 {
+            let r = 0.24f32 - i.to_f32() * 0.06f32
+            k.b.at_rotated(0.0f32, 0.0f32, s * (1.3f32 + i.to_f32() * 0.009f32), rot_x(QUARTER))
+            k.b.cylinder(r, r, 0.012f32, 14u32, if i % 2u32 == 1u32 { 0xba6936u32 } else { 0xf8b76au32 })
+        }
+    }
+    k.b.at_rotated(0.16f32, 0.29f32, -0.48f32, rot_z(-0.55f32))
+    k.b.cylinder(0.09f32, 0.15f32, 0.5f32, 8u32, 0x844126u32)
+}
+
+/// Upright prism over a closed outline of (x, z) corners, clockwise from above.
+fn PropKit.prism(mut k: PropKit, outline: [(f32, f32)], y0: f32, y1: f32, rgb: u32) {
+    let n = outline.len()
+    let top = math.Vec3.new(0.0f32, y1, 0.0f32)
+    for i in 0u64..n {
+        let (ax, az) = outline[i]
+        let (bx, bz) = outline[(i + 1u64) % n]
+        let a0 = math.Vec3.new(ax, y0, az)
+        let a1 = math.Vec3.new(ax, y1, az)
+        let b0 = math.Vec3.new(bx, y0, bz)
+        let b1 = math.Vec3.new(bx, y1, bz)
+        k.b.tri(top, b1, a1, rgb)
+        k.b.quad(b0, a0, a1, b1, rgb)
+    }
+}
+
+pub fn PropKit.hexagon(mut k: PropKit, r: f32, y0: f32, y1: f32, rgb: u32) {
+    let ring: Vec<(f32, f32)> = Vec.with_capacity(6u64)
+    for i in 0u32..6u32 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 3.0f32)
+        ring.push((r * c, r * s))
+    }
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    k.prism(ring, y0, y1, rgb)
+}
+
+fn bezier(p: f32, q: f32, r: f32, s: f32, t: f32) -> f32 {
+    let u = 1.0f32 - t
+    u * u * u * p + 3.0f32 * u * u * t * q + 3.0f32 * u * t * t * r + t * t * t * s
+}
+
+pub const HULL_HALF_L: f32 = 1.9f32
+pub const HULL_HALF_W: f32 = 0.72f32
+
+fn PropKit.deck(mut k: PropKit, scale: f32, bottom: f32, height: f32, rgb: u32) {
+    let w = HULL_HALF_W * scale
+    let l = HULL_HALF_L * scale
+    let ring: Vec<(f32, f32)> = Vec.with_capacity(34u64)
+    ring.push((-w * 0.86f32, -l))
+    for i in 0u32..16u32 {
+        let t = i.to_f32() / 16.0f32
+        ring.push((bezier(w * 0.86f32, w, w * 1.05f32, 0.0f32, t), bezier(-l, -l * 0.3f32, l * 0.45f32, l, t)))
+    }
+    for i in 0u32..16u32 {
+        let t = i.to_f32() / 16.0f32
+        ring.push((bezier(0.0f32, -w * 1.05f32, -w, -w * 0.86f32, t), bezier(l, l * 0.45f32, -l * 0.3f32, -l, t)))
+    }
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    k.prism(ring, bottom, bottom + height, rgb)
+}
+
+/// Small motor boat with its bow along +z.
+pub fn PropKit.motor_boat(mut k: PropKit) {
+    k.reserve(1600u64)
+    k.deck(1.0f32, -0.35f32, 0.5f32, 0x27406bu32)
+    k.deck(1.0f32, 0.15f32, 0.4f32, 0xf3ead6u32)
+    k.deck(0.86f32, 0.5f32, 0.08f32, 0xa8683au32)
+    k.block(0.82f32, 0.5f32, 1.5f32, 0xf3ead6u32, 0.0f32, 0.8f32, -0.1f32)
+    k.block(0.86f32, 0.2f32, 1.3f32, 0x5b8faeu32, 0.0f32, 0.8f32, -0.1f32)
+    k.block(1.02f32, 0.1f32, 1.8f32, 0xc8412fu32, 0.0f32, 1.1f32, -0.1f32)
+    k.block(0.4f32, 0.6f32, 0.35f32, 0x46505cu32, 0.0f32, 0.5f32, -2.0f32)
+}
+
+/// Slim fir, one metre tall, light enough to draw a few hundred of.
+pub fn PropKit.forest_fir(mut k: PropKit, dark: u32, light: u32) {
+    k.reserve(500u64)
+    k.post(0.004f32, 0.018f32, 0.9f32, 5u32, 0x3b2d27u32, 0.0f32, 0.45f32, 0.0f32)
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..8u32 {
+        let t = i.to_f32() / 7.0f32
+        let y = 0.13f32 + 0.72f32 * t
+        let r = 0.2f32 * (1.0f32 - t).pow(0.85f32) + 0.022f32
+        let peak = math.Vec3.new(0.0f32, y + 0.17f32 - 0.03f32 * t, 0.0f32)
+        for j in 0u32..12u32 {
+            let p = fir_tip(i, j, r, y)
+            let q = fir_tip(i, j + 1u32, r, y)
+            k.b.tri(peak, p, q, if (j / 2u32 + i) % 3u32 == 0u32 { light } else { dark })
+        }
+    }
+}
+
+fn fir_tip(tier: u32, j: u32, r: f32, y: f32) -> math.Vec3 {
+    let a = (j % 12u32).to_f32() * std.f32.TAU / 12.0f32 + tier.to_f32() * 1.7f32
+    let long = j % 2u32 == 0u32
+    let l = if long { r * (0.85f32 + 0.15f32 * (a * 5.0f32).sin()) } else { r * 0.5f32 }
+    math.Vec3.new(l * a.sin(), if long { y - 0.03f32 } else { y + 0.015f32 }, l * a.cos())
+}
+
+/// Stone foot, post and roof of a beach lantern. Its pane is a separate, glowing instance.
+pub fn PropKit.lantern(mut k: PropKit, x: f32, y: f32, z: f32) {
+    k.reserve(700u64)
+    k.b.set_group(math.Vec3.new(x, y, z), math.Quat.IDENTITY, 1.0f32)
+    k.post(0.24f32, 0.32f32, 0.28f32, 7u32, 0x534844u32, 0.0f32, 0.09f32, 0.0f32)
+    k.post(0.19f32, 0.21f32, 0.17f32, 6u32, 0x74665bu32, 0.0f32, 0.3f32, 0.0f32)
+    k.block(0.112f32, 1.1f32, 0.112f32, 0x633b24u32, 0.0f32, 0.85f32, 0.0f32)
+    for h in [1.29f32, 1.64f32] { k.block(0.4f32, 0.055f32, 0.4f32, 0x462d21u32, 0.0f32, h, 0.0f32) }
+    for px in [-0.153f32, 0.153f32] {
+        for pz in [-0.153f32, 0.153f32] { k.block(0.028f32, 0.35f32, 0.028f32, 0x382723u32, px, 1.46f32, pz) }
+    }
+    k.b.at_rotated(0.0f32, 1.75f32, 0.0f32, rot_y(0.785f32))
+    k.b.cylinder(0.0f32, 0.43f32, 0.19f32, 4u32, 0x443735u32)
+    k.b.set_group(math.Vec3.ZERO, math.Quat.IDENTITY, 1.0f32)
+}
+
+/// Weathered jetty pile with moss at the waterline.
+pub fn PropKit.pile(mut k: PropKit, x: f32, z: f32) {
+    let greys: [u32; 4] = [0x8d8675u32, 0xb6a78eu32, 0x71675cu32, 0xa58762u32]
+    k.reserve(5200u64)
+    k.post(0.218f32, 0.26f32, 4.0f32, 18u32, 0x483723u32, x, -1.0f32, z)
+    for i in 0u64..26u64 {
+        let a = i.to_f32() * std.f32.PI / 13.0f32
+        let (s, c) = std.f32.sin_cos(a)
+        k.b.at_rotated(x + 0.216f32 * s, -0.51f32, z + 0.216f32 * c, rot_y(a))
+        k.b.box(0.049f32, 3.0f32 + k.rand() * 0.11f32, 0.039f32, greys[i % 4u64])
+        let long = 1.0f32 + k.rand() * 5.0f32
+        k.b.at_scaled(x + 0.23f32 * s, 0.05f32 + k.rand() * 0.31f32, z + 0.23f32 * c, math.Quat.IDENTITY, math.Vec3.new(0.065f32, 0.065f32 * long, 0.065f32))
+        k.b.icosahedron(0u32, if i % 2u64 == 1u64 { 0x555716u32 } else { 0x27361du32 })
+        if (2.0f32 * a + x + z).sin() + 0.46f32 * (5.0f32 * a - z).cos() > 0.0f32 {
+            k.b.at_scaled(x + 0.252f32 * s, 0.36f32 + k.rand() * 0.2f32, z + 0.252f32 * c, math.Quat.IDENTITY, math.Vec3.new(0.06f32, 0.075f32, 0.06f32))
+            k.b.icosahedron(0u32, if i % 3u64 == 0u64 { 0xb6b953u32 } else { 0x91a344u32 })
+        }
+    }
+    for i in 0u32..6u32 {
+        let r = (6u32 - i).to_f32() * 0.036f32
+        k.post(r, r, 0.01f32, 18u32, if i % 2u32 == 0u32 { 0xb58a5eu32 } else { 0xc9a275u32 }, x, 1.003f32 + i.to_f32() * 0.002f32, z)
+    }
+}
+
+fn wreck_beam(t: f32) -> f32 { 0.79f32 * (t * 2.52f32).sin() }
+
+/// Sunken rowing boat, bow along +x, around the current group.
+pub fn PropKit.wreck(mut k: PropKit) {
+    let strakes: [u32; 5] = [0x543821u32, 0x523823u32, 0x6c4927u32, 0x523922u32, 0x755735u32]
+    k.reserve(6000u64)
+    for i in 0u32..16u32 {
+        let t = i.to_f32() / 16.0f32
+        let x = (t - 0.5f32) * 4.0f32
+        let w = wreck_beam(t)
+        let next = wreck_beam(t + 1.0f32 / 16.0f32)
+        for s in [-1.0f32, 1.0f32] {
+            for j in 0u64..5u64 {
+                let f = 0.73f32 + j.to_f32() * 0.067f32
+                let dw = (next - w) * f
+                k.b.at_rotated(x + 0.125f32, j.to_f32() * 0.091f32, s * (w + next) * 0.5f32 * f, rot_y(-s * std.f32.atan2(dw, 0.25f32)))
+                k.b.box((0.0625f32 + dw * dw).sqrt() + 0.018f32, 0.099f32, 0.103f32, strakes[j])
+            }
+            if i % 2u32 == 0u32 {
+                k.b.at_rotated(x, 0.21f32, s * w * 0.75f32, rot_x(s * 0.32f32))
+                k.b.box(0.091f32, 0.46f32, 0.085f32, 0x966732u32)
+            }
+        }
+        let widest = if w > next { w } else { next }
+        k.block(0.258f32, 0.065f32, widest * 1.51f32 + 0.04f32, 0x342113u32, x + 0.125f32, 0.0f32, 0.0f32)
+        if i == 6u32 || i == 12u32 { k.block(0.24f32, 0.057f32, w * 1.91f32, 0x684625u32, x, 0.36f32, 0.0f32) }
+    }
+    k.block(0.075f32, 0.48f32, 0.82f32, 0x684229u32, 2.0f32, 0.22f32, 0.0f32)
+    k.block(3.75f32, 0.084f32, 0.085f32, 0x604122u32, 0.12f32, 0.11f32, 0.0f32)
+}
+
+/// Leafy bush over a mossy boulder.
+pub fn PropKit.leaves(mut k: PropKit, x: f32, y: f32, z: f32, spread: f32, count: u32, greens: [u32; 4]) {
+    k.reserve((count * 6u32).to_u64())
+    for i in 0u32..count {
+        let a = k.rand() * std.f32.TAU
+        let r = spread * k.rand().sqrt()
+        let lift = (1.0f32 - (r / spread) * (r / spread)).sqrt() * spread * 0.42f32
+        k.b.at_rotated(
+            x + r * a.cos(), y + lift + k.rand() * 0.16f32, z + r * a.sin(),
+            math.Quat.mul(rot_y(k.rand() * 6.28f32), rot_x(k.rand() * 1.5f32 - 0.55f32)),
+        )
+        let rgb = greens[(i % 4u32).to_u64()]
+        let p = math.Vec3.new(0.0f32, 0.0f32, -0.13f32)
+        let q = math.Vec3.new(0.062f32, 0.012f32, 0.0f32)
+        let s = math.Vec3.new(0.0f32, 0.0f32, 0.13f32)
+        let t = math.Vec3.new(-0.062f32, 0.012f32, 0.0f32)
+        k.b.tri(p, s, q, rgb)
+        k.b.tri(p, t, s, rgb)
+    }
+}
+
+fn ridge_crest(u: f32, phase: f32) -> f32 {
+    let v = u * 0.62f32
+    let peaks = 0.62f32 + 0.38f32 * (1.0f32 - 2.0f32 * (v - v.floor() - 0.5f32).abs())
+    let chips = 0.05f32 * (u * 9.0f32).sin() + 0.035f32 * (u * 23.0f32 + phase).sin()
+    peaks * (0.8f32 + 0.2f32 * (u * 1.3f32).sin()) + chips
+}
+
+// Share of a crest of height `y` that lies below the snow, which starts at 28 to 34 metres.
+fn snow_line(i: u32, y: f32) -> f32 {
+    let s = (31.0f32 + 3.0f32 * (i.to_f32() * 2.3f32).sin()) / y
+    if s < 0.42f32 { 0.42f32 } else if s > 1.0f32 { 1.0f32 } else { s }
+}
+
+/// Jagged range of hills across the view: snow on the summits, haze at the foot.
+pub fn PropKit.ridge(mut k: PropKit, z: f32, half: f32, top: f32, phase: f32, rock: u32, haze: u32) {
+    let cols = 90u32
+    k.reserve((cols * 24u32).to_u64())
+    k.b.at(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..cols {
+        let b0 = 5.0f32 * (i.to_f32() * 1.7f32).sin()
+        let b1 = 5.0f32 * ((i + 1u32).to_f32() * 1.7f32).sin()
+        let x0 = (i.to_f32() / cols.to_f32() * 2.0f32 - 1.0f32) * half
+        let x1 = ((i + 1u32).to_f32() / cols.to_f32() * 2.0f32 - 1.0f32) * half
+        let y0 = top * ridge_crest(i.to_f32() / cols.to_f32() * 6.0f32 + phase, phase)
+        let y1 = top * ridge_crest((i + 1u32).to_f32() / cols.to_f32() * 6.0f32 + phase, phase)
+        let s0 = snow_line(i, y0)
+        let s1 = snow_line(i + 1u32, y1)
+        for part in 0u32..3u32 {
+            let lo = [0.0f32, 0.42f32, 0.0f32][part.to_u64()]
+            let hi = [0.42f32, 0.0f32, 1.0f32][part.to_u64()]
+            let l0 = if part == 2u32 { s0 } else { lo }
+            let l1 = if part == 2u32 { s1 } else { lo }
+            let h0 = if part == 1u32 { s0 } else { hi }
+            let h1 = if part == 1u32 { s1 } else { hi }
+            let rgb = [haze, rock, 0xc4d0e4u32][part.to_u64()]
+            k.b.quad(
+                math.Vec3.new(x0, y0 * l0, z + b0 * (1.0f32 - l0)),
+                math.Vec3.new(x1, y1 * l1, z + b1 * (1.0f32 - l1)),
+                math.Vec3.new(x1, y1 * h1, z + b1 * (1.0f32 - h1)),
+                math.Vec3.new(x0, y0 * h0, z + b0 * (1.0f32 - h0)),
+                rgb,
+            )
+        }
+    }
+}

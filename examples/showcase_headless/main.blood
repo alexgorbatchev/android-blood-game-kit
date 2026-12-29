@@ -77,7 +77,33 @@ fn capture_world(
     render_png(mut m, w, h, path)
 }
 
-pub fn main() -> u8 needs { std.sys.Fs } {
+fn capture_water(
+    mut m: showcase.Model,
+    scene: showcase.WaterScene,
+    steps: u32,
+    mut t_ns: u64,
+    w: u32,
+    h: u32,
+    path: str,
+) -> bool needs {
+    game_render.Scene3D,
+    game_mac.MacHost,
+    game_platform.PlatformHost,
+    std.sys.Fs,
+} {
+    m.vp_w = 430.0f32
+    m.vp_h = 860.0f32
+    showcase.prepare_headless_water(mut m, scene)
+    for _ in 0u32..steps {
+        t_ns += 16_666_667u64
+        showcase.step_physics(mut m, t_ns)
+    }
+    render_png(mut m, w, h, path)
+}
+
+/// Renders every scene, or only the water scenes when the first argument is `water`. Numbers after
+/// it pick single water scenes.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
     provide { game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         defer game_mac.MacHost.shutdown()
         let _ = try { std.sys.Fs.create_dir(".tmp")?; true } catch { _ => false }
@@ -88,6 +114,17 @@ pub fn main() -> u8 needs { std.sys.Fs } {
         let h = 1720u32
         let m = showcase.Model.new(game_hud.SafeArea.desktop())
         let t_ns: u64 = 1_000_000_000u64
+        let args = std.os.args()
+        let water_only = args.len() > 0u64 && args[0] == "water"
+
+        for i in 0u64..showcase.WATER_SCENE_COUNT {
+            if water_only && args.len() > 1u64 && !args.contains("${i}") { continue }
+            let scene = showcase.WaterScene.from_index(i)
+            if !capture_water(mut m, scene, 420u32, mut t_ns, w, h, "${out_dir}/showcase_water_${i}.png") {
+                return 10u8 + i.to_u8()
+            }
+        }
+        if water_only { return 0u8 }
 
         if !capture_scene(mut m, .Pile, 120u32, mut t_ns, w, h, "${out_dir}/showcase_pile.png") {
             return 2u8

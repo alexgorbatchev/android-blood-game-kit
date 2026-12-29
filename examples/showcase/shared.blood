@@ -21,7 +21,10 @@ pub enum DemoScene {
     Arena,
     World,
     Lab,
+    Water,
 }
+
+pub const DEMO_SCENE_COUNT: u64 = 7u64
 
 pub fn DemoScene.to_index(s: DemoScene) -> u64 {
     match s {
@@ -31,6 +34,7 @@ pub fn DemoScene.to_index(s: DemoScene) -> u64 {
         .Arena => 3u64
         .World => 4u64
         .Lab => 5u64
+        .Water => 6u64
     }
 }
 
@@ -41,6 +45,7 @@ pub fn DemoScene.from_index(i: u64) -> DemoScene {
         2u64 => .Ortho
         3u64 => .Arena
         4u64 => .World
+        6u64 => .Water
         _ => .Lab
     }
 }
@@ -53,6 +58,7 @@ pub fn DemoScene.title(s: DemoScene) -> str {
         .Arena => "Arena 2D"
         .World => "World 3D"
         .Lab => "Kit Lab"
+        .Water => "Water"
     }
 }
 
@@ -64,6 +70,7 @@ pub fn DemoScene.tab_label(s: DemoScene) -> str {
         .Arena => "Arena"
         .World => "World"
         .Lab => "Lab"
+        .Water => "Water"
     }
 }
 
