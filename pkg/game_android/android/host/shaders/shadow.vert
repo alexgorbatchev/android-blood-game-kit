@@ -49,12 +49,13 @@ void main() {
 
     vec3 world_pos = in_inst_pos_shape.xyz + quat_rotate(in_inst_quat, local_pos);
     // Pass 2 point shadow: keep the lantern's 4 vertical corner struts & pyramidal roof cap intact so they cast
-    // crisp radial & roof shadows, while pulling only the wide bottom saucer inward to post radius.
+    // crisp radial & roof shadows, while pulling the wide bottom saucer (0.13m..0.38m below bulb) inward to 0.028m
+    // so it never casts an artificial pitch-black UFO disc on the flagstones around the plinths.
     if (pc.light_pos_skip.w > 0.0) {
         vec3 d_l = world_pos - pc.light_pos_skip.xyz;
         float r_xz = length(d_l.xz);
-        if (d_l.y < -0.13 && d_l.y > -0.38 && r_xz > 0.11 && r_xz < 0.38) {
-            world_pos.xz = pc.light_pos_skip.xz + d_l.xz * (0.11 / r_xz);
+        if (d_l.y < -0.13 && d_l.y > -0.38 && r_xz > 0.028 && r_xz < 0.38) {
+            world_pos.xz = pc.light_pos_skip.xz + d_l.xz * (0.028 / r_xz);
         }
     }
     gl_Position = pc.light_vp * vec4(world_pos, 1.0);

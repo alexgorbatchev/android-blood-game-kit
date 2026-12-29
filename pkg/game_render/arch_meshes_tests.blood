@@ -251,12 +251,16 @@ test "build_cypress_tree_mesh creates organic tapered foliage canopy with varied
     assert bmin[1u64] >= -1e-4f32 && bmin[1u64] < 0.05f32
     assert (bmax[1u64] - 2.0f32).abs() < 1e-3f32
 
-    // Lower belly radius around ~0.50-0.62, upper crown much narrower
+    // Lower belly radius around ~0.50-0.64, upper crown much narrower, exposed trunk base slender
+    let base_r = 0.0f32
     let belly_r = 0.0f32
     let crown_r = 0.0f32
     for i in 0u64..verts.len() {
         let p = verts[i].pos
         let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+        if p[1u64] <= 0.22f32 && r > base_r {
+            base_r = r
+        }
         if p[1u64] >= 0.30f32 && p[1u64] <= 0.85f32 && r > belly_r {
             belly_r = r
         }
@@ -264,6 +268,7 @@ test "build_cypress_tree_mesh creates organic tapered foliage canopy with varied
             crown_r = r
         }
     }
+    assert base_r > 0.05f32 && base_r < 0.22f32
     assert belly_r > 0.45f32 && belly_r < 0.70f32
     assert crown_r < belly_r * 0.45f32
 
@@ -284,4 +289,63 @@ test "build_cypress_tree_mesh creates organic tapered foliage canopy with varied
         if n[2u64] < -0.6f32 { has_neg_z = true }
     }
     assert has_pos_y && has_neg_y && has_pos_x && has_neg_x && has_pos_z && has_neg_z
+}
+
+test "build_baluster_mesh creates turned classical vase profile spanning [-1, +1]" {
+    let (verts, inds) = build_baluster_mesh()
+    assert_valid_mesh(verts, inds)
+    assert verts.len() >= 300u64 && verts.len() <= 1500u64
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert (bmin[1u64] + 1.0f32).abs() < 1e-4f32
+    assert (bmax[1u64] - 1.0f32).abs() < 1e-4f32
+
+    // Swelling lower belly exceeds pinched upper neck
+    let belly_r = 0.0f32
+    let neck_r = 10.0f32
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+        if p[1u64] >= -0.35f32 && p[1u64] <= -0.15f32 && r > belly_r {
+            belly_r = r
+        }
+        if p[1u64] >= 0.42f32 && p[1u64] <= 0.52f32 && r < neck_r {
+            neck_r = r
+        }
+    }
+    assert belly_r > 0.88f32 && neck_r < 0.44f32
+    assert belly_r > neck_r * 2.0f32
+}
+
+test "build_amphora_urn_mesh creates ribbed classical vessel with rolled lip spanning [0, 1]" {
+    let (verts, inds) = build_amphora_urn_mesh()
+    assert_valid_mesh(verts, inds)
+    assert verts.len() >= 800u64 && verts.len() <= 3000u64
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert bmin[1u64].abs() < 1e-4f32
+    assert (bmax[1u64] - 1.0f32).abs() < 1e-4f32
+    // Wide rolled rim flares out near 1.0 radius
+    assert bmax[0u64] > 0.96f32 && bmin[0u64] < -0.96f32
+
+    // Mid-belly exhibits sinusoidal terracotta rib variation
+    let mid_r_min = 10.0f32
+    let mid_r_max = 0.0f32
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        if p[1u64] >= 0.44f32 && p[1u64] <= 0.62f32 {
+            let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+            if r < mid_r_min { mid_r_min = r }
+            if r > mid_r_max { mid_r_max = r }
+        }
+    }
+    assert (mid_r_max - mid_r_min) > 0.03f32
+}
+
+test "PBR texture slot range 16..31 fits cleanly within SCENE3D_MAX_TEXTURES" {
+    assert PBR_TEX_SLOT_BASE == 16u32
+    assert PBR_LAYER_COUNT == 8u32
+    let last_slot = PBR_TEX_SLOT_BASE + (PBR_LAYER_COUNT - 1u32) * 2u32 + 1u32
+    assert last_slot == 31u32
+    assert last_slot < SCENE3D_MAX_TEXTURES
 }

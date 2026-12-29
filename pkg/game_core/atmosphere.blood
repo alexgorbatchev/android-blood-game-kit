@@ -205,20 +205,23 @@ pub struct AtmosphereSample {
 priv fn sample_sky_palette(sun_y: f32) -> ([f32; 3], [f32; 3]) {
     // Physical linear-RGB sky anchors across solar elevation sine `sun_y`:
     // deep night (-0.26) -> twilight/dusk (-0.10) -> horizon (+0.08) -> golden hour (+0.20) -> midday (+0.75)
+    // Golden Hour pairs a cool Mediterranean dusk-slate zenith (B > G > R, zero purple)
+    // against a warm peach-amber horizon so shadowed stone gets cool sky fill contrasting
+    // with rich golden-orange direct sun.
     let z_night = [0.002f32, 0.005f32, 0.018f32]
     let h_night = [0.006f32, 0.013f32, 0.032f32]
 
-    let z_dusk = [0.024f32, 0.048f32, 0.125f32]
-    let h_dusk = [0.460f32, 0.195f32, 0.110f32]
+    let z_dusk = [0.022f32, 0.052f32, 0.138f32]
+    let h_dusk = [0.460f32, 0.195f32, 0.115f32]
 
-    let z_horizon = [0.068f32, 0.092f32, 0.175f32]
-    let h_horizon = [0.980f32, 0.440f32, 0.145f32]
+    let z_horizon = [0.036f32, 0.072f32, 0.205f32]
+    let h_horizon = [1.100f32, 0.360f32, 0.100f32]
 
-    let z_golden = [0.072f32, 0.118f32, 0.235f32]
-    let h_golden = [0.960f32, 0.480f32, 0.180f32]
+    let z_golden = [0.028f32, 0.088f32, 0.275f32]
+    let h_golden = [1.050f32, 0.420f32, 0.140f32]
 
-    let z_noon = [0.022f32, 0.120f32, 0.520f32]
-    let h_noon = [0.400f32, 0.640f32, 0.880f32]
+    let z_noon = [0.018f32, 0.135f32, 0.560f32]
+    let h_noon = [0.380f32, 0.650f32, 0.900f32]
 
     if sun_y <= -0.26f32 {
         (z_night, h_night)
@@ -247,15 +250,16 @@ pub fn TimeOfDay.sample(t: TimeOfDay) -> AtmosphereSample {
     let moon_dir = celestial_dir(h, ATMO_LUNAR_MERIDIAN_HOUR, ATMO_MOON_DEC_RAD)
     let sun_y = sun_dir.y
 
-    // Rayleigh + Mie atmospheric extinction along the solar optical air mass.
+    // Rayleigh + Mie atmospheric extinction along the solar optical air mass:
+    // rich warm golden-orange direct sun at Golden Hour, crisp Mediterranean white-gold at Noon.
     let sun_color = [0.0f32, 0.0f32, 0.0f32]
     let sun_intensity = 0.0f32
     if sun_y > 0.0f32 {
         let air_mass = 1.0f32 / (sun_y + 0.08f32)
         let extra_mass = if air_mass > 1.0f32 { air_mass - 1.0f32 } else { 0.0f32 }
         let tr = 1.00f32 * (-0.055f32 * extra_mass).exp()
-        let tg = 0.968f32 * (-0.210f32 * extra_mass).exp()
-        let tb = 0.912f32 * (-0.480f32 * extra_mass).exp()
+        let tg = 0.968f32 * (-0.235f32 * extra_mass).exp()
+        let tb = 0.912f32 * (-0.560f32 * extra_mass).exp()
         let peak = if tr > 1e-4f32 { tr } else { 1e-4f32 }
         let horizon_fade = atmo_smoothstep(0.0f32, 0.025f32, sun_y)
         sun_color = [
@@ -265,7 +269,7 @@ pub fn TimeOfDay.sample(t: TimeOfDay) -> AtmosphereSample {
         ]
         let elev_ramp = atmo_smoothstep(0.0f32, 0.05f32, sun_y)
         let cloud_atten = 1.0f32 - 0.18f32 * (cloud_cov - 0.42f32)
-        sun_intensity = elev_ramp * (2.35f32 + 4.35f32 * sun_y.sqrt()) * cloud_atten
+        sun_intensity = elev_ramp * (2.35f32 + 5.20f32 * sun_y.sqrt()) * cloud_atten
     }
 
     // Cool silver-blue moonlight rising smoothly as the sun drops below the horizon.
@@ -276,20 +280,21 @@ pub fn TimeOfDay.sample(t: TimeOfDay) -> AtmosphereSample {
 
     let (sky_zenith, sky_horizon) = sample_sky_palette(sun_y)
 
-    // Linear ground bounce matching horizon scatter, sunlit warmth, and nocturnal moonlight.
-    let sun_bounce = atmo_clamp01(sun_y * 1.4f32) * 0.14f32
+    // Balanced linear ground bounce: warm limestone sunlight bounce tempered with subtle cool sky bounce.
+    let sun_bounce = atmo_clamp01(sun_y * 1.35f32) * 0.12f32
     let moon_bounce = moon_intensity * 0.08f32
     let ground_color = [
-        atmo_clamp01(sky_horizon[0u64] * 0.24f32 + sun_color[0u64] * sun_bounce + moon_color[0u64] * moon_bounce),
-        atmo_clamp01(sky_horizon[1u64] * 0.22f32 + sun_color[1u64] * sun_bounce * 0.92f32 + moon_color[1u64] * moon_bounce),
-        atmo_clamp01(sky_horizon[2u64] * 0.19f32 + sun_color[2u64] * sun_bounce * 0.80f32 + moon_color[2u64] * moon_bounce),
+        atmo_clamp01(sky_horizon[0u64] * 0.18f32 + sky_zenith[0u64] * 0.12f32 + sun_color[0u64] * sun_bounce + moon_color[0u64] * moon_bounce),
+        atmo_clamp01(sky_horizon[1u64] * 0.18f32 + sky_zenith[1u64] * 0.12f32 + sun_color[1u64] * sun_bounce * 0.94f32 + moon_color[1u64] * moon_bounce),
+        atmo_clamp01(sky_horizon[2u64] * 0.17f32 + sky_zenith[2u64] * 0.14f32 + sun_color[2u64] * sun_bounce * 0.84f32 + moon_color[2u64] * moon_bounce),
     ]
 
     // Atmospheric haze peaks gently during low-sun Mie scattering (dawn/golden hour),
-    // clears at midday, and deepens into crisp nocturnal mist at night.
+    // stays crisp so golden-hour sky gradients remain vivid, clears at midday, and
+    // deepens into crisp nocturnal mist at night.
     let low_sun_delta = (sun_y - 0.10f32) / 0.18f32
     let low_sun_band = (-(low_sun_delta * low_sun_delta)).exp()
-    let fog_density = 0.0014f32 + low_sun_band * 0.0022f32 + night_weight * 0.0016f32 + cloud_cov * 0.0008f32
+    let fog_density = 0.0014f32 + low_sun_band * 0.00110f32 + night_weight * 0.0016f32 + cloud_cov * 0.0008f32
 
     // Stars emerge during nautical twilight and reach full visibility at deep night.
     let star_visibility = 1.0f32 - atmo_smoothstep(-0.22f32, -0.02f32, sun_y)
@@ -298,7 +303,7 @@ pub fn TimeOfDay.sample(t: TimeOfDay) -> AtmosphereSample {
     let lantern_factor = 1.0f32 - atmo_smoothstep(-0.08f32, 0.14f32, sun_y)
 
     let day_factor = atmo_smoothstep(-0.18f32, 0.35f32, sun_y)
-    let ambient_scale = 0.09f32 + 0.43f32 * day_factor
+    let ambient_scale = 0.09f32 + 0.39f32 * day_factor
 
     let chosen_light = if sun_y > 0.0f32 { sun_dir } else { moon_dir }
     let active_light_dir = clamp_light_elevation(chosen_light, ATMO_MIN_ACTIVE_LIGHT_Y)

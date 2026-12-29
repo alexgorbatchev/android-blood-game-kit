@@ -7,6 +7,8 @@ pub const FIRST_CUSTOM_MESH: u32 = 3u32
 
 pub const SCENE3D_MAX_MESHES: u32 = 64u32
 pub const SCENE3D_MAX_TEXTURES: u32 = 32u32
+pub const PBR_TEX_SLOT_BASE: u32 = 16u32
+pub const PBR_LAYER_COUNT: u32 = 8u32
 pub const SCENE3D_MAX_INSTANCES: u32 = 2048u32
 pub const SCENE3D_MAX_POINT_LIGHTS: u32 = 4u32
 

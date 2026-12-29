@@ -1,11 +1,12 @@
-// Instanced Vulkan 1.1 7-Pass Photorealistic HDR PBR Underlay Renderer:
-//   Pass 1: 2048x2048 D32_SFLOAT Contact-Hardening PCSS Directional Shadow Map
-//   Pass 2: 1536x1024 D32_SFLOAT 4x6 Omnidirectional Point-Light Cube Shadow Atlas
-//   Pass 3: 128x128x6 R16G16B16A16_SFLOAT 5-Mip Local HDR Reflection Cubemap + GGX/GI Prefilter
-//   Pass 4: Full-Res R16G16B16A16_SFLOAT + D32_SFLOAT Main HDR Scene (Sky + 9 Procedural Materials)
-//   Pass 5: Half-Res R16G16B16A16_SFLOAT Horizon GTAO + 5x5 Depth-Aware Bilateral Blur
-//   Pass 6: 5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom (1/2..1/32)
-//   Pass 7: Swapchain Final Composite + AgX Punchy Filmic Tone Mapping + Vignette + Dither
+// Instanced Vulkan 1.1 8-Pass Photorealistic HDR PBR Underlay Renderer (1:1 Metal v11 Parity):
+//   Pass 1:  2048x2048 D32_SFLOAT Contact-Hardening PCSS Directional Shadow Map
+//   Pass 2:  2304x1536 D32_SFLOAT 4x6 Omnidirectional Point-Light Cube Shadow Atlas (384x384/face)
+//   Pass 3:  128x128x6 R16G16B16A16_SFLOAT 5-Mip Local HDR Reflection Cubemap + GGX/GI Prefilter
+//   Pass 4:  Full-Res R16G16B16A16_SFLOAT HDR + MRT #1 Normal/Roughness/Reflectivity GBuffer + D32_SFLOAT
+//   Pass 5:  Half-Res R16G16B16A16_SFLOAT Horizon GTAO (GBuffer Normals) + 6-Tap Contact Shadows + Bilateral Blur
+//   Pass 5B: Half-Res R16G16B16A16_SFLOAT SSR + SSGI + Cross-Bilateral Spatial Denoise
+//   Pass 6:  5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom (1/2..1/32, threshold 2.45)
+//   Pass 7:  Swapchain Final Composite + SSGI + SSR + God-Rays + Optical CA + AgX Punchy + Vignette + Grain + Dither
 #include "scene3d_vk.h"
 
 #include <math.h>
@@ -22,12 +23,18 @@
 #include "shaders_scene3d_spv.h"
 
 #define SHADOW_MAP_DIM        2048u
-#define POINT_TILE_DIM        256u
+#define POINT_TILE_DIM        384u
 #define POINT_ATLAS_W         (POINT_TILE_DIM * 6u)
 #define POINT_ATLAS_H         (POINT_TILE_DIM * SCENE3D_MAX_POINT_LIGHTS)
 #define ENV_CUBE_DIM          128u
 #define ENV_CUBE_MIPS         5u
 #define BLOOM_MIPS            5u
+#define PBR_TEX_DIM           512u
+#define PBR_TEX_LAYERS        8u
+#define PBR_TEX_MIPS          10u
+#define PBR_SLOT_BASE         16u
+#define PBR_SLOT_END          32u
+#define PBR_STAGE_COUNT       18u
 #define HDR_COLOR_FORMAT      VK_FORMAT_R16G16B16A16_SFLOAT
 
 typedef struct FrameUbo {
@@ -129,20 +136,25 @@ struct Scene3DVk {
     VkSampler linear_clamp_sampler;
     VkSampler cube_sampler;
     VkSampler shadow_sampler;
+    VkSampler pbr_sampler;
     VkDescriptorSetLayout frame_set_layout;
     VkDescriptorSetLayout tex_set_layout;
     VkDescriptorSetLayout single_tex_set_layout;
     VkDescriptorSetLayout gtao_set_layout;
+    VkDescriptorSetLayout post3_set_layout;
     VkDescriptorSetLayout tonemap_set_layout;
     VkDescriptorPool desc_pool;
 
     // Descriptor sets (allocated once in create; swapchain-sized views updated in on_swapchain)
     VkDescriptorSet frame_sets[SCENE3D_FRAMES];
     VkDescriptorSet cube_frame_sets[SCENE3D_FRAMES][6];
-    GpuTex textures[SCENE3D_MAX_TEXTURES];
+    GpuTex textures[PBR_SLOT_BASE];
     VkDescriptorSet prefilter_set;
     VkDescriptorSet gtao_sets[SCENE3D_FRAMES];
     VkDescriptorSet gtao_blur_set;
+    VkDescriptorSet ssr_ssgi_sets[SCENE3D_FRAMES];
+    VkDescriptorSet ssr_blur_sets[SCENE3D_FRAMES];
+    VkDescriptorSet ssgi_blur_sets[SCENE3D_FRAMES];
     VkDescriptorSet bloom_down_sets[BLOOM_MIPS];
     VkDescriptorSet bloom_up_sets[BLOOM_MIPS - 1u];
     VkDescriptorSet tonemap_sets[SCENE3D_FRAMES];
@@ -173,6 +185,7 @@ struct Scene3DVk {
     VkPipelineLayout pipeline_layout;
     VkPipelineLayout prefilter_layout;
     VkPipelineLayout gtao_layout;
+    VkPipelineLayout post3_layout;
     VkPipelineLayout post_single_layout;
     VkPipelineLayout tonemap_layout;
 
@@ -187,6 +200,10 @@ struct Scene3DVk {
     VkPipeline prefilter_pipeline;
     VkPipeline gtao_pipeline;
     VkPipeline gtao_blur_pipeline;
+    VkPipeline ssr_pipeline;
+    VkPipeline ssr_blur_pipeline;
+    VkPipeline ssgi_pipeline;
+    VkPipeline ssgi_blur_pipeline;
     VkPipeline bloom_down_pipeline;
     VkPipeline bloom_up_pipeline;
 
@@ -198,7 +215,7 @@ struct Scene3DVk {
     uint64_t shadow_hash;
     bool shadow_valid;
 
-    // Pass 2: 4x6 Point-light cube shadow atlas (1536x1024 D32_SFLOAT)
+    // Pass 2: 4x6 Point-light cube shadow atlas (2304x1536 D32_SFLOAT, 384x384/face)
     VkImage point_shadow_image;
     VkDeviceMemory point_shadow_mem;
     VkImageView point_shadow_view;
@@ -215,6 +232,9 @@ struct Scene3DVk {
     VkImage dummy_cube_image;
     VkDeviceMemory dummy_cube_mem;
     VkImageView dummy_cube_view;
+    VkImage cube_nr_dummy_image;
+    VkDeviceMemory cube_nr_dummy_mem;
+    VkImageView cube_nr_dummy_view;
     VkImage cube_depth_image;
     VkDeviceMemory cube_depth_mem;
     VkImageView cube_depth_view;
@@ -224,17 +244,35 @@ struct Scene3DVk {
     bool env_cube_valid;
     bool fixed_layouts_init;
 
+    // Persistent 512x512x8 Mipmapped 2D PBR Texture Arrays (10 mips, CPU box-filtered)
+    VkImage pbr_albedo_image;
+    VkDeviceMemory pbr_albedo_mem;
+    VkImageView pbr_albedo_view;
+    VkImage pbr_ormh_image;
+    VkDeviceMemory pbr_ormh_mem;
+    VkImageView pbr_ormh_view;
+    bool pbr_arrays_inited;
+    uint64_t pbr_gen[PBR_SLOT_END - PBR_SLOT_BASE];
+    uint32_t pbr_albedo_mask;
+    uint32_t pbr_ormh_mask;
+    uint32_t pbr_layer_mask;
+    VkBuffer pbr_stage_buf[SCENE3D_FRAMES][PBR_STAGE_COUNT];
+    VkDeviceMemory pbr_stage_mem[SCENE3D_FRAMES][PBR_STAGE_COUNT];
+
     // Swapchain-format-dependent Pass 7 (Final Composite + AgX Punchy Tonemap)
     VkRenderPass swapchain_pass;
     VkPipeline tonemap_pipeline;
     VkFormat color_format;
     bool encoded;
 
-    // Swapchain-extent-dependent targets (Passes 4, 5, 6, 7)
+    // Swapchain-extent-dependent targets (Passes 4, 5, 5B, 6, 7)
     VkExtent2D extent;
     VkImage hdr_color_image;
     VkDeviceMemory hdr_color_mem;
     VkImageView hdr_color_view;
+    VkImage gbuf_nr_image;
+    VkDeviceMemory gbuf_nr_mem;
+    VkImageView gbuf_nr_view;
     VkImage hdr_depth_image;
     VkDeviceMemory hdr_depth_mem;
     VkImageView hdr_depth_view;
@@ -249,6 +287,23 @@ struct Scene3DVk {
     VkDeviceMemory gtao_blur_mem;
     VkImageView gtao_blur_view;
     VkFramebuffer gtao_blur_fb;
+
+    VkImage ssr_image;
+    VkDeviceMemory ssr_mem;
+    VkImageView ssr_view;
+    VkFramebuffer ssr_fb;
+    VkImage ssr_blur_image;
+    VkDeviceMemory ssr_blur_mem;
+    VkImageView ssr_blur_view;
+    VkFramebuffer ssr_blur_fb;
+    VkImage ssgi_image;
+    VkDeviceMemory ssgi_mem;
+    VkImageView ssgi_view;
+    VkFramebuffer ssgi_fb;
+    VkImage ssgi_blur_image;
+    VkDeviceMemory ssgi_blur_mem;
+    VkImageView ssgi_blur_view;
+    VkFramebuffer ssgi_blur_fb;
 
     VkExtent2D bloom_extents[BLOOM_MIPS];
     VkImage bloom_image[BLOOM_MIPS];
@@ -808,7 +863,8 @@ static bool s3d_create_fullscreen_pipeline(
     const Scene3DVk *s, VkRenderPass rp, VkPipelineLayout layout,
     const uint32_t *vert_spv, size_t vert_bytes,
     const uint32_t *frag_spv, size_t frag_bytes,
-    bool additive_blend, bool has_depth_attachment, VkPipeline *out_pipe) {
+    bool additive_blend, bool has_depth_attachment, uint32_t color_att_count,
+    VkPipeline *out_pipe) {
     const VkShaderModuleCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = vert_bytes, .pCode = vert_spv,
@@ -857,19 +913,25 @@ static bool s3d_create_fullscreen_pipeline(
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_FALSE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_ALWAYS,
     };
-    const VkPipelineColorBlendAttachmentState batt = {
-        .blendEnable = additive_blend ? VK_TRUE : VK_FALSE,
-        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
-        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
-        .colorBlendOp = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
-        .alphaBlendOp = VK_BLEND_OP_ADD,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    const VkPipelineColorBlendAttachmentState batts[2] = {
+        {
+            .blendEnable = additive_blend ? VK_TRUE : VK_FALSE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        },
+        {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        },
     };
     const VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1u, .pAttachments = &batt,
+        .attachmentCount = (color_att_count >= 2u) ? 2u : 1u, .pAttachments = batts,
     };
     const VkGraphicsPipelineCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -953,13 +1015,19 @@ static bool s3d_create_scene_pipelines(
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS,
     };
-    const VkPipelineColorBlendAttachmentState batt = {
-        .blendEnable = VK_FALSE,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    const VkPipelineColorBlendAttachmentState batts[2] = {
+        {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        },
+        {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        },
     };
     const VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1u, .pAttachments = &batt,
+        .attachmentCount = 2u, .pAttachments = batts,
     };
     const VkGraphicsPipelineCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -976,19 +1044,25 @@ static bool s3d_create_scene_pipelines(
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_LESS,
     };
-    const VkPipelineColorBlendAttachmentState batt_alpha = {
-        .blendEnable = VK_TRUE,
-        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
-        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        .colorBlendOp = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        .alphaBlendOp = VK_BLEND_OP_ADD,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    const VkPipelineColorBlendAttachmentState batts_alpha[2] = {
+        {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        },
+        {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = 0u,
+        },
     };
     const VkPipelineColorBlendStateCreateInfo blend_alpha = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1u, .pAttachments = &batt_alpha,
+        .attachmentCount = 2u, .pAttachments = batts_alpha,
     };
     const VkGraphicsPipelineCreateInfo pci_alpha = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -1010,7 +1084,7 @@ static bool s3d_create_scene_pipelines(
         s, rp, s->pipeline_layout,
         k_scene3d_sky_vert_spv, sizeof(k_scene3d_sky_vert_spv),
         k_scene3d_sky_frag_spv, sizeof(k_scene3d_sky_frag_spv),
-        false, true, out_sky);
+        false, true, 2u, out_sky);
 }
 
 static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
@@ -1053,15 +1127,22 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
         if (s->vk.CreateRenderPass(s->device, &rpci, NULL, &s->shadow_pass) != VK_SUCCESS) return false;
     }
 
-    // 2. Cube Capture Render Pass (Pass 3 mip 0: HDR color stored as shader-read, depth transient)
+    // 2. Cube Capture Render Pass (Pass 3 mip 0: HDR color stored as shader-read, dummy MRT #1 NR, depth transient)
     {
-        const VkAttachmentDescription atts[2] = {
+        const VkAttachmentDescription atts[3] = {
             {
                 .format = HDR_COLOR_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                 .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+            {
+                .format = HDR_COLOR_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             },
             {
                 .format = s->depth_format, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -1071,11 +1152,14 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
                 .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             },
         };
-        const VkAttachmentReference cref = { 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-        const VkAttachmentReference dref = { 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        const VkAttachmentReference crefs[2] = {
+            { 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+            { 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+        };
+        const VkAttachmentReference dref = { 2u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         const VkSubpassDescription sub = {
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-            .colorAttachmentCount = 1u, .pColorAttachments = &cref,
+            .colorAttachmentCount = 2u, .pColorAttachments = crefs,
             .pDepthStencilAttachment = &dref,
         };
         const VkSubpassDependency deps[2] = {
@@ -1096,16 +1180,23 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
         };
         const VkRenderPassCreateInfo rpci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            .attachmentCount = 2u, .pAttachments = atts,
+            .attachmentCount = 3u, .pAttachments = atts,
             .subpassCount = 1u, .pSubpasses = &sub,
             .dependencyCount = 2u, .pDependencies = deps,
         };
         if (s->vk.CreateRenderPass(s->device, &rpci, NULL, &s->cube_capture_pass) != VK_SUCCESS) return false;
     }
 
-    // 3. Main HDR Render Pass (Pass 4: HDR color + D32 depth both stored as shader-read for Passes 5-7)
+    // 3. Main HDR Render Pass (Pass 4: HDR color + MRT #1 Normal/Roughness/Refl GBuffer + D32 depth all stored as shader-read for Passes 5-7)
     {
-        const VkAttachmentDescription atts[2] = {
+        const VkAttachmentDescription atts[3] = {
+            {
+                .format = HDR_COLOR_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
             {
                 .format = HDR_COLOR_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1121,11 +1212,14 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
                 .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             },
         };
-        const VkAttachmentReference cref = { 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-        const VkAttachmentReference dref = { 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        const VkAttachmentReference crefs[2] = {
+            { 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+            { 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+        };
+        const VkAttachmentReference dref = { 2u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         const VkSubpassDescription sub = {
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-            .colorAttachmentCount = 1u, .pColorAttachments = &cref,
+            .colorAttachmentCount = 2u, .pColorAttachments = crefs,
             .pDepthStencilAttachment = &dref,
         };
         const VkSubpassDependency deps[2] = {
@@ -1146,7 +1240,7 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
         };
         const VkRenderPassCreateInfo rpci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            .attachmentCount = 2u, .pAttachments = atts,
+            .attachmentCount = 3u, .pAttachments = atts,
             .subpassCount = 1u, .pSubpasses = &sub,
             .dependencyCount = 2u, .pDependencies = deps,
         };
@@ -1317,23 +1411,39 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->prefilter_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_cubemap_prefilter_frag_spv, sizeof(k_scene3d_cubemap_prefilter_frag_spv),
-            false, false, &s->prefilter_pipeline)) return false;
+            false, false, 1u, &s->prefilter_pipeline)) return false;
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->gtao_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_gtao_frag_spv, sizeof(k_scene3d_gtao_frag_spv),
-            false, false, &s->gtao_pipeline)) return false;
+            false, false, 1u, &s->gtao_pipeline)) return false;
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post_single_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_gtao_blur_frag_spv, sizeof(k_scene3d_gtao_blur_frag_spv),
-            false, false, &s->gtao_blur_pipeline)) return false;
+            false, false, 1u, &s->gtao_blur_pipeline)) return false;
+    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+            k_scene3d_ssr_frag_spv, sizeof(k_scene3d_ssr_frag_spv),
+            false, false, 1u, &s->ssr_pipeline)) return false;
+    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+            k_scene3d_ssr_blur_frag_spv, sizeof(k_scene3d_ssr_blur_frag_spv),
+            false, false, 1u, &s->ssr_blur_pipeline)) return false;
+    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+            k_scene3d_ssgi_frag_spv, sizeof(k_scene3d_ssgi_frag_spv),
+            false, false, 1u, &s->ssgi_pipeline)) return false;
+    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+            k_scene3d_ssgi_blur_frag_spv, sizeof(k_scene3d_ssgi_blur_frag_spv),
+            false, false, 1u, &s->ssgi_blur_pipeline)) return false;
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post_single_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_bloom_down_frag_spv, sizeof(k_scene3d_bloom_down_frag_spv),
-            false, false, &s->bloom_down_pipeline)) return false;
+            false, false, 1u, &s->bloom_down_pipeline)) return false;
     if (!s3d_create_fullscreen_pipeline(s, s->bloom_add_pass, s->post_single_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_bloom_up_frag_spv, sizeof(k_scene3d_bloom_up_frag_spv),
-            true, false, &s->bloom_up_pipeline)) return false;
+            true, false, 1u, &s->bloom_up_pipeline)) return false;
 
     return true;
 }
@@ -1354,7 +1464,7 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
         if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->shadow_fb) != VK_SUCCESS) return false;
     }
 
-    // Pass 2: 1536x1024 4x6 point-light cube shadow atlas
+    // Pass 2: 2304x1536 4x6 point-light cube shadow atlas (384x384/face)
     if (!s3d_create_image_2d(s, POINT_ATLAS_W, POINT_ATLAS_H, 1u, 1u, 0u, s->depth_format,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->point_shadow_image, &s->point_shadow_mem) ||
@@ -1369,7 +1479,7 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
         if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->point_shadow_fb) != VK_SUCCESS) return false;
     }
 
-    // Pass 3: 128x128x6 5-mip HDR local reflection cubemap + 128x128 depth
+    // Pass 3: 128x128x6 5-mip HDR local reflection cubemap + 128x128 dummy MRT #1 NR + 128x128 depth
     if (!s3d_create_image_2d(s, ENV_CUBE_DIM, ENV_CUBE_DIM, ENV_CUBE_MIPS, 6u,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1387,6 +1497,13 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
         !s3d_create_view(s, s->dummy_cube_image, VK_IMAGE_VIEW_TYPE_CUBE, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 6u, &s->dummy_cube_view)) return false;
 
+    // 128x128 dummy MRT #1 NR attachment for Pass 3 capture (lets Pass 3 and Pass 4 share identical SPIR-V)
+    if (!s3d_create_image_2d(s, ENV_CUBE_DIM, ENV_CUBE_DIM, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            &s->cube_nr_dummy_image, &s->cube_nr_dummy_mem) ||
+        !s3d_create_view(s, s->cube_nr_dummy_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->cube_nr_dummy_view)) return false;
+
     if (!s3d_create_image_2d(s, ENV_CUBE_DIM, ENV_CUBE_DIM, 1u, 1u, 0u, s->depth_format,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
             &s->cube_depth_image, &s->cube_depth_mem) ||
@@ -1399,10 +1516,12 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
             if (!s3d_create_view(s, s->env_cube_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
                     VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, f, 1u, &s->env_cube_face_views[m][f])) return false;
             if (m == 0u) {
-                const VkImageView atts[2] = { s->env_cube_face_views[0][f], s->cube_depth_view };
+                const VkImageView atts[3] = {
+                    s->env_cube_face_views[0][f], s->cube_nr_dummy_view, s->cube_depth_view,
+                };
                 const VkFramebufferCreateInfo fbci = {
                     .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                    .renderPass = s->cube_capture_pass, .attachmentCount = 2u, .pAttachments = atts,
+                    .renderPass = s->cube_capture_pass, .attachmentCount = 3u, .pAttachments = atts,
                     .width = dim, .height = dim, .layers = 1u,
                 };
                 if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->cube_capture_fb[f]) != VK_SUCCESS) return false;
@@ -1416,6 +1535,22 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
                 if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->cube_prefilter_fb[m - 1u][f]) != VK_SUCCESS) return false;
             }
         }
+    }
+
+    // Persistent 512x512x8 Mipmapped 2D PBR Texture Arrays (10 mips, CPU box-filtered)
+    if (!s3d_create_image_2d(s, PBR_TEX_DIM, PBR_TEX_DIM, PBR_TEX_MIPS, PBR_TEX_LAYERS, 0u,
+            VK_FORMAT_R8G8B8A8_SRGB,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->pbr_albedo_image, &s->pbr_albedo_mem) ||
+        !s3d_create_view(s, s->pbr_albedo_image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_SRGB,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS, &s->pbr_albedo_view) ||
+        !s3d_create_image_2d(s, PBR_TEX_DIM, PBR_TEX_DIM, PBR_TEX_MIPS, PBR_TEX_LAYERS, 0u,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->pbr_ormh_image, &s->pbr_ormh_mem) ||
+        !s3d_create_view(s, s->pbr_ormh_image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS, &s->pbr_ormh_view)) {
+        return false;
     }
     return true;
 }
@@ -1471,7 +1606,7 @@ static bool s3d_ensure_swapchain_pipeline(Scene3DVk *s, VkFormat color_fmt) {
     if (!s3d_create_fullscreen_pipeline(s, s->swapchain_pass, s->tonemap_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_tonemap_frag_spv, sizeof(k_scene3d_tonemap_frag_spv),
-            false, false, &s->tonemap_pipeline)) {
+            false, false, 1u, &s->tonemap_pipeline)) {
         s->vk.DestroyRenderPass(s->device, s->swapchain_pass, NULL);
         s->swapchain_pass = VK_NULL_HANDLE;
         S3D_LOGW("tonemap pipeline creation failed");
@@ -1559,16 +1694,331 @@ static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t slot, 
     return true;
 }
 
-static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd) {
+static void s3d_resample_rgba8_bilinear(
+    const uint8_t *src, uint32_t sw, uint32_t sh,
+    uint8_t *dst, uint32_t dw, uint32_t dh) {
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)dw * (size_t)dh * 4u);
+        return;
+    }
+    for (uint32_t y = 0u; y < dh; y++) {
+        float sy = (((float)y + 0.5f) * (float)sh / (float)dh) - 0.5f;
+        int32_t y0 = (int32_t)floorf(sy);
+        float fy = sy - (float)y0;
+        int32_t y1 = y0 + 1;
+        if (y0 < 0) y0 = 0;
+        if (y0 >= (int32_t)sh) y0 = (int32_t)sh - 1;
+        if (y1 < 0) y1 = 0;
+        if (y1 >= (int32_t)sh) y1 = (int32_t)sh - 1;
+        for (uint32_t x = 0u; x < dw; x++) {
+            float sx = (((float)x + 0.5f) * (float)sw / (float)dw) - 0.5f;
+            int32_t x0 = (int32_t)floorf(sx);
+            float fx = sx - (float)x0;
+            int32_t x1 = x0 + 1;
+            if (x0 < 0) x0 = 0;
+            if (x0 >= (int32_t)sw) x0 = (int32_t)sw - 1;
+            if (x1 < 0) x1 = 0;
+            if (x1 >= (int32_t)sw) x1 = (int32_t)sw - 1;
+
+            const uint8_t *p00 = src + ((size_t)y0 * sw + (size_t)x0) * 4u;
+            const uint8_t *p10 = src + ((size_t)y0 * sw + (size_t)x1) * 4u;
+            const uint8_t *p01 = src + ((size_t)y1 * sw + (size_t)x0) * 4u;
+            const uint8_t *p11 = src + ((size_t)y1 * sw + (size_t)x1) * 4u;
+            uint8_t *out = dst + ((size_t)y * dw + (size_t)x) * 4u;
+            for (int c = 0; c < 4; c++) {
+                float top = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
+                float bot = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
+                float val = top * (1.0f - fy) + bot * fy + 0.5f;
+                if (val < 0.0f) val = 0.0f;
+                if (val > 255.0f) val = 255.0f;
+                out[c] = (uint8_t)val;
+            }
+        }
+    }
+}
+
+static VkDeviceSize s3d_pbr_mip_offsets(VkDeviceSize out_offs[PBR_TEX_MIPS]) {
+    VkDeviceSize off = 0u;
+    for (uint32_t m = 0u; m < PBR_TEX_MIPS; m++) {
+        uint32_t dim = PBR_TEX_DIM >> m;
+        if (dim == 0u) dim = 1u;
+        out_offs[m] = off;
+        off += (VkDeviceSize)dim * (VkDeviceSize)dim * 4u;
+    }
+    return off;
+}
+
+static uint8_t s3d_lin_to_srgb_u8(float lin) {
+    if (lin <= 0.0f) return 0u;
+    if (lin >= 1.0f) return 255u;
+    float s = (lin <= 0.0031308f) ? (lin * 12.92f) : (1.055f * powf(lin, 1.0f / 2.4f) - 0.055f);
+    float v = s * 255.0f + 0.5f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 255.0f) v = 255.0f;
+    return (uint8_t)v;
+}
+
+static void s3d_build_pbr_mipchain(uint8_t *buf, const VkDeviceSize offs[PBR_TEX_MIPS], bool is_srgb) {
+    static bool s_lut_init = false;
+    static float s_srgb_to_lin[256];
+    if (is_srgb && !s_lut_init) {
+        for (uint32_t i = 0u; i < 256u; i++) {
+            float c = (float)i / 255.0f;
+            s_srgb_to_lin[i] = (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+        }
+        s_lut_init = true;
+    }
+    for (uint32_t m = 1u; m < PBR_TEX_MIPS; m++) {
+        uint32_t pw = PBR_TEX_DIM >> (m - 1u);
+        uint32_t ph = pw;
+        uint32_t dw = PBR_TEX_DIM >> m;
+        uint32_t dh = dw;
+        if (dw == 0u) dw = 1u;
+        if (dh == 0u) dh = 1u;
+        const uint8_t *src = buf + offs[m - 1u];
+        uint8_t *dst = buf + offs[m];
+        for (uint32_t y = 0u; y < dh; y++) {
+            uint32_t sy0 = y * 2u;
+            uint32_t sy1 = (sy0 + 1u < ph) ? (sy0 + 1u) : sy0;
+            for (uint32_t x = 0u; x < dw; x++) {
+                uint32_t sx0 = x * 2u;
+                uint32_t sx1 = (sx0 + 1u < pw) ? (sx0 + 1u) : sx0;
+                const uint8_t *p00 = src + ((size_t)sy0 * pw + (size_t)sx0) * 4u;
+                const uint8_t *p10 = src + ((size_t)sy0 * pw + (size_t)sx1) * 4u;
+                const uint8_t *p01 = src + ((size_t)sy1 * pw + (size_t)sx0) * 4u;
+                const uint8_t *p11 = src + ((size_t)sy1 * pw + (size_t)sx1) * 4u;
+                uint8_t *o = dst + ((size_t)y * dw + (size_t)x) * 4u;
+                if (is_srgb) {
+                    for (int c = 0; c < 3; c++) {
+                        float avg = 0.25f * (
+                            s_srgb_to_lin[p00[c]] + s_srgb_to_lin[p10[c]] +
+                            s_srgb_to_lin[p01[c]] + s_srgb_to_lin[p11[c]]);
+                        o[c] = s3d_lin_to_srgb_u8(avg);
+                    }
+                    o[3] = (uint8_t)(((uint32_t)p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2u);
+                } else {
+                    for (int c = 0; c < 4; c++) {
+                        o[c] = (uint8_t)(((uint32_t)p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void s3d_free_pbr_stage_frame(Scene3DVk *s, uint32_t fi) {
+    for (uint32_t k = 0u; k < PBR_STAGE_COUNT; k++) {
+        if (s->pbr_stage_buf[fi][k] != VK_NULL_HANDLE) {
+            s->vk.DestroyBuffer(s->device, s->pbr_stage_buf[fi][k], NULL);
+            s->pbr_stage_buf[fi][k] = VK_NULL_HANDLE;
+        }
+        if (s->pbr_stage_mem[fi][k] != VK_NULL_HANDLE) {
+            s->vk.FreeMemory(s->device, s->pbr_stage_mem[fi][k], NULL);
+            s->pbr_stage_mem[fi][k] = VK_NULL_HANDLE;
+        }
+    }
+}
+
+static void s3d_record_pbr_layer_copy(
+    const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer stage_buf,
+    VkImage dst_img, uint32_t layer, const VkDeviceSize offs[PBR_TEX_MIPS]) {
+    VkBufferImageCopy regions[PBR_TEX_MIPS];
+    memset(regions, 0, sizeof(regions));
+    for (uint32_t m = 0u; m < PBR_TEX_MIPS; m++) {
+        uint32_t dim = PBR_TEX_DIM >> m;
+        if (dim == 0u) dim = 1u;
+        regions[m].bufferOffset = offs[m];
+        regions[m].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        regions[m].imageSubresource.mipLevel = m;
+        regions[m].imageSubresource.baseArrayLayer = layer;
+        regions[m].imageSubresource.layerCount = 1u;
+        regions[m].imageExtent.width = dim;
+        regions[m].imageExtent.height = dim;
+        regions[m].imageExtent.depth = 1u;
+    }
+    s->vk.CmdCopyBufferToImage(cmd, stage_buf, dst_img,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PBR_TEX_MIPS, regions);
+}
+
+static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
+    // Frame fi's previous submission has completed before recording cmd -> safe to retire transient staging buffers.
+    s3d_free_pbr_stage_frame(s, fi);
+
+    bool need_sync = !s->pbr_arrays_inited;
+    for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END; t++) {
+        if (g_cpu_tex[t].generation != s->pbr_gen[t - PBR_SLOT_BASE]) {
+            need_sync = true;
+            break;
+        }
+    }
+    if (!need_sync) return;
+
+    VkDeviceSize mip_offs[PBR_TEX_MIPS];
+    VkDeviceSize chain_bytes = s3d_pbr_mip_offsets(mip_offs);
+
+    if (!s->pbr_arrays_inited) {
+        const VkImageMemoryBarrier to_dst[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->pbr_albedo_image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->pbr_ormh_image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS },
+            },
+        };
+        s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, NULL, 0u, NULL, 2u, to_dst);
+
+        void *alb_def = NULL, *ormh_def = NULL;
+        bool def_ok = s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          &s->pbr_stage_buf[fi][16u], &s->pbr_stage_mem[fi][16u], &alb_def)
+                   && s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          &s->pbr_stage_buf[fi][17u], &s->pbr_stage_mem[fi][17u], &ormh_def);
+        if (def_ok) {
+            memset(alb_def, 255, (size_t)chain_bytes);
+            uint8_t *op = (uint8_t *)ormh_def;
+            size_t total_px = (size_t)(chain_bytes / 4u);
+            for (size_t i = 0u; i < total_px; i++) {
+                op[i * 4u + 0u] = 128u;
+                op[i * 4u + 1u] = 178u;
+                op[i * 4u + 2u] = 255u;
+                op[i * 4u + 3u] = 255u;
+            }
+            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][16u]);
+            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][17u]);
+
+            for (uint32_t layer = 0u; layer < PBR_TEX_LAYERS; layer++) {
+                uint32_t t_alb = PBR_SLOT_BASE + layer * 2u;
+                uint32_t t_orm = t_alb + 1u;
+                if (g_cpu_tex[t_alb].rgba == NULL) {
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][16u], s->pbr_albedo_image, layer, mip_offs);
+                }
+                if (g_cpu_tex[t_orm].rgba == NULL) {
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][17u], s->pbr_ormh_image, layer, mip_offs);
+                }
+            }
+        }
+
+        for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END; t++) {
+            uint32_t idx = t - PBR_SLOT_BASE;
+            uint32_t layer = idx / 2u;
+            bool is_ormh = (idx & 1u) != 0u;
+            if (g_cpu_tex[t].rgba != NULL && g_cpu_tex[t].width > 0u && g_cpu_tex[t].height > 0u) {
+                void *mapped = NULL;
+                if (s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        &s->pbr_stage_buf[fi][idx], &s->pbr_stage_mem[fi][idx], &mapped)) {
+                    uint8_t *dst_u8 = (uint8_t *)mapped;
+                    s3d_resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].width, g_cpu_tex[t].height,
+                        dst_u8, PBR_TEX_DIM, PBR_TEX_DIM);
+                    s3d_build_pbr_mipchain(dst_u8, mip_offs, !is_ormh);
+                    s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][idx]);
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][idx],
+                        is_ormh ? s->pbr_ormh_image : s->pbr_albedo_image, layer, mip_offs);
+                    if (is_ormh) s->pbr_ormh_mask |= (1u << layer);
+                    else s->pbr_albedo_mask |= (1u << layer);
+                    s->pbr_gen[idx] = g_cpu_tex[t].generation;
+                }
+            } else {
+                s->pbr_gen[idx] = g_cpu_tex[t].generation;
+            }
+        }
+
+        const VkImageMemoryBarrier to_read[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->pbr_albedo_image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->pbr_ormh_image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, 0u, PBR_TEX_LAYERS },
+            },
+        };
+        s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0u, 0u, NULL, 0u, NULL, 2u, to_read);
+        s->pbr_arrays_inited = true;
+    } else {
+        for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END; t++) {
+            uint32_t idx = t - PBR_SLOT_BASE;
+            if (g_cpu_tex[t].generation == s->pbr_gen[idx]) continue;
+            uint32_t layer = idx / 2u;
+            bool is_ormh = (idx & 1u) != 0u;
+            if (g_cpu_tex[t].rgba != NULL && g_cpu_tex[t].width > 0u && g_cpu_tex[t].height > 0u) {
+                VkImage target_img = is_ormh ? s->pbr_ormh_image : s->pbr_albedo_image;
+                void *mapped = NULL;
+                if (s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        &s->pbr_stage_buf[fi][idx], &s->pbr_stage_mem[fi][idx], &mapped)) {
+                    uint8_t *dst_u8 = (uint8_t *)mapped;
+                    s3d_resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].width, g_cpu_tex[t].height,
+                        dst_u8, PBR_TEX_DIM, PBR_TEX_DIM);
+                    s3d_build_pbr_mipchain(dst_u8, mip_offs, !is_ormh);
+                    s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][idx]);
+
+                    const VkImageMemoryBarrier to_dst = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = target_img,
+                        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, layer, 1u },
+                    };
+                    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0u, 0u, NULL, 0u, NULL, 1u, &to_dst);
+
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][idx], target_img, layer, mip_offs);
+
+                    const VkImageMemoryBarrier to_read = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = target_img,
+                        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, PBR_TEX_MIPS, layer, 1u },
+                    };
+                    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        0u, 0u, NULL, 0u, NULL, 1u, &to_read);
+
+                    if (is_ormh) s->pbr_ormh_mask |= (1u << layer);
+                    else s->pbr_albedo_mask |= (1u << layer);
+                    s->pbr_gen[idx] = g_cpu_tex[t].generation;
+                }
+            } else {
+                s->pbr_gen[idx] = g_cpu_tex[t].generation;
+            }
+        }
+    }
+
+    s->pbr_layer_mask = s->pbr_albedo_mask | s->pbr_ormh_mask;
+}
+
+static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
     static const uint8_t k_white[4] = { 255u, 255u, 255u, 255u };
     (void)s3d_sync_tex_slot(s, cmd, 0u, 1u, 1u, k_white, 1u);
 
-    for (uint32_t t = 1u; t < SCENE3D_MAX_TEXTURES; t++) {
+    for (uint32_t t = 1u; t < PBR_SLOT_BASE; t++) {
         if (g_cpu_tex[t].rgba && g_cpu_tex[t].generation != s->textures[t].generation) {
             (void)s3d_sync_tex_slot(s, cmd, t, g_cpu_tex[t].width, g_cpu_tex[t].height,
                 g_cpu_tex[t].rgba, g_cpu_tex[t].generation);
         }
     }
+    s3d_sync_pbr_arrays(s, cmd, fi);
+
     for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
         CpuMeshSlot *cm = &g_cpu_meshes[m];
         GpuMesh *gm = &s->custom_meshes[m];
@@ -1605,7 +2055,13 @@ static void s3d_write_frame_set(
     const VkDescriptorImageInfo cube_info = {
         s->cube_sampler, cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    const VkWriteDescriptorSet wrs[4] = {
+    const VkDescriptorImageInfo pbr_alb_info = {
+        s->pbr_sampler, s->pbr_albedo_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo pbr_ormh_info = {
+        s->pbr_sampler, s->pbr_ormh_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkWriteDescriptorSet wrs[6] = {
         {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set, .dstBinding = 0u, .descriptorCount = 1u,
@@ -1626,8 +2082,18 @@ static void s3d_write_frame_set(
             .dstSet = set, .dstBinding = 3u, .descriptorCount = 1u,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cube_info,
         },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = 4u, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &pbr_alb_info,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = 5u, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &pbr_ormh_info,
+        },
     };
-    s->vk.UpdateDescriptorSets(s->device, 4u, wrs, 0u, NULL);
+    s->vk.UpdateDescriptorSets(s->device, 6u, wrs, 0u, NULL);
 }
 
 // --- Lifecycle: Create / Swapchain / Destroy ---
@@ -1671,24 +2137,40 @@ Scene3DVk *scene3d_vk_create(
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
+    // Note: VkDevice is created without VkPhysicalDeviceFeatures::samplerAnisotropy in vulkan_android.c,
+    // so anisotropyEnable must remain VK_FALSE for strict Vulkan 1.1 validation compliance.
+    const VkSamplerCreateInfo psci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .anisotropyEnable = VK_FALSE,
+        .maxAnisotropy = 1.0f,
+        .minLod = 0.0f, .maxLod = 10.0f,
+    };
     if (s->vk.CreateSampler(device, &lsci, NULL, &s->linear_sampler) != VK_SUCCESS ||
         s->vk.CreateSampler(device, &lcsci, NULL, &s->linear_clamp_sampler) != VK_SUCCESS ||
         s->vk.CreateSampler(device, &csci, NULL, &s->cube_sampler) != VK_SUCCESS ||
-        s->vk.CreateSampler(device, &ssci, NULL, &s->shadow_sampler) != VK_SUCCESS) {
+        s->vk.CreateSampler(device, &ssci, NULL, &s->shadow_sampler) != VK_SUCCESS ||
+        s->vk.CreateSampler(device, &psci, NULL, &s->pbr_sampler) != VK_SUCCESS) {
         scene3d_vk_destroy(s); return NULL;
     }
 
     // Descriptor Set Layouts
     {
-        const VkDescriptorSetLayoutBinding fbinds[4] = {
+        const VkDescriptorSetLayoutBinding fbinds[6] = {
             { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         const VkDescriptorSetLayoutCreateInfo flci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 4u, .pBindings = fbinds,
+            .bindingCount = 6u, .pBindings = fbinds,
         };
         const VkDescriptorSetLayoutBinding tbind = {
             0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
@@ -1697,29 +2179,44 @@ Scene3DVk *scene3d_vk_create(
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .bindingCount = 1u, .pBindings = &tbind,
         };
-        const VkDescriptorSetLayoutBinding gbinds[2] = {
+        const VkDescriptorSetLayoutBinding gbinds[3] = {
             { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         const VkDescriptorSetLayoutCreateInfo glci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 2u, .pBindings = gbinds,
+            .bindingCount = 3u, .pBindings = gbinds,
         };
-        const VkDescriptorSetLayoutBinding tmbinds[5] = {
+        const VkDescriptorSetLayoutBinding p3binds[4] = {
+            { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+        };
+        const VkDescriptorSetLayoutCreateInfo p3lci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 4u, .pBindings = p3binds,
+        };
+        const VkDescriptorSetLayoutBinding tmbinds[8] = {
             { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         const VkDescriptorSetLayoutCreateInfo tmlci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 5u, .pBindings = tmbinds,
+            .bindingCount = 8u, .pBindings = tmbinds,
         };
         if (s->vk.CreateDescriptorSetLayout(device, &flci, NULL, &s->frame_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &tlci, NULL, &s->tex_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &tlci, NULL, &s->single_tex_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &glci, NULL, &s->gtao_set_layout) != VK_SUCCESS ||
+            s->vk.CreateDescriptorSetLayout(device, &p3lci, NULL, &s->post3_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &tmlci, NULL, &s->tonemap_set_layout) != VK_SUCCESS) {
             scene3d_vk_destroy(s); return NULL;
         }
@@ -1747,6 +2244,10 @@ Scene3DVk *scene3d_vk_create(
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 1u, .pSetLayouts = &s->gtao_set_layout,
         };
+        const VkPipelineLayoutCreateInfo post3_lci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &s->post3_set_layout,
+        };
         const VkPipelineLayoutCreateInfo tm_lci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 1u, .pSetLayouts = &s->tonemap_set_layout,
@@ -1756,21 +2257,22 @@ Scene3DVk *scene3d_vk_create(
             s->vk.CreatePipelineLayout(device, &scene_lci, NULL, &s->pipeline_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &pref_lci, NULL, &s->prefilter_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &gtao_lci, NULL, &s->gtao_layout) != VK_SUCCESS ||
+            s->vk.CreatePipelineLayout(device, &post3_lci, NULL, &s->post3_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &pref_lci, NULL, &s->post_single_layout) != VK_SUCCESS ||
             s->vk.CreatePipelineLayout(device, &tm_lci, NULL, &s->tonemap_layout) != VK_SUCCESS) {
             scene3d_vk_destroy(s); return NULL;
         }
     }
 
-    // Descriptor Pool (61 sets allocated once)
+    // Descriptor Pool (51 sets allocated once: 24 UBO + 133 combined image samplers)
     {
         const VkDescriptorPoolSize psizes[2] = {
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24u },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128u },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 192u },
         };
         const VkDescriptorPoolCreateInfo dpci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 64u,
+            .maxSets = 96u,
             .poolSizeCount = 2u, .pPoolSizes = psizes,
         };
         if (s->vk.CreateDescriptorPool(device, &dpci, NULL, &s->desc_pool) != VK_SUCCESS) {
@@ -1807,23 +2309,45 @@ Scene3DVk *scene3d_vk_create(
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->gtao_set_layout,
         };
+        const VkDescriptorSetAllocateInfo p3ai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->post3_set_layout,
+        };
         const VkDescriptorSetAllocateInfo tmai = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->tonemap_set_layout,
         };
         if (s->vk.AllocateDescriptorSets(device, &fai, &s->frame_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &gai, &s->gtao_sets[i]) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssr_ssgi_sets[i]) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssr_blur_sets[i]) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssgi_blur_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &tmai, &s->tonemap_sets[i]) != VK_SUCCESS) {
             scene3d_vk_destroy(s); return NULL;
         }
         s3d_write_frame_set(s, s->frame_sets[i], s->ubo_buf[i], s->env_cube_view);
 
-        // Bind UBO on gtao_sets[i] and tonemap_sets[i] (image bindings updated on swapchain)
+        // Bind UBO on gtao_sets[i], Pass 5B sets, and tonemap_sets[i] (image bindings updated on swapchain)
         const VkDescriptorBufferInfo dbi = { s->ubo_buf[i], 0u, sizeof(FrameUbo) };
-        const VkWriteDescriptorSet ubo_wrs[2] = {
+        const VkWriteDescriptorSet ubo_wrs[5] = {
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->gtao_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_blur_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
             },
             {
@@ -1832,7 +2356,7 @@ Scene3DVk *scene3d_vk_create(
                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
             },
         };
-        s->vk.UpdateDescriptorSets(device, 2u, ubo_wrs, 0u, NULL);
+        s->vk.UpdateDescriptorSets(device, 5u, ubo_wrs, 0u, NULL);
 
         // 6 dedicated UBOs + frame sets for Pass 3 cubemap faces
         for (uint32_t f = 0u; f < 6u; f++) {
@@ -1847,8 +2371,8 @@ Scene3DVk *scene3d_vk_create(
         }
     }
 
-    // Texture descriptor sets
-    for (uint32_t t = 0u; t < SCENE3D_MAX_TEXTURES; t++) {
+    // Texture descriptor sets (slots 0..15; slots 16..31 live in the 512x512x8 PBR 2D arrays)
+    for (uint32_t t = 0u; t < PBR_SLOT_BASE; t++) {
         const VkDescriptorSetAllocateInfo ai = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = s->desc_pool, .descriptorSetCount = 1u, .pSetLayouts = &s->tex_set_layout,
@@ -1927,6 +2451,26 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
         if (s->bloom_image[m] != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->bloom_image[m], NULL); s->bloom_image[m] = VK_NULL_HANDLE; }
         if (s->bloom_mem[m] != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->bloom_mem[m], NULL); s->bloom_mem[m] = VK_NULL_HANDLE; }
     }
+    if (s->ssgi_blur_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->ssgi_blur_fb, NULL); s->ssgi_blur_fb = VK_NULL_HANDLE; }
+    if (s->ssgi_blur_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->ssgi_blur_view, NULL); s->ssgi_blur_view = VK_NULL_HANDLE; }
+    if (s->ssgi_blur_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->ssgi_blur_image, NULL); s->ssgi_blur_image = VK_NULL_HANDLE; }
+    if (s->ssgi_blur_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->ssgi_blur_mem, NULL); s->ssgi_blur_mem = VK_NULL_HANDLE; }
+
+    if (s->ssgi_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->ssgi_fb, NULL); s->ssgi_fb = VK_NULL_HANDLE; }
+    if (s->ssgi_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->ssgi_view, NULL); s->ssgi_view = VK_NULL_HANDLE; }
+    if (s->ssgi_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->ssgi_image, NULL); s->ssgi_image = VK_NULL_HANDLE; }
+    if (s->ssgi_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->ssgi_mem, NULL); s->ssgi_mem = VK_NULL_HANDLE; }
+
+    if (s->ssr_blur_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->ssr_blur_fb, NULL); s->ssr_blur_fb = VK_NULL_HANDLE; }
+    if (s->ssr_blur_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->ssr_blur_view, NULL); s->ssr_blur_view = VK_NULL_HANDLE; }
+    if (s->ssr_blur_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->ssr_blur_image, NULL); s->ssr_blur_image = VK_NULL_HANDLE; }
+    if (s->ssr_blur_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->ssr_blur_mem, NULL); s->ssr_blur_mem = VK_NULL_HANDLE; }
+
+    if (s->ssr_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->ssr_fb, NULL); s->ssr_fb = VK_NULL_HANDLE; }
+    if (s->ssr_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->ssr_view, NULL); s->ssr_view = VK_NULL_HANDLE; }
+    if (s->ssr_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->ssr_image, NULL); s->ssr_image = VK_NULL_HANDLE; }
+    if (s->ssr_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->ssr_mem, NULL); s->ssr_mem = VK_NULL_HANDLE; }
+
     if (s->gtao_blur_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->gtao_blur_fb, NULL); s->gtao_blur_fb = VK_NULL_HANDLE; }
     if (s->gtao_blur_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->gtao_blur_view, NULL); s->gtao_blur_view = VK_NULL_HANDLE; }
     if (s->gtao_blur_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->gtao_blur_image, NULL); s->gtao_blur_image = VK_NULL_HANDLE; }
@@ -1941,6 +2485,9 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (s->hdr_depth_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->hdr_depth_view, NULL); s->hdr_depth_view = VK_NULL_HANDLE; }
     if (s->hdr_depth_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->hdr_depth_image, NULL); s->hdr_depth_image = VK_NULL_HANDLE; }
     if (s->hdr_depth_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->hdr_depth_mem, NULL); s->hdr_depth_mem = VK_NULL_HANDLE; }
+    if (s->gbuf_nr_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->gbuf_nr_view, NULL); s->gbuf_nr_view = VK_NULL_HANDLE; }
+    if (s->gbuf_nr_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->gbuf_nr_image, NULL); s->gbuf_nr_image = VK_NULL_HANDLE; }
+    if (s->gbuf_nr_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->gbuf_nr_mem, NULL); s->gbuf_nr_mem = VK_NULL_HANDLE; }
     if (s->hdr_color_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->hdr_color_view, NULL); s->hdr_color_view = VK_NULL_HANDLE; }
     if (s->hdr_color_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->hdr_color_image, NULL); s->hdr_color_image = VK_NULL_HANDLE; }
     if (s->hdr_color_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->hdr_color_mem, NULL); s->hdr_color_mem = VK_NULL_HANDLE; }
@@ -1955,12 +2502,17 @@ bool scene3d_vk_on_swapchain(
     s->extent = extent;
     if (!s3d_ensure_swapchain_pipeline(s, color_format)) return false;
 
-    // Pass 4: Full-res HDR Color + D32 Depth
+    // Pass 4: Full-res HDR Color + MRT #1 Normal/Roughness/Refl GBuffer + D32 Depth
     if (!s3d_create_image_2d(s, extent.width, extent.height, 1u, 1u, 0u, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->hdr_color_image, &s->hdr_color_mem) ||
         !s3d_create_view(s, s->hdr_color_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->hdr_color_view) ||
+        !s3d_create_image_2d(s, extent.width, extent.height, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->gbuf_nr_image, &s->gbuf_nr_mem) ||
+        !s3d_create_view(s, s->gbuf_nr_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->gbuf_nr_view) ||
         !s3d_create_image_2d(s, extent.width, extent.height, 1u, 1u, 0u, s->depth_format,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->hdr_depth_image, &s->hdr_depth_mem) ||
@@ -1969,10 +2521,10 @@ bool scene3d_vk_on_swapchain(
         scene3d_vk_destroy_swapchain(s); return false;
     }
     {
-        const VkImageView atts[2] = { s->hdr_color_view, s->hdr_depth_view };
+        const VkImageView atts[3] = { s->hdr_color_view, s->gbuf_nr_view, s->hdr_depth_view };
         const VkFramebufferCreateInfo fbci = {
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = s->hdr_pass, .attachmentCount = 2u, .pAttachments = atts,
+            .renderPass = s->hdr_pass, .attachmentCount = 3u, .pAttachments = atts,
             .width = extent.width, .height = extent.height, .layers = 1u,
         };
         if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->hdr_fb) != VK_SUCCESS) {
@@ -1980,7 +2532,7 @@ bool scene3d_vk_on_swapchain(
         }
     }
 
-    // Pass 5: Half-res GTAO raw + bilateral blur
+    // Pass 5 & 5B: Half-res GTAO + SSR + SSGI + Bilateral Denoise
     uint32_t ao_w = extent.width > 1u ? extent.width / 2u : 1u;
     uint32_t ao_h = extent.height > 1u ? extent.height / 2u : 1u;
     s->ao_extent = (VkExtent2D){ ao_w, ao_h };
@@ -1993,23 +2545,49 @@ bool scene3d_vk_on_swapchain(
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->gtao_blur_image, &s->gtao_blur_mem) ||
         !s3d_create_view(s, s->gtao_blur_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
-            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->gtao_blur_view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->gtao_blur_view) ||
+        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->ssr_image, &s->ssr_mem) ||
+        !s3d_create_view(s, s->ssr_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssr_view) ||
+        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->ssr_blur_image, &s->ssr_blur_mem) ||
+        !s3d_create_view(s, s->ssr_blur_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssr_blur_view) ||
+        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->ssgi_image, &s->ssgi_mem) ||
+        !s3d_create_view(s, s->ssgi_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssgi_view) ||
+        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->ssgi_blur_image, &s->ssgi_blur_mem) ||
+        !s3d_create_view(s, s->ssgi_blur_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssgi_blur_view)) {
         scene3d_vk_destroy_swapchain(s); return false;
     }
     {
-        const VkFramebufferCreateInfo rfbci = {
-            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = s->post_write_pass, .attachmentCount = 1u, .pAttachments = &s->gtao_raw_view,
-            .width = ao_w, .height = ao_h, .layers = 1u,
+        const VkImageView views[6] = {
+            s->gtao_raw_view, s->gtao_blur_view,
+            s->ssr_view, s->ssr_blur_view,
+            s->ssgi_view, s->ssgi_blur_view,
         };
-        const VkFramebufferCreateInfo bfbci = {
-            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = s->post_write_pass, .attachmentCount = 1u, .pAttachments = &s->gtao_blur_view,
-            .width = ao_w, .height = ao_h, .layers = 1u,
+        VkFramebuffer *fbs[6] = {
+            &s->gtao_raw_fb, &s->gtao_blur_fb,
+            &s->ssr_fb, &s->ssr_blur_fb,
+            &s->ssgi_fb, &s->ssgi_blur_fb,
         };
-        if (s->vk.CreateFramebuffer(s->device, &rfbci, NULL, &s->gtao_raw_fb) != VK_SUCCESS ||
-            s->vk.CreateFramebuffer(s->device, &bfbci, NULL, &s->gtao_blur_fb) != VK_SUCCESS) {
-            scene3d_vk_destroy_swapchain(s); return false;
+        for (uint32_t k = 0u; k < 6u; k++) {
+            const VkFramebufferCreateInfo fbci = {
+                .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                .renderPass = s->post_write_pass, .attachmentCount = 1u, .pAttachments = &views[k],
+                .width = ao_w, .height = ao_h, .layers = 1u,
+            };
+            if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, fbs[k]) != VK_SUCCESS) {
+                scene3d_vk_destroy_swapchain(s); return false;
+            }
         }
     }
 
@@ -2055,14 +2633,29 @@ bool scene3d_vk_on_swapchain(
     const VkDescriptorImageInfo depth_info = {
         s->shadow_sampler, s->hdr_depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
     };
+    const VkDescriptorImageInfo gbuf_nr_info = {
+        s->shadow_sampler, s->gbuf_nr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
     const VkDescriptorImageInfo gtao_raw_info = {
         s->shadow_sampler, s->gtao_raw_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo ssr_raw_info = {
+        s->shadow_sampler, s->ssr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo ssgi_raw_info = {
+        s->shadow_sampler, s->ssgi_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
     const VkDescriptorImageInfo hdr_info = {
         s->linear_clamp_sampler, s->hdr_color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
     const VkDescriptorImageInfo gtao_blur_info = {
         s->linear_clamp_sampler, s->gtao_blur_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo ssr_blur_info = {
+        s->linear_clamp_sampler, s->ssr_blur_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo ssgi_blur_info = {
+        s->linear_clamp_sampler, s->ssgi_blur_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
     VkDescriptorImageInfo bloom_infos[BLOOM_MIPS];
     for (uint32_t m = 0u; m < BLOOM_MIPS; m++) {
@@ -2072,12 +2665,67 @@ bool scene3d_vk_on_swapchain(
     }
 
     for (uint32_t i = 0u; i < SCENE3D_FRAMES; i++) {
-        const VkWriteDescriptorSet wrs[5] = {
+        const VkWriteDescriptorSet wrs[18] = {
+            // Pass 5: gtao_sets[i]
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->gtao_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
             },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->gtao_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            // Pass 5B: ssr_ssgi_sets[i] (depth, gbuf_nr, hdr)
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &hdr_info,
+            },
+            // Pass 5B: ssr_blur_sets[i] (ssr_raw, depth, gbuf_nr)
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_blur_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssr_raw_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_blur_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssr_blur_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            // Pass 5B: ssgi_blur_sets[i] (ssgi_raw, depth, gbuf_nr)
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssgi_raw_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            // Pass 7: tonemap_sets[i] (hdr, gtao, bloom, depth, gbuf_nr, ssr_blur, ssgi_blur)
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->tonemap_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
@@ -2098,8 +2746,23 @@ bool scene3d_vk_on_swapchain(
                 .dstSet = s->tonemap_sets[i], .dstBinding = 4u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
             },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->tonemap_sets[i], .dstBinding = 5u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->tonemap_sets[i], .dstBinding = 6u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssr_blur_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->tonemap_sets[i], .dstBinding = 7u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssgi_blur_info,
+            },
         };
-        s->vk.UpdateDescriptorSets(s->device, 5u, wrs, 0u, NULL);
+        s->vk.UpdateDescriptorSets(s->device, 18u, wrs, 0u, NULL);
     }
 
     {
@@ -2137,9 +2800,10 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     scene3d_vk_destroy_swapchain(s);
 
     for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) s3d_free_gpu_mesh(s, &s->custom_meshes[m]);
-    for (uint32_t t = 0u; t < SCENE3D_MAX_TEXTURES; t++) s3d_free_gpu_tex(s, &s->textures[t]);
+    for (uint32_t t = 0u; t < PBR_SLOT_BASE; t++) s3d_free_gpu_tex(s, &s->textures[t]);
 
     for (uint32_t i = 0u; i < SCENE3D_FRAMES; i++) {
+        s3d_free_pbr_stage_frame(s, i);
         if (s->cube_inst_mem[i] != VK_NULL_HANDLE) {
             if (s->cube_inst_mapped[i]) s->vk.UnmapMemory(s->device, s->cube_inst_mem[i]);
             s->vk.FreeMemory(s->device, s->cube_inst_mem[i], NULL);
@@ -2169,6 +2833,14 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->builtin_vb_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->builtin_vb_mem, NULL);
     if (s->builtin_vb != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->builtin_vb, NULL);
 
+    // Persistent 512x512x8 PBR 2D Texture Arrays
+    if (s->pbr_ormh_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->pbr_ormh_view, NULL);
+    if (s->pbr_ormh_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->pbr_ormh_image, NULL);
+    if (s->pbr_ormh_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->pbr_ormh_mem, NULL);
+    if (s->pbr_albedo_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->pbr_albedo_view, NULL);
+    if (s->pbr_albedo_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->pbr_albedo_image, NULL);
+    if (s->pbr_albedo_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->pbr_albedo_mem, NULL);
+
     // Pass 3 cubemap resources
     for (uint32_t f = 0u; f < 6u; f++) {
         if (s->cube_capture_fb[f] != VK_NULL_HANDLE) s->vk.DestroyFramebuffer(s->device, s->cube_capture_fb[f], NULL);
@@ -2182,6 +2854,9 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->cube_depth_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->cube_depth_view, NULL);
     if (s->cube_depth_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->cube_depth_image, NULL);
     if (s->cube_depth_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->cube_depth_mem, NULL);
+    if (s->cube_nr_dummy_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->cube_nr_dummy_view, NULL);
+    if (s->cube_nr_dummy_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->cube_nr_dummy_image, NULL);
+    if (s->cube_nr_dummy_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->cube_nr_dummy_mem, NULL);
     if (s->dummy_cube_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->dummy_cube_view, NULL);
     if (s->dummy_cube_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->dummy_cube_image, NULL);
     if (s->dummy_cube_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->dummy_cube_mem, NULL);
@@ -2206,6 +2881,10 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->tonemap_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->tonemap_pipeline, NULL);
     if (s->bloom_up_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->bloom_up_pipeline, NULL);
     if (s->bloom_down_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->bloom_down_pipeline, NULL);
+    if (s->ssgi_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssgi_blur_pipeline, NULL);
+    if (s->ssgi_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssgi_pipeline, NULL);
+    if (s->ssr_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_blur_pipeline, NULL);
+    if (s->ssr_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_pipeline, NULL);
     if (s->gtao_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_blur_pipeline, NULL);
     if (s->gtao_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_pipeline, NULL);
     if (s->prefilter_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->prefilter_pipeline, NULL);
@@ -2228,6 +2907,7 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     // Pipeline layouts
     if (s->tonemap_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->tonemap_layout, NULL);
     if (s->post_single_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->post_single_layout, NULL);
+    if (s->post3_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->post3_layout, NULL);
     if (s->gtao_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->gtao_layout, NULL);
     if (s->prefilter_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->prefilter_layout, NULL);
     if (s->pipeline_layout != VK_NULL_HANDLE) s->vk.DestroyPipelineLayout(s->device, s->pipeline_layout, NULL);
@@ -2236,12 +2916,14 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     // Descriptor pool & layouts
     if (s->desc_pool != VK_NULL_HANDLE) s->vk.DestroyDescriptorPool(s->device, s->desc_pool, NULL);
     if (s->tonemap_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->tonemap_set_layout, NULL);
+    if (s->post3_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->post3_set_layout, NULL);
     if (s->gtao_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->gtao_set_layout, NULL);
     if (s->single_tex_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->single_tex_set_layout, NULL);
     if (s->tex_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->tex_set_layout, NULL);
     if (s->frame_set_layout != VK_NULL_HANDLE) s->vk.DestroyDescriptorSetLayout(s->device, s->frame_set_layout, NULL);
 
     // Samplers
+    if (s->pbr_sampler != VK_NULL_HANDLE) s->vk.DestroySampler(s->device, s->pbr_sampler, NULL);
     if (s->shadow_sampler != VK_NULL_HANDLE) s->vk.DestroySampler(s->device, s->shadow_sampler, NULL);
     if (s->cube_sampler != VK_NULL_HANDLE) s->vk.DestroySampler(s->device, s->cube_sampler, NULL);
     if (s->linear_clamp_sampler != VK_NULL_HANDLE) s->vk.DestroySampler(s->device, s->linear_clamp_sampler, NULL);
@@ -2355,9 +3037,15 @@ static uint64_t s3d_env_cube_hash(
     }
     h = s3d_fnv_bytes(h, &shadow_hash, sizeof(shadow_hash));
     h = s3d_fnv_bytes(h, &pt_hash, sizeof(pt_hash));
-    for (uint32_t t = 0u; t < SCENE3D_MAX_TEXTURES; t++) {
+    for (uint32_t t = 0u; t < PBR_SLOT_BASE; t++) {
         if (s->textures[t].generation != 0u) {
             h = s3d_fnv_bytes(h, &s->textures[t].generation, sizeof(uint64_t));
+        }
+    }
+    for (uint32_t idx = 0u; idx < (PBR_SLOT_END - PBR_SLOT_BASE); idx++) {
+        if (s->pbr_gen[idx] != 0u) {
+            h = s3d_fnv_bytes(h, &idx, sizeof(idx));
+            h = s3d_fnv_bytes(h, &s->pbr_gen[idx], sizeof(uint64_t));
         }
     }
     for (uint32_t i = 0u; i < count; i++) {
@@ -2471,7 +3159,7 @@ static bool s3d_instance_visible(const S3DFrustum *f, const Scene3DInstance *ins
 
 static void s3d_fill_common_ubo(
     FrameUbo *ubo, const float view_proj[16], const float light_vp[16],
-    const float eye[3], uint32_t flags, VkExtent2D extent) {
+    const float eye[3], uint32_t flags, VkExtent2D extent, uint32_t pbr_layer_mask) {
     memset(ubo, 0, sizeof(*ubo));
     memcpy(ubo->view_proj, view_proj, sizeof(ubo->view_proj));
     (void)s3d_invert_mat4(view_proj, ubo->inv_view_proj);
@@ -2493,10 +3181,12 @@ static void s3d_fill_common_ubo(
     memcpy(ubo->atmo_sky_horiz_exp, g_atmo.sky_horizon_exp, sizeof(float) * 4u);
     memcpy(ubo->atmo_gnd_amb_bloom, g_atmo.ground_ambient_bloom, sizeof(float) * 4u);
     memcpy(ubo->atmo_sky_params, g_atmo.sky_params, sizeof(float) * 4u);
-    ubo->screen_params[0] = (float)extent.width;
-    ubo->screen_params[1] = (float)extent.height;
-    ubo->screen_params[2] = 1.0f / (float)(extent.width > 0u ? extent.width : 1u);
-    ubo->screen_params[3] = 1.0f / (float)(extent.height > 0u ? extent.height : 1u);
+    float wf = (float)(extent.width > 0u ? extent.width : 1u);
+    float hf = (float)(extent.height > 0u ? extent.height : 1u);
+    ubo->screen_params[0] = 1.0f / wf;
+    ubo->screen_params[1] = 1.0f / hf;
+    ubo->screen_params[2] = wf / hf;
+    memcpy(&ubo->screen_params[3], &pbr_layer_mask, sizeof(uint32_t));
 }
 
 static void s3d_draw_opaque_and_alpha(
@@ -2514,11 +3204,11 @@ static void s3d_draw_opaque_and_alpha(
             uint32_t k = 0u;
             while (k < opaque_counts[m]) {
                 uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                if (tex >= SCENE3D_MAX_TEXTURES || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
+                if (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
                 uint32_t run = 1u;
                 while (k + run < opaque_counts[m]) {
                     uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                    if (nt >= SCENE3D_MAX_TEXTURES || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
+                    if (nt >= PBR_SLOT_BASE || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
                     if (nt != tex) break;
                     run++;
                 }
@@ -2539,12 +3229,12 @@ static void s3d_draw_opaque_and_alpha(
         while (i < alpha_count) {
             uint32_t m = dst[opaque_total_offset + i].shape & 0xFFu;
             uint32_t tex = (dst[opaque_total_offset + i].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-            if (tex >= SCENE3D_MAX_TEXTURES || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
+            if (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
             uint32_t run = 1u;
             while (i + run < alpha_count) {
                 uint32_t nm = dst[opaque_total_offset + i + run].shape & 0xFFu;
                 uint32_t nt = (dst[opaque_total_offset + i + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
-                if (nt >= SCENE3D_MAX_TEXTURES || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
+                if (nt >= PBR_SLOT_BASE || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
                 if (nm != m || nt != tex) break;
                 run++;
             }
@@ -2618,7 +3308,7 @@ void scene3d_vk_record(
     uint32_t fi = frame_idx % SCENE3D_FRAMES;
 
     s3d_init_fixed_layouts_once(s, cmd);
-    s3d_sync_resources(s, cmd);
+    s3d_sync_resources(s, cmd, fi);
 
     S3DFrustum frustum;
     s3d_extract_frustum(g_cam.view_proj, &frustum);
@@ -2886,21 +3576,22 @@ void scene3d_vk_record(
             const VkExtent2D cube_ext = { ENV_CUBE_DIM, ENV_CUBE_DIM };
             const VkViewport cvp = { 0.0f, 0.0f, (float)ENV_CUBE_DIM, (float)ENV_CUBE_DIM, 0.0f, 1.0f };
             const VkRect2D csc = { .extent = cube_ext };
-            const VkClearValue cclears[2] = {
+            const VkClearValue cclears[3] = {
                 { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+                { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 0.0f } } },
                 { .depthStencil = { 1.0f, 0u } },
             };
 
             for (uint32_t face = 0u; face < 6u; face++) {
                 float fvp[16];
                 s3d_build_env_cube_vp(k_probe, face, 0.2f, 140.0f, fvp);
-                s3d_fill_common_ubo(s->cube_ubo_mapped[fi][face], fvp, light_vp, k_probe, cube_flags, cube_ext);
+                s3d_fill_common_ubo(s->cube_ubo_mapped[fi][face], fvp, light_vp, k_probe, cube_flags, cube_ext, s->pbr_layer_mask);
 
                 const VkRenderPassBeginInfo crp = {
                     .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                     .renderPass = s->cube_capture_pass, .framebuffer = s->cube_capture_fb[face],
                     .renderArea = { .extent = cube_ext },
-                    .clearValueCount = 2u, .pClearValues = cclears,
+                    .clearValueCount = 3u, .pClearValues = cclears,
                 };
                 s->vk.CmdBeginRenderPass(cmd, &crp, VK_SUBPASS_CONTENTS_INLINE);
                 s->vk.CmdSetViewport(cmd, 0u, 1u, &cvp);
@@ -2949,28 +3640,29 @@ void scene3d_vk_record(
         }
     }
 
-    // Update Main Frame UBO (shared by Pass 4, Pass 5 GTAO, and Pass 7 Tonemap)
+    // Update Main Frame UBO (shared by Pass 4, Pass 5 GTAO, Pass 5B SSR/SSGI, and Pass 7 Tonemap)
     uint32_t main_flags = (rot_bits & 3u)
         | (s->encoded ? 4u : 0u)
         | (want_shadows ? 8u : 0u)
         | (shadow_is_moon ? 16u : 0u)
         | ((draw_sky && s->env_cube_valid) ? 64u : 0u)
         | (pt_shadows_ready ? 128u : 0u);
-    s3d_fill_common_ubo(s->ubo_mapped[fi], g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent);
+    s3d_fill_common_ubo(s->ubo_mapped[fi], g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent, s->pbr_layer_mask);
 
     // =========================================================================
-    // PASS 4: Full-Res Main HDR Scene Pass (R16G16B16A16_SFLOAT + D32_SFLOAT)
+    // PASS 4: Full-Res Main HDR + MRT #1 Normal/Roughness/Refl GBuffer + D32F
     // =========================================================================
     {
-        const VkClearValue clears[2] = {
+        const VkClearValue clears[3] = {
             { .color = { .float32 = { g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f } } },
+            { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 0.0f } } },
             { .depthStencil = { 1.0f, 0u } },
         };
         const VkRenderPassBeginInfo rpbi = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = s->hdr_pass, .framebuffer = s->hdr_fb,
             .renderArea = { .extent = s->extent },
-            .clearValueCount = 2u, .pClearValues = clears,
+            .clearValueCount = 3u, .pClearValues = clears,
         };
         s->vk.CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -3037,6 +3729,69 @@ void scene3d_vk_record(
             0u, sizeof(blur_pc), blur_pc);
         s3d_draw_fullscreen_tri(s, cmd);
         s->vk.CmdEndRenderPass(cmd);
+
+        // =====================================================================
+        // PASS 5B: Half-Res SSR + SSGI + Cross-Bilateral Spatial Denoise
+        // =====================================================================
+        // 5B-1. Raw Screen-Space Reflections (24-step raymarch + 4-step binary refine)
+        const VkRenderPassBeginInfo ssrrp = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = s->post_write_pass, .framebuffer = s->ssr_fb,
+            .renderArea = { .extent = s->ao_extent },
+        };
+        s->vk.CmdBeginRenderPass(cmd, &ssrrp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_pipeline);
+        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+            0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+        s3d_draw_fullscreen_tri(s, cmd);
+        s->vk.CmdEndRenderPass(cmd);
+
+        // 5B-2. 3x3 Roughness/Depth/Normal Bilateral SSR Denoise
+        const VkRenderPassBeginInfo ssrbrp = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = s->post_write_pass, .framebuffer = s->ssr_blur_fb,
+            .renderArea = { .extent = s->ao_extent },
+        };
+        s->vk.CmdBeginRenderPass(cmd, &ssrbrp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_blur_pipeline);
+        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+            0u, 1u, &s->ssr_blur_sets[fi], 0u, NULL);
+        s3d_draw_fullscreen_tri(s, cmd);
+        s->vk.CmdEndRenderPass(cmd);
+
+        // 5B-3. Raw Screen-Space Global Illumination (6 cosine rays x 8 steps)
+        const VkRenderPassBeginInfo ssgirp = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = s->post_write_pass, .framebuffer = s->ssgi_fb,
+            .renderArea = { .extent = s->ao_extent },
+        };
+        s->vk.CmdBeginRenderPass(cmd, &ssgirp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_pipeline);
+        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+            0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+        s3d_draw_fullscreen_tri(s, cmd);
+        s->vk.CmdEndRenderPass(cmd);
+
+        // 5B-4. 5x5 Cross-Bilateral Depth+Normal SSGI Denoise
+        const VkRenderPassBeginInfo ssgibrp = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = s->post_write_pass, .framebuffer = s->ssgi_blur_fb,
+            .renderArea = { .extent = s->ao_extent },
+        };
+        s->vk.CmdBeginRenderPass(cmd, &ssgibrp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+        s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_blur_pipeline);
+        s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+            0u, 1u, &s->ssgi_blur_sets[fi], 0u, NULL);
+        s3d_draw_fullscreen_tri(s, cmd);
+        s->vk.CmdEndRenderPass(cmd);
     }
 
     // =========================================================================
@@ -3064,7 +3819,7 @@ void scene3d_vk_record(
                 1.0f / (float)src_ext.width,
                 1.0f / (float)src_ext.height,
                 (float)m,
-                2.05f,
+                2.45f,
             };
             s->vk.CmdPushConstants(cmd, s->post_single_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                 0u, sizeof(dpc), dpc);

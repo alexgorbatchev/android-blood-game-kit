@@ -4,7 +4,7 @@ precision highp float;
 layout(set = 0, binding = 0) uniform sampler2D u_src;
 
 layout(push_constant) uniform BloomDownPc {
-    vec4 params; // xy = src texel size, z = mip_level (0 = prefilter), w = threshold (2.05)
+    vec4 params; // xy = src texel size, z = mip_level (0 = prefilter), w = threshold (2.45)
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -14,11 +14,11 @@ float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// Exact parity with Metal bloom_soft_threshold (threshold = 2.05, fixed knee = 0.45, clamp <= 40.0)
+// Exact parity with Metal bloom_soft_threshold (threshold = 2.45, fixed knee = 0.42, clamp <= 40.0)
 vec3 prefilter(vec3 c, float threshold) {
     c = clamp(c, vec3(0.0), vec3(40.0));
     float br = max(c.r, max(c.g, c.b));
-    const float knee = 0.45;
+    const float knee = 0.42;
     float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / max(4.0 * knee, 1e-5);
     float contrib = max(soft, br - threshold) / max(br, 1e-5);
@@ -33,7 +33,7 @@ vec3 sample_tap(vec2 uv, bool do_pre, float thresh) {
 void main() {
     vec2 t = pc.params.xy;
     bool do_pre = pc.params.z < 0.5;
-    float thresh = (pc.params.w > 0.0) ? pc.params.w : 2.05;
+    float thresh = (pc.params.w > 0.0) ? pc.params.w : 2.45;
 
     // 13-tap Jimenez Dual-Kawase downsample pattern
     vec3 a = sample_tap(v_uv + vec2(-2.0, -2.0) * t, do_pre, thresh);

@@ -24,12 +24,17 @@ layout(location = 0) in vec2 v_ndc;
 layout(location = 1) flat in uint v_flags;
 
 layout(location = 0) out vec4 out_color;
+layout(location = 1) out vec4 out_nr;
 
 const float PI = 3.14159265359;
 
 vec3 safe_normalize(vec3 v, vec3 fb) {
     float l = length(v);
     return (l > 1e-5) ? (v / l) : fb;
+}
+
+float ign_noise(vec2 xy) {
+    return fract(52.9829189 * fract(dot(xy, vec2(0.06711056, 0.00583715))));
 }
 
 float hash21(vec2 p) {
@@ -104,43 +109,6 @@ float fbm4(vec2 p) {
     return v;
 }
 
-float fbm5_2d(vec2 p) {
-    float v = 0.0;
-    float amp = 0.5;
-    const mat2 rot = mat2(vec2(0.80, -0.60), vec2(0.60, 0.80));
-    for (int i = 0; i < 5; i++) {
-        v += amp * vnoise2(p);
-        p = rot * p * 2.04 + vec2(17.1, 31.7);
-        amp *= 0.5;
-    }
-    return v;
-}
-
-float fbm6_2d(vec2 p) {
-    float v = 0.0;
-    float amp = 0.5;
-    const mat2 rot = mat2(vec2(0.80, -0.60), vec2(0.60, 0.80));
-    for (int i = 0; i < 6; i++) {
-        v += amp * vnoise2(p);
-        p = rot * p * 2.03 + vec2(17.1, 31.7);
-        amp *= 0.5;
-    }
-    return v;
-}
-
-float ridged_fbm6_2d(vec2 p) {
-    float v = 0.0;
-    float amp = 0.5;
-    const mat2 rot = mat2(vec2(0.80, -0.60), vec2(0.60, 0.80));
-    for (int i = 0; i < 6; i++) {
-        float n = 1.0 - abs(vnoise2(p) * 2.0 - 1.0);
-        v += amp * (n * sqrt(max(n, 0.0)));
-        p = rot * p * 2.05 + vec2(13.3, 27.9);
-        amp *= 0.5;
-    }
-    return v;
-}
-
 float fbm3_3d(vec3 p) {
     float v = 0.0;
     float amp = 0.5;
@@ -168,18 +136,25 @@ float worley2(vec2 p) {
     return sqrt(md);
 }
 
-// 6-octave ridged/eroded cumulus FBM (exact Metal v8 parity)
-float eval_cloud_density(vec2 p, float cov, float time) {
-    vec2 drift = vec2(time * 0.014, time * 0.005);
-    vec2 q = p * 2.2 + drift;
-    float base_fbm = fbm6_2d(q * 0.72);
-    float billow = ridged_fbm6_2d(q * 1.15 + vec2(base_fbm * 0.45, -base_fbm * 0.35));
-    float shape = base_fbm * 0.58 + billow * 0.42;
-    float fbm_detail = fbm6_2d(q * 2.85 - drift * 1.7 + vec2(base_fbm * 0.50, billow * 0.40));
-    float thresh = mix(0.68, 0.32, cov);
-    float base_d = clamp((shape - thresh) / max(1.0 - thresh, 0.16), 0.0, 1.0);
-    float eroded = base_d - (1.0 - fbm_detail) * 0.32 * (1.0 - base_d * 0.45);
-    return smoothstep(0.02, 0.24, eroded);
+float worley3(vec3 p) {
+    vec3 n = floor(p);
+    vec3 f = fract(p);
+    float md = 8.0;
+    for (int k = -1; k <= 1; k++) {
+        for (int j = -1; j <= 1; j++) {
+            for (int i = -1; i <= 1; i++) {
+                vec3 g = vec3(float(i), float(j), float(k));
+                vec3 o = hash33(n + g);
+                vec3 r = g + o - f;
+                md = min(md, dot(r, r));
+            }
+        }
+    }
+    return clamp(sqrt(md), 0.0, 1.0);
+}
+
+float remap01(float v, float lo, float hi) {
+    return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
 }
 
 float hg_phase(float cos_theta, float g) {
@@ -188,22 +163,67 @@ float hg_phase(float cos_theta, float g) {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-// 3 non-collinear rotated multi-octave FBM + cellular ocean wave cascades (exact Metal v8 parity)
-float eval_ocean_wave_h(vec2 p, float t, float detail_fade) {
-    const mat2 r0 = mat2(vec2( 0.9205,  0.3907), vec2(-0.3907,  0.9205)); // +23 deg
-    const mat2 r1 = mat2(vec2( 0.3256,  0.9455), vec2(-0.9455,  0.3256)); // +71 deg
-    const mat2 r2 = mat2(vec2( 0.6561, -0.7547), vec2( 0.7547,  0.6561)); // -49 deg
+// Analytical ray-sphere intersection from origin (0, r0, 0) upward along V.y to shell radius R
+float ray_sphere_dist(float r0, float Vy, float R) {
+    float b = r0 * Vy;
+    float c = r0 * r0 - R * R;
+    float disc = max(b * b - c, 0.0);
+    return max(-b + sqrt(disc), 0.0);
+}
 
-    vec2 p0 = (r0 * p) * vec2(0.85, 1.35) + vec2(t * 0.14, -t * 0.09);
-    vec2 p1 = (r1 * p) * vec2(1.45, 2.25) + vec2(-t * 0.19, t * 0.16);
-    vec2 p2 = (r2 * p) * vec2(2.65, 3.85) + vec2(t * 0.27, t * 0.21);
+// True 3D Volumetric Cumulus Density Field (exact Metal v12 parity, cancellation-free local coords)
+float eval_cloud_3d(vec3 rel_pos, float h_norm, float cov, float time, bool high_detail) {
+    float h_prof = smoothstep(0.0, 0.16, h_norm) * (1.0 - smoothstep(0.52, 1.0, h_norm));
+    if (h_prof <= 0.002) return 0.0;
+
+    vec3 wind = vec3(time * 42.0, 0.0, time * 16.0);
+    vec2 wp_xz = (rel_pos.xz + wind.xz) * 0.000145;
+    float w_base = fbm4(wp_xz);
+    float w_ridge = 1.0 - abs(vnoise2(wp_xz * 2.15 + vec2(7.3, -4.1)) * 2.0 - 1.0);
+    float weather = w_base * 0.68 + w_ridge * 0.32;
+
+    vec3 p3 = (rel_pos + wind) * vec3(0.00038, 0.00052, 0.00038);
+    float base_n = fbm3_3d(p3);
+    float thresh = mix(0.64, 0.32, cov);
+    float base_shape = clamp((weather * 0.56 + base_n * 0.44 - thresh) / max(1.0 - thresh, 0.18), 0.0, 1.0);
+    base_shape *= h_prof;
+    if (base_shape <= 0.01) return 0.0;
+
+    if (!high_detail) {
+        return clamp(base_shape * 1.45, 0.0, 1.0);
+    }
+
+    // 1-octave 3D Worley billow carve for crisp cauliflower cumulus edges (3x faster mobile raymarch)
+    vec3 q = p3 * 3.45 + vec3(base_n * 0.40);
+    float w0 = 1.0 - worley3(q);
+    float d = remap01(base_shape, 0.34 * (1.0 - w0) * (1.0 - base_shape * 0.25), 0.76);
+    float wisps = vnoise3(p3 * 10.5 + vec3(w0 * 0.75));
+    d = clamp((d - (1.0 - wisps) * 0.10 * (1.0 - d)) * 1.45, 0.0, 1.0);
+    return d * d * (3.0 - 2.0 * d);
+}
+
+// 4 non-collinear rotated anisotropic ocean swell + capillary wave cascades (exact Metal v5 parity)
+float eval_ocean_wave_h(vec2 p, float t, float detail_fade) {
+    const mat2 r0 = mat2(vec2( 0.9205,  0.3907), vec2(-0.3907,  0.9205)); // +23 deg (primary swell)
+    const mat2 r1 = mat2(vec2( 0.3256,  0.9455), vec2(-0.9455,  0.3256)); // +71 deg (cross swell)
+    const mat2 r2 = mat2(vec2( 0.6561, -0.7547), vec2( 0.7547,  0.6561)); // -49 deg (wind chop)
+    const mat2 r3 = mat2(vec2(-0.4695,  0.8829), vec2(-0.8829, -0.4695)); // +118 deg (capillary ripples)
+
+    vec2 p0 = (r0 * p) * vec2(0.85, 1.38) + vec2(t * 0.14, -t * 0.09);
+    vec2 p1 = (r1 * p) * vec2(1.48, 2.30) + vec2(-t * 0.19, t * 0.16);
+    vec2 p2 = (r2 * p) * vec2(2.75, 4.10) + vec2(t * 0.27, t * 0.21);
+    vec2 p3 = (r3 * p) * vec2(5.60, 8.40) + vec2(-t * 0.44, t * 0.36);
 
     float c0 = fbm4(p0);
     float c1_cell = 1.0 - worley2(p1 * 0.92 + vec2(c0 * 0.45, -c0 * 0.35));
     float c1 = c1_cell * 0.55 + fbm3_2d(p1 * 1.15) * 0.45;
     float c2 = fbm3_2d(p2 + vec2(c1 * 0.35, -c0 * 0.30));
+    float c3 = vnoise2(p3) * 0.62 + vnoise2(p3 * 1.92 + vec2(11.3, -7.7)) * 0.38;
 
-    return c0 * 0.56 + c1 * 0.30 * mix(0.35, 1.0, detail_fade) + c2 * 0.14 * detail_fade;
+    return c0 * 0.50
+         + c1 * 0.27 * mix(0.35, 1.0, detail_fade)
+         + c2 * 0.14 * detail_fade
+         + c3 * 0.09 * mix(0.25, 1.0, detail_fade);
 }
 
 float D_GGX(float ndh, float rough) {
@@ -217,7 +237,7 @@ vec3 eval_stars(vec3 V, float star_vis, float time) {
     if (star_vis <= 0.005 || V.y <= 0.01) return vec3(0.0);
     vec3 acc = vec3(0.0);
 
-    // Subtle tilted Milky Way band (photographic night sky exposure — exact Metal v8 parity)
+    // Subtle tilted Milky Way band (photographic night sky exposure)
     vec3 mw_axis = normalize(vec3(0.42, 0.62, -0.66));
     float mw_lat = abs(dot(V, mw_axis));
     float mw_band = exp(-mw_lat * mw_lat * 14.0);
@@ -281,7 +301,7 @@ vec3 eval_stars(vec3 V, float star_vis, float time) {
     return acc * (star_vis * horiz_mask);
 }
 
-// Seamless localized lantern air-scattering halos against night sky (exact parity with scene3d.frag & Metal)
+// Seamless localized lantern air-scattering halos against night sky
 vec3 eval_point_air_scatter(vec3 eye, vec3 view_dir, float max_dist, float sun_int) {
     float night_boost = mix(0.14, 1.0, 1.0 - smoothstep(0.12, 1.3, sun_int));
     vec3 acc = vec3(0.0);
@@ -333,6 +353,7 @@ void main() {
 
     // 1. Physical Rayleigh + harmonized Golden Hour deep twilight indigo zenith & dark photographic Midnight sky
     uint pc_flags = floatBitsToUint(ubo.eye_and_flags.w);
+    bool is_cubemap_pass = (pc_flags & 32u) != 0u;
     float elev = max(V.y, 0.0);
     float low_sun = clamp(1.0 - max(sun_dir.y, 0.0) * 2.4, 0.0, 1.0);
     float night_mode = 1.0 - smoothstep(0.02, 0.25, sun_int);
@@ -341,25 +362,27 @@ void main() {
     vec3 horiz_base = sky_horizon * mix(vec3(1.0), vec3(0.50, 0.58, 0.86), night_moon);
     vec3 twilight_zenith = mix(
         zenith_base,
-        min(zenith_base, vec3(0.055, 0.115, 0.285)),
-        low_sun * (1.0 - night_mode) * smoothstep(0.15, 0.65, elev) * 0.65
+        vec3(0.032, 0.105, 0.340),
+        low_sun * (1.0 - night_mode) * smoothstep(0.08, 0.45, elev) * 0.85
     );
-    if ((pc_flags & 32u) != 0u) {
-        float gh_factor = low_sun * (1.0 - night_mode) * smoothstep(0.2, 0.6, sun_int);
+    // Harmonize anti-solar Golden Hour sky behind camera so the gazing orb matches the sunset naturally
+    float gh_factor = low_sun * (1.0 - night_mode) * smoothstep(0.2, 0.6, sun_int);
+    if (gh_factor > 0.01) {
         float anti_solar = clamp(-dot(V, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-        twilight_zenith = mix(twilight_zenith, horiz_base * 0.78, 0.38 * gh_factor * anti_solar);
+        vec3 anti_tint = mix(vec3(0.12, 0.15, 0.28), horiz_base * 0.88, 0.65);
+        twilight_zenith = mix(twilight_zenith, anti_tint, (is_cubemap_pass ? 0.68 : 0.22) * gh_factor * anti_solar);
     }
-    float horizon_curve = pow(1.0 - elev, mix(3.4, 4.6, low_sun));
+    float horizon_curve = pow(1.0 - elev, mix(3.4, 6.2, low_sun));
     vec3 sky = mix(twilight_zenith, horiz_base, horizon_curve);
 
-    // Directional low-sun warm Rayleigh-Mie horizon band (confined low so upper dome stays cool indigo)
+    // Directional low-sun warm Rayleigh-Mie horizon band (crisp cerulean -> peach -> golden gradient, reduced milkiness)
     vec2 v_xz = safe_normalize(vec3(V.x, 0.0, V.z), vec3(-1.0, 0.0, 0.0)).xz;
     vec2 s_xz = safe_normalize(vec3(sun_dir.x, 0.0, sun_dir.z), vec3(-1.0, 0.0, 0.0)).xz;
     float az_align = pow(max(dot(v_xz, s_xz) * 0.5 + 0.5, 0.0), 2.8);
     vec3 sky_at_horizon = horiz_base;
     if (sun_int > 0.001) {
-        float horiz_band = pow(1.0 - elev, 9.5);
-        vec3 warm_band_unit = sun_col * (low_sun * (0.20 + 0.90 * az_align) * clamp(sun_int * 0.42, 0.0, 1.15)) * 0.52;
+        float horiz_band = pow(1.0 - elev, 12.5);
+        vec3 warm_band_unit = sun_col * (low_sun * (0.16 + 0.84 * az_align) * clamp(sun_int * 0.42, 0.0, 1.15)) * 0.36;
         sky += warm_band_unit * horiz_band;
         sky_at_horizon += warm_band_unit;
     }
@@ -374,37 +397,37 @@ void main() {
     float moon_disc_mask = 0.0;
     vec3 V_horiz = vec3(v_xz.x, 0.0, v_xz.y);
 
-    // 2. Crisp ~1.1 deg HDR solar disc + tight dramatic golden Mie corona
+    // 2. Crisp 35mm HDR solar disc + tight dramatic golden Mie corona (less broad horizon milkiness)
     if (sun_int > 0.001) {
         float sdot = dot(V, sun_dir);
         float sdot_pos = max(sdot, 0.0);
         float above = smoothstep(-0.04, 0.03, V.y);
-        float mie_hg = hg_phase(sdot, 0.84) * 0.16;
-        float mie_corona = pow(sdot_pos, 320.0) * 4.5 + pow(sdot_pos, 48.0) * 0.65;
+        float mie_hg = hg_phase(sdot, 0.86) * 0.085;
+        float mie_corona = pow(sdot_pos, 320.0) * 4.5 + pow(sdot_pos, 160.0) * 0.24;
         float sun_disc = smoothstep(sun_cos - 0.00010, sun_cos + 0.00004, sdot);
         sky += sun_col * (mie_hg + mie_corona) * clamp(sun_int, 0.0, 2.5) * above;
         celestial += sun_col * (sun_disc * 20.0 * clamp(sun_int, 0.45, 2.2)) * above;
 
         float sdot_h = dot(V_horiz, sun_dir);
         float sdot_h_pos = max(sdot_h, 0.0);
-        float mie_h = hg_phase(sdot_h, 0.84) * 0.16 + pow(sdot_h_pos, 320.0) * 4.5 + pow(sdot_h_pos, 48.0) * 0.65;
+        float mie_h = hg_phase(sdot_h, 0.86) * 0.085 + pow(sdot_h_pos, 320.0) * 4.5 + pow(sdot_h_pos, 160.0) * 0.24;
         sky_at_horizon += sun_col * (mie_h * clamp(sun_int, 0.0, 2.5) * smoothstep(-0.04, 0.03, 0.0));
     }
 
-    // 3. Crisp ~0.9 deg photographic HDR full moon + tight crisp silver atmospheric aureole
+    // 3. Physically scaled 35mm photographic HDR full moon + tight crisp silver atmospheric aureole
     if (moon_int > 0.01) {
         float mdot = dot(V, moon_dir);
         float mdot_pos = max(mdot, 0.0);
         float above_m = smoothstep(-0.03, 0.03, V.y);
-        lunar_halo = (pow(mdot_pos, 260.0) * 0.22 + pow(mdot_pos, 1100.0) * 0.65 + pow(mdot_pos, 4200.0) * 1.10) * moon_int;
+        lunar_halo = (pow(mdot_pos, 900.0) * 0.16 + pow(mdot_pos, 3800.0) * 0.42) * moon_int;
         sky += moon_col * lunar_halo * above_m;
 
         float mdot_h = max(dot(V_horiz, moon_dir), 0.0);
-        float lhalo_h = (pow(mdot_h, 260.0) * 0.22 + pow(mdot_h, 1100.0) * 0.65 + pow(mdot_h, 4200.0) * 1.10) * moon_int;
+        float lhalo_h = (pow(mdot_h, 900.0) * 0.16 + pow(mdot_h, 3800.0) * 0.42) * moon_int;
         sky_at_horizon += moon_col * (lhalo_h * smoothstep(-0.03, 0.03, 0.0));
 
-        float moon_cos = 0.99988;
-        float disc = smoothstep(moon_cos - 0.000025, moon_cos + 0.000015, mdot);
+        float moon_cos = 0.999935;
+        float disc = smoothstep(moon_cos - 0.000014, moon_cos + 0.000010, mdot);
         moon_disc_mask = disc;
         if (disc > 0.001) {
             vec3 ref_up = abs(moon_dir.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -427,68 +450,95 @@ void main() {
             float tycho_spot = exp(-tycho_r * tycho_r * 140.0) * 0.18 + tycho_rays * 0.12;
             float shade = limb * mix(0.76, 1.08, smoothstep(0.32, 0.68, mare))
                         * (1.0 - crater_floor * 0.14 + crater_rim * 0.08) + tycho_spot * limb;
-            celestial += moon_col * (disc * shade * 5.4 * clamp(moon_int * 2.4, 0.65, 1.45)) * above_m;
+            celestial += moon_col * (disc * shade * 5.6 * clamp(moon_int * 2.4, 0.65, 1.45)) * above_m;
         }
     }
 
-    // 4. 6-Octave perspective ridged/eroded volumetric cumulus clouds with sculpted base depth & crisp silver linings
+    // 4. True 3D Raymarched Volumetric Cumulus Cloud Slab (spherical Earth R=6371km, slab 1800m..3800m, 20/12 steps, zero fp32 cancellation)
     float cloud_alpha = 0.0;
     vec3 cloud_col = vec3(0.0);
-    if (cloud_cov > 0.01 && V.y > 0.005) {
-        float t_cloud = 1.0 / (max(V.y, 0.0) + 0.09);
-        vec2 dome_uv = V.xz * t_cloud * 0.42;
-        float density = eval_cloud_density(dome_uv, cloud_cov, cloud_time);
-        float cirrus = smoothstep(0.62, 0.86, fbm5_2d(dome_uv * 4.2 + vec2(cloud_time * 0.022, -cloud_time * 0.008))) * 0.18 * cloud_cov;
-        float total_d = clamp(density + cirrus * (1.0 - density), 0.0, 1.0);
-        float horiz_fade = smoothstep(0.015, 0.15, V.y);
-        cloud_alpha = clamp(total_d * horiz_fade * 0.94, 0.0, 0.96);
+    if (cloud_cov > 0.01 && V.y > 0.008) {
+        const float R_earth = 6371000.0;
+        const float inv_2R  = 0.5 / R_earth;
+        const float h_base  = 1800.0;
+        const float h_top   = 3800.0;
+        const float inv_h_span = 1.0 / (h_top - h_base);
+        const float r_cam   = R_earth + 10.0;
 
-        if (cloud_alpha > 0.002) {
-            bool sun_dom = (sun_int >= moon_int);
-            vec3 dom_dir = sun_dom ? sun_dir : moon_dir;
-            vec3 dom_col = sun_dom ? sun_col : moon_col;
-            float dom_int = max(sun_int, moon_int);
+        float t_start = ray_sphere_dist(r_cam, V.y, R_earth + h_base);
+        float t_end   = min(ray_sphere_dist(r_cam, V.y, R_earth + h_top), t_start + 15000.0);
+        int kSteps = is_cubemap_pass ? 12 : 20;
+        float dt = (t_end - t_start) / float(kSteps);
+        // Hash jitter eliminates diagonal IGN hatching stripes in Midnight clouds
+        float jitter = hash21(gl_FragCoord.xy + vec2(17.3, 31.7));
 
-            float dom_xz_len = length(dom_dir.xz);
-            vec2 dom_xz = (dom_xz_len > 1e-4) ? (dom_dir.xz / dom_xz_len) : vec2(1.0, 0.0);
+        bool sun_dom = (sun_int >= moon_int);
+        vec3 dom_dir = sun_dom ? sun_dir : moon_dir;
+        vec3 dom_col = sun_dom ? sun_col : moon_col;
+        float dom_int = max(sun_int, moon_int);
+        float cos_th = dot(V, dom_dir);
+        float phase = 0.72 * hg_phase(cos_th, 0.78) + 0.28 * hg_phase(cos_th, -0.22);
+        float direct_mask = mix(1.0, 0.08 + 0.92 * pow(max(cos_th, 0.0), 2.8), night_mode);
+        float moon_ang = pow(max(cos_th * 0.5 + 0.5, 0.0), 3.0);
 
-            const float steps[4] = float[4]( 0.025, 0.065, 0.130, 0.220 );
-            const float weights[4] = float[4]( 0.34, 0.30, 0.21, 0.15 );
-            float tau = 0.0;
-            for (int s = 0; s < 4; s++) {
-                float ds = eval_cloud_density(dome_uv + dom_xz * steps[s], cloud_cov, cloud_time);
-                tau += ds * weights[s];
+        vec3 amb_top_day = mix(sky_zenith * 1.45 + sky_horizon * 0.36, horiz_base * 0.78 + sun_col * 0.36, low_sun * 0.70);
+        vec3 amb_bot_day = mix(sky_zenith * 0.44 + sky_horizon * 0.28, vec3(0.11, 0.11, 0.18) + sun_col * vec3(0.42, 0.18, 0.14) * clamp(sun_int * 0.28, 0.0, 0.55), low_sun) * 0.72;
+
+        float T = 1.0;
+        vec3 L_scat = vec3(0.0);
+        float avg_t = 0.0;
+        float w_t = 0.0;
+        const float l_dists[4] = float[4]( 85.0, 230.0, 510.0, 1020.0 );
+        const float l_ws[4]    = float[4]( 110.0, 195.0, 345.0, 590.0 );
+
+        for (int s = 0; s < kSteps; s++) {
+            float t_cur = t_start + (float(s) + jitter) * dt;
+            vec3 rel_pos = V * t_cur;
+            float alt = 10.0 + rel_pos.y + (t_cur * t_cur) * inv_2R;
+            float h_norm = clamp((alt - h_base) * inv_h_span, 0.0, 1.0);
+            float d = eval_cloud_3d(rel_pos, h_norm, cloud_cov, cloud_time, !is_cubemap_pass);
+            if (d > 0.002) {
+                // 4-step directional light march toward sun/moon (stronger 0.0036 self-shadowing)
+                float tau = 0.0;
+                for (int ls = 0; ls < 4; ls++) {
+                    vec3 l_rel = rel_pos + dom_dir * l_dists[ls];
+                    float l_r2 = dot(l_rel, l_rel);
+                    float l_alt = 10.0 + l_rel.y + l_r2 * inv_2R;
+                    float l_h = clamp((l_alt - h_base) * inv_h_span, 0.0, 1.0);
+                    if (l_h < 0.995) {
+                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * l_ws[ls] * 0.0036;
+                    }
+                }
+                // Beer-Powder multiple scattering + multi-scatter octave + dual-lobe HG + 1.45x silver lining
+                float beer_powder = exp(-tau) * (1.0 - 0.72 * exp(-2.0 * tau));
+                float multi_scat = 0.25 * exp(-tau * 0.28);
+                float light_e = beer_powder * (0.58 + 1.55 * min(phase, 2.8)) + multi_scat * (0.52 + 0.48 * h_norm);
+                float silver = pow(max(cos_th, 0.0), 11.0) * exp(-tau * 0.78) * (1.25 * 1.45);
+
+                vec3 day_amb = mix(amb_bot_day, amb_top_day, smoothstep(0.06, 0.78, h_norm));
+                vec3 night_amb = (twilight_zenith * 0.18 + ground_col * 0.06) * (0.20 + 0.80 * moon_ang) * mix(0.45, 1.0, h_norm);
+                vec3 amb = mix(day_amb, night_amb, night_mode);
+                vec3 direct = dom_col * (dom_int * direct_mask * (light_e + silver));
+
+                float sigma_t = d * 0.0046;
+                float step_T = exp(-sigma_t * dt);
+                vec3 S_int = (direct + amb) * (1.0 - step_T);
+                L_scat += T * S_int;
+                float w_step = T * (1.0 - step_T);
+                avg_t += t_cur * w_step;
+                w_t += w_step;
+                T *= step_T;
+                if (T < 0.012) break;
             }
-            float beer = exp(-tau * 3.10);
-            float powder = 1.0 - exp(-total_d * 2.8);
-            float light_energy = beer * mix(0.58, 1.45, powder);
+        }
 
-            float cos_th = dot(V, dom_dir);
-            float dual_hg = 0.70 * hg_phase(cos_th, 0.74) + 0.30 * hg_phase(cos_th, -0.25);
-            float silver_rim = pow(max(cos_th, 0.0), 11.0) * beer * (1.15 + 0.85 * (1.0 - density));
-
-            // Volumetric base darkening (0.62..1.0) + cool sky-blue ambient undersides in day; dark silhouettes at Midnight
-            float cloud_height_proxy = clamp(beer * 0.65 + (1.0 - density) * 0.35, 0.0, 1.0);
-            float base_depth = mix(0.62, 1.0, cloud_height_proxy);
-            float base_shade = mix(0.52, 1.0, beer) * mix(1.0, 0.72, smoothstep(0.35, 0.92, density)) * base_depth;
-            float moon_ang = pow(max(cos_th * 0.5 + 0.5, 0.0), 3.4);
-            float day_fill_mask = smoothstep(0.30, 0.65, sun_int);
-            vec3 cool_sky_fill = (sky_zenith * 1.35 + sky_horizon * 0.25) * mix(0.68, 1.0, beer) * base_depth;
-            vec3 dusk_amb = mix(twilight_zenith * 0.45 + ground_col * 0.12, horiz_base * 0.52, 0.35) * mix(0.55, 1.0, beer) * base_depth;
-            vec3 day_amb = mix(dusk_amb, cool_sky_fill, day_fill_mask);
-            vec3 night_amb = (twilight_zenith * 0.22 + ground_col * 0.10) * (0.22 + 0.78 * moon_ang) * base_depth;
-            vec3 base_amb = mix(day_amb, night_amb, night_mode);
-
-            float direct_mask = mix(1.0, 0.05 + 0.95 * pow(max(cos_th, 0.0), 3.0), night_mode);
-            vec3 direct_lit = dom_col * (dom_int * direct_mask * (
-                0.56 * light_energy * base_shade
-              + 0.68 * light_energy * min(dual_hg, 3.0) * base_depth
-              + 1.15 * silver_rim
-            ));
-            vec3 golden_under = sun_col * vec3(1.26, 0.62, 0.42) * (low_sun * clamp(sun_int * 0.55, 0.0, 1.0) * (1.0 - beer) * 0.52);
-
-            cloud_col = base_amb + direct_lit + golden_under;
-            cloud_col = mix(mix(sky_at_horizon, twilight_zenith * 0.42, night_mode), cloud_col, smoothstep(0.015, 0.14, V.y));
+        cloud_alpha = clamp(1.0 - T, 0.0, 0.98);
+        if (cloud_alpha > 0.002) {
+            float dist_to_cloud = (w_t > 1e-5) ? (avg_t / w_t) : t_start;
+            float aerial = exp(-dist_to_cloud * 0.000045);
+            cloud_col = L_scat / max(cloud_alpha, 1e-4);
+            cloud_col = mix(mix(sky_at_horizon, twilight_zenith * 0.42, night_mode), cloud_col, aerial);
+            cloud_alpha *= smoothstep(0.008, 0.062, V.y);
         }
     }
 
@@ -496,34 +546,40 @@ void main() {
     float cloud_clear = 1.0 - smoothstep(0.0, 0.06, cloud_alpha);
     float star_mask = cloud_clear * (1.0 - clamp(lunar_halo * 2.5, 0.0, 1.0)) * (1.0 - moon_disc_mask);
     sky += stars * star_mask;
-    sky += celestial * (1.0 - cloud_alpha * 0.88);
+    sky += celestial * (1.0 - cloud_alpha * 0.90);
     sky = mix(sky, cloud_col, cloud_alpha);
 
-    // 6. Procedural distant Mediterranean sea & seamless 360-deg coastal mountain ridges
+    // 6. Procedural distant Mediterranean sea (4-cascade sparkling waves) & seamless 360-deg coastal mountain ridges
     if (V.y < 0.058) {
         vec3 dom_col = (sun_int >= moon_int) ? sun_col : moon_col;
         float dom_int = max(sun_int, moon_int);
         vec3 horizon_haze = sky_at_horizon;
 
-        // 6a. Log-distance anisotropic non-collinear cellular/FBM ocean waves + sky-matched reflections + exponential horizon mist
-        if (V.y < 0.002) {
-            float sea_mask = 1.0 - smoothstep(-0.002, 0.002, V.y);
+        // 6a. Multi-cascade sparkling Mediterranean ocean + sub-pixel HDR sun/moon glints + Rayleigh/Mie horizon haze
+        if (V.y < 0.004) {
+            float sea_mask = 1.0 - smoothstep(-0.002, 0.004, V.y);
             float dep = max(-V.y, 0.001);
             float z_sea = clamp(1.0 / (dep + 0.004), 1.0, 220.0);
             float log_d = log2(1.0 + z_sea * 0.85);
             vec2 sea_p = v_xz * (1.8 + log_d * 2.8);
 
-            // GLSL-safe monotonic equivalent of smoothstep(0.07, 0.002, -V.y)
-            float grazing_t = 1.0 - smoothstep(0.002, 0.07, -V.y);
-            float sea_rough = mix(0.055, 0.44, grazing_t);
+            // GLSL-safe monotonic equivalent of smoothstep(0.075, 0.002, -V.y)
+            float grazing_t = 1.0 - smoothstep(0.002, 0.075, -V.y);
+            float sea_rough = mix(0.045, 0.38, grazing_t);
             float detail_fade = 1.0 - grazing_t;
-            float e_sea = mix(0.035, 0.14, grazing_t);
+            float e_sea = mix(0.028, 0.12, grazing_t);
             float h0 = eval_ocean_wave_h(sea_p, cloud_time, detail_fade);
             float hx = (eval_ocean_wave_h(sea_p + vec2(e_sea, 0.0), cloud_time, detail_fade) - h0) / e_sea;
             float hz = (eval_ocean_wave_h(sea_p + vec2(0.0, e_sea), cloud_time, detail_fade) - h0) / e_sea;
 
-            float slope_damp = 0.28 * (1.0 - 0.72 * grazing_t);
+            float slope_damp = 0.29 * (1.0 - 0.70 * grazing_t);
             vec3 sea_N = normalize(vec3(-hx * slope_damp, 1.0, -hz * slope_damp));
+            // Fine capillary sparkle normal for thousands of crisp sub-pixel HDR sun/moon glints along reflection path
+            vec2 cap_p = sea_p * 8.5 + vec2(cloud_time * 0.56, -cloud_time * 0.43);
+            float cap_x = (vnoise2(cap_p + vec2(0.16, 0.0)) - vnoise2(cap_p - vec2(0.16, 0.0)));
+            float cap_z = (vnoise2(cap_p + vec2(0.0, 0.16)) - vnoise2(cap_p - vec2(0.0, 0.16)));
+            vec3 cap_N = normalize(sea_N + vec3(-cap_x, 0.0, -cap_z) * (0.28 * (1.0 - 0.52 * grazing_t)));
+
             vec3 V_sea = safe_normalize(vec3(V.x, min(V.y, -0.002), V.z), vec3(-1.0, -0.02, 0.0));
             vec3 sea_R = reflect(V_sea, sea_N);
             sea_R.y = abs(sea_R.y);
@@ -537,8 +593,8 @@ void main() {
             float sea_elev = clamp(sea_R.y, 0.0, 1.0);
             vec3 sea_zenith = mix(
                 zenith_base,
-                min(zenith_base, vec3(0.055, 0.115, 0.285)),
-                low_sun * (1.0 - night_mode) * smoothstep(0.15, 0.65, sea_elev) * 0.65
+                min(zenith_base, vec3(0.050, 0.105, 0.275)),
+                low_sun * (1.0 - night_mode) * smoothstep(0.12, 0.62, sea_elev) * 0.72
             );
             vec3 sea_sky = mix(sea_zenith, horiz_base, pow(1.0 - sea_elev, mix(3.4, 4.6, low_sun)));
             if (sun_int > 0.001) {
@@ -562,25 +618,43 @@ void main() {
             sea_sky = mix(sea_sky, sky_at_horizon, sea_rough * 0.55);
             vec3 sea_col = mix(sea_deep, sea_sky, smoothstep(0.0, 1.0, sea_F) * mix(0.88, 0.58, night_mode));
 
+            // Subtle wind-driven distant whitecap foam hints on steep daytime wave crests
+            float sun_day_w = smoothstep(0.35, 1.50, sun_int);
+            float crest_h = clamp(h0 * 0.72 + length(vec2(hx, hz)) * 0.42, 0.0, 1.0);
+            float foam_mask = smoothstep(0.62, 0.88, crest_h) * sun_day_w * 0.18 * (1.0 - grazing_t * 0.55);
+            vec3 foam_col = mix(vec3(0.84, 0.90, 0.96), sun_col * 1.05, low_sun * 0.70) * clamp(sun_int * 0.22, 0.25, 0.95);
+            sea_col = mix(sea_col, foam_col, foam_mask);
+
             float broad_rough = max(sea_rough, 0.34);
             if (sun_int > 0.001) {
                 vec3 H_s = safe_normalize(sun_dir - V_sea, vec3(0.0, 1.0, 0.0));
                 float ndh_s = max(dot(sea_N, H_s), 0.0);
-                float glint_s = (min(D_GGX(ndh_s, sea_rough) * 0.055, 4.2) + D_GGX(ndh_s, broad_rough) * 0.045) * sea_F;
+                float ndh_cap = max(dot(cap_N, H_s), 0.0);
+                float sparkle_s = min(D_GGX(ndh_cap, 0.018) * 0.022, 8.5) * smoothstep(0.003, 0.045, -V.y);
+                float glint_s = (min(D_GGX(ndh_s, sea_rough) * 0.055, 4.2) + D_GGX(ndh_s, broad_rough) * 0.045 + sparkle_s) * sea_F;
                 sea_col += sun_col * (glint_s * clamp(sun_int, 0.0, 2.2) * smoothstep(-0.02, 0.04, sun_dir.y));
             }
+            vec3 moon_shimmer_col = vec3(0.0);
             if (moon_int > 0.01) {
                 vec3 H_m = safe_normalize(moon_dir - V_sea, vec3(0.0, 1.0, 0.0));
                 float ndh_m = max(dot(sea_N, H_m), 0.0);
-                float glint_m = (min(D_GGX(ndh_m, max(sea_rough, 0.075)) * 0.042, 2.6) + D_GGX(ndh_m, broad_rough) * 0.030) * sea_F;
+                float ndh_cap = max(dot(cap_N, H_m), 0.0);
+                float sparkle_m = min(D_GGX(ndh_cap, 0.028) * 0.012, 3.8) * smoothstep(0.0015, 0.032, -V.y);
+                float glint_m = (min(D_GGX(ndh_m, max(sea_rough, 0.075)) * 0.042, 2.6) + D_GGX(ndh_m, broad_rough) * 0.032 + sparkle_m) * sea_F;
                 vec3 silver_moon = mix(moon_col, vec3(0.88, 0.92, 0.98), 0.45);
-                sea_col += silver_moon * (glint_m * moon_int * smoothstep(-0.02, 0.04, moon_dir.y));
+                moon_shimmer_col = silver_moon * (glint_m * moon_int * smoothstep(-0.02, 0.04, moon_dir.y));
+                sea_col += moon_shimmer_col;
             }
 
-            // Seamless exponential horizon mist dissolved into exact sky_at_horizon (zero ruler seam!)
+            // Seamless exponential mist dissolution at the horizon (exp(-max(-V.y,0)*62.0), zero ruler seam!)
             float dist_haze = pow(smoothstep(-0.12, 0.0, V.y), 1.65) * 0.36;
-            float horiz_mist = exp(-max(-V.y, 0.0) * 85.0);
-            sea_col = mix(sea_col, sky_at_horizon, clamp(max(horiz_mist, dist_haze), 0.0, 1.0));
+            float horiz_mist = exp(-max(-V.y, 0.0) * 62.0);
+            float mist_w = clamp(max(horiz_mist, dist_haze), 0.0, 1.0);
+            sea_col = mix(sea_col, sky_at_horizon, mist_w);
+            // Preserve Midnight silver moonlight shimmer gracefully all the way to the distant sea horizon
+            if (moon_int > 0.01) {
+                sea_col += moon_shimmer_col * (mist_w * 0.48 * smoothstep(0.0005, 0.012, -V.y));
+            }
             sky = mix(sky, sea_col, sea_mask);
         }
 
@@ -612,9 +686,10 @@ void main() {
     }
 
     // 7. Seamless localized lantern air-scattering halos against night sky (skip inside cubemap capture)
-    if ((pc_flags & 32u) == 0u) {
+    if (!is_cubemap_pass) {
         sky += eval_point_air_scatter(ubo.eye_and_flags.xyz, V, 100.0, sun_int);
     }
 
     out_color = vec4(max(sky, vec3(0.0)), 1.0);
+    out_nr = vec4(0.0, 0.0, 1.0, 0.0);
 }
