@@ -1174,6 +1174,187 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     }
 }
 
+priv fn clamp_unit_f32(v: f32) -> f32 {
+    if !v.is_finite() { return 0.0f32 }
+    if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+priv fn paint_axis_meter<Msg>(
+    mut v: ui.View<Msg>,
+    y: f32,
+    label: str,
+    val: f32,
+    max_abs: f32,
+    rgb: u32,
+    active: bool,
+    bars_w: f32,
+    lbl_font: ui.Font,
+) {
+    let lbl_col = if active {
+        ui.Color.from_rgb(0x94a3b8u32, 1.0f32)
+    } else {
+        ui.Color.from_rgb(0x475569u32, 1.0f32)
+    }
+    let _ = v.paint_text(label, ui.PaintText {
+        at: ui.Rect { x: 7.0f32, y: y - 1.5f32, w: 38.0f32, h: 10.5f32 },
+        color: lbl_col,
+        font: lbl_font,
+    })
+
+    let tx = 48.0f32
+    let tw = bars_w - 56.0f32
+    let th = 7.0f32
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: tx, y, w: tw, h: th },
+        fill: ui.Color.from_rgb(0x1b2436u32, if active { 1.0f32 } else { 0.45f32 }),
+        radius: 2.0f32,
+    })
+
+    let cx = tx + tw * 0.5f32
+    let half_w = tw * 0.5f32
+    if active && max_abs > 0.001f32 {
+        let norm = clamp_unit_f32(val / max_abs)
+        if norm.abs() > 0.008f32 {
+            let bw = norm.abs() * half_w
+            let bx = if norm >= 0.0f32 { cx } else { cx - bw }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: bx, y, w: bw, h: th },
+                fill: ui.Color.from_rgb(rgb, 0.92f32),
+                radius: 2.0f32,
+            })
+        }
+    }
+
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: cx - 0.5f32, y: y - 1.0f32, w: 1.0f32, h: th + 2.0f32 },
+        fill: ui.Color.from_rgb(0xffffffu32, if active { 0.42f32 } else { 0.16f32 }),
+    })
+}
+
+priv fn draw_sensor_instrument(m: Model, mut v: ui.View<Msg>) {
+    let raw_bars_w = m.vp_w - m.safe_area.left - m.safe_area.right - 110.0f32
+    let bars_w = if raw_bars_w < 160.0f32 {
+        160.0f32
+    } else if raw_bars_w > 960.0f32 {
+        960.0f32
+    } else {
+        raw_bars_w
+    }
+
+    let sens_on = m.lab.sensors_on
+    let live_hw = sens_on && m.lab.sensors.has_accel != 0u32
+    let puck_rgb = if !sens_on {
+        0x475569u32
+    } else if live_hw {
+        0x4fd1a5u32
+    } else {
+        0x5b9dffu32
+    }
+
+    let tag_font = ui.Font {
+        size_pt: 7.5f32,
+        face: game_hud.FACE_BOLD,
+        explicit_face: true,
+    }
+    let axis_font = ui.Font {
+        size_pt: 8.5f32,
+        face: game_hud.FACE_REGULAR,
+        explicit_face: true,
+    }
+    let well_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x090e18u32, 0.98f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12f32)),
+        border_w: 1.0f32,
+        radius: 5.0f32,
+    })
+
+    v.row("sensor_viz", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+        // Left: 2D spirit-level tilt bullseye (82 x 82 pt)
+        v.col("tilt_scope", ui.Box { w: .Fixed { pt: 82.0f32 }, h: .Fixed { pt: 82.0f32 }, style: well_st }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 14.0f32, y: 14.0f32, w: 54.0f32, h: 54.0f32 },
+                fill: ui.Color.from_rgb(0x000000u32, 0.0f32),
+                radius: 27.0f32,
+                border_w: 1.0f32,
+                border_color: ui.Color.from_rgb(0xffffffu32, 0.14f32),
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 28.0f32, y: 28.0f32, w: 26.0f32, h: 26.0f32 },
+                fill: ui.Color.from_rgb(0x000000u32, 0.0f32),
+                radius: 13.0f32,
+                border_w: 1.0f32,
+                border_color: ui.Color.from_rgb(0xffffffu32, 0.10f32),
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 11.0f32, y: 40.5f32, w: 60.0f32, h: 1.0f32 },
+                fill: ui.Color.from_rgb(0xffffffu32, 0.12f32),
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 40.5f32, y: 11.0f32, w: 1.0f32, h: 60.0f32 },
+                fill: ui.Color.from_rgb(0xffffffu32, 0.12f32),
+            })
+            let _ = v.paint_text("TILT", ui.PaintText {
+                at: ui.Rect { x: 6.0f32, y: 4.0f32, w: 34.0f32, h: 10.0f32 },
+                color: ui.Color.from_rgb(0x94a3b8u32, 1.0f32),
+                font: tag_font,
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 70.0f32, y: 6.0f32, w: 6.0f32, h: 6.0f32 },
+                fill: ui.Color.from_rgb(puck_rgb, 1.0f32),
+                radius: 3.0f32,
+            })
+
+            let tx = if sens_on { clamp_unit_f32(m.lab.tilt_x) } else { 0.0f32 }
+            let ty = if sens_on { clamp_unit_f32(m.lab.tilt_y) } else { 0.0f32 }
+            let mag2 = tx * tx + ty * ty
+            if mag2 > 1.0f32 {
+                let inv = 1.0f32 / mag2.pow(0.5f32)
+                tx = tx * inv
+                ty = ty * inv
+            }
+            let px = 41.0f32 + tx * 21.0f32
+            let py = 41.0f32 + ty * 21.0f32
+
+            if sens_on {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: px - 9.0f32, y: py - 9.0f32, w: 18.0f32, h: 18.0f32 },
+                    fill: ui.Color.from_rgb(puck_rgb, 0.24f32),
+                    radius: 9.0f32,
+                })
+            }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: px - 5.0f32, y: py - 5.0f32, w: 10.0f32, h: 10.0f32 },
+                fill: ui.Color.from_rgb(puck_rgb, if sens_on { 1.0f32 } else { 0.55f32 }),
+                radius: 5.0f32,
+            })
+            if sens_on {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: px - 2.0f32, y: py - 2.0f32, w: 4.0f32, h: 4.0f32 },
+                    fill: ui.Color.from_rgb(0xffffffu32, 0.85f32),
+                    radius: 2.0f32,
+                })
+            }
+        }
+
+        // Right: Bi-directional Accel (X/Y/Z) & Gyro (X/Y/Z) axis bars (flush .Fill container)
+        v.col("axis_meters", ui.Box { w: .Fill, h: .Fixed { pt: 82.0f32 }, style: well_st }) { mut v =>
+            let s = m.lab.sensors
+            paint_axis_meter(mut v, 7.0f32, "ACC X", s.accel_x, 12.0f32, 0x5fd4f0u32, sens_on, bars_w, axis_font)
+            paint_axis_meter(mut v, 18.0f32, "ACC Y", s.accel_y, 12.0f32, 0x4fd1a5u32, sens_on, bars_w, axis_font)
+            paint_axis_meter(mut v, 29.0f32, "ACC Z", s.accel_z, 12.0f32, 0xffc857u32, sens_on, bars_w, axis_font)
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 7.0f32, y: 40.5f32, w: bars_w - 14.0f32, h: 1.0f32 },
+                fill: ui.Color.from_rgb(0xffffffu32, 0.08f32),
+            })
+
+            paint_axis_meter(mut v, 46.0f32, "GYR X", s.gyro_x, 4.0f32, 0xff7a6bu32, sens_on, bars_w, axis_font)
+            paint_axis_meter(mut v, 57.0f32, "GYR Y", s.gyro_y, 4.0f32, 0xb98cffu32, sens_on, bars_w, axis_font)
+            paint_axis_meter(mut v, 68.0f32, "GYR Z", s.gyro_z, 4.0f32, 0x5b9dffu32, sens_on, bars_w, axis_font)
+        }
+    }
+}
+
 priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     let mono_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
@@ -1182,7 +1363,7 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     let tabs: [str; 4] = ["Feel", "Audio", "Storage", "System"]
     let cur_tab = m.lab.tab.to_index()
 
-    v.col("lab_panel", ui.Box { w: .Fill, min_h: 248.0f32, gap: 8.0f32, style: st.panel }) { mut v =>
+    v.col("lab_panel", ui.Box { w: .Fill, min_h: 282.0f32, gap: 8.0f32, style: st.panel }) { mut v =>
         v.row("lab_tabs", ui.Box { w: .Fill, gap: 2.0f32, align: .Center, style: st.seg_track }) { mut v =>
             for i in 0u64..4u64 {
                 let active = i == cur_tab
@@ -1198,24 +1379,20 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
         match m.lab.tab {
             .Feel => {
                 v.row("hap_row_1", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
-                    compact_btn(mut v, st, "h_tap", "Tap", false, .LabHaptic(.Tap))
-                    compact_btn(mut v, st, "h_light", "Light", false, .LabHaptic(.Light))
-                    compact_btn(mut v, st, "h_med", "Medium", false, .LabHaptic(.Medium))
+                    compact_btn(mut v, st, "h_tap", "Tap", m.lab.last_haptic == "Tap", .LabHaptic(.Tap))
+                    compact_btn(mut v, st, "h_light", "Light", m.lab.last_haptic == "Light", .LabHaptic(.Light))
+                    compact_btn(mut v, st, "h_med", "Medium", m.lab.last_haptic == "Medium", .LabHaptic(.Medium))
                 }
                 v.row("hap_row_2", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
-                    compact_btn(mut v, st, "h_heavy", "Heavy", true, .LabHaptic(.Heavy))
-                    compact_btn(mut v, st, "h_ok", "Success", false, .LabHaptic(.Success))
-                    compact_btn(mut v, st, "h_err", "Error", false, .LabHaptic(.Error))
+                    compact_btn(mut v, st, "h_heavy", "Heavy", m.lab.last_haptic == "Heavy", .LabHaptic(.Heavy))
+                    compact_btn(mut v, st, "h_ok", "Success", m.lab.last_haptic == "Success", .LabHaptic(.Success))
+                    compact_btn(mut v, st, "h_err", "Error", m.lab.last_haptic == "Error", .LabHaptic(.Error))
                 }
                 let spct = (m.lab.haptic_strength * 100.0f32).round().to_u32()
                 game_hud.slider_row(mut v, st, "sl_hap", "Strength: ${spct}%",
                     m.lab.haptic_strength, 0.2f32, 1.0f32, 0.05f32) { val => Msg.LabSetHapticStrength(val) }
-                game_hud.toggle_row(mut v, st, "tg_sens", "Live sensors (last: ${m.lab.last_haptic})", m.lab.sensors_on, .LabToggleSensors)
-                v.col("sens_readout", ui.Box { w: .Fill, gap: 1.0f32 }) { mut v =>
-                    v.text("acc", m.lab.accel_line(), mono_st)
-                    v.text("gyr", m.lab.gyro_line(), mono_st)
-                    v.text("tlt", m.lab.tilt_line(), mono_st)
-                }
+                game_hud.toggle_row(mut v, st, "tg_sens", "Live sensors", m.lab.sensors_on, .LabToggleSensors)
+                draw_sensor_instrument(m, mut v)
             }
             .Audio => {
                 v.row("sfx_row", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
