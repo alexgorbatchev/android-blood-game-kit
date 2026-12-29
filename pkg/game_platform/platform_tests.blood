@@ -1,0 +1,224 @@
+namespace game_platform
+
+priv fn push_tga_header(mut out: Vec<u8>, id_len: u8, width: u16, height: u16, bpp: u8, descriptor: u8) {
+    out.push(id_len)
+    out.push(0u8) // color_map_type
+    out.push(2u8) // uncompressed true-color
+    // color map spec (5 bytes)
+    for _ in 0u32..5u32 { out.push(0u8) }
+    // x_origin, y_origin (4 bytes)
+    for _ in 0u32..4u32 { out.push(0u8) }
+    out.push((width & 0xFFu16).to_u8())
+    out.push(((width >> 8u16) & 0xFFu16).to_u8())
+    out.push((height & 0xFFu16).to_u8())
+    out.push(((height >> 8u16) & 0xFFu16).to_u8())
+    out.push(bpp)
+    out.push(descriptor)
+    for i in 0u32..id_len.to_u32() {
+        out.push((0x41u32 + (i % 26u32)).to_u8())
+    }
+}
+
+test "SaveStore round-trips primitive types, negatives, decimals, and special UTF-8 strings" {
+    let s = SaveStore.new()
+    s.set_bool("flag_on", true)
+    s.set_bool("flag_off", false)
+    s.set_i64("neg_score", -9_000_000_000i64)
+    s.set_i64("zero_i64", 0i64)
+    s.set_i64("pos_score", 42_123_456i64)
+    s.set_u32("level", 7u32)
+    s.set_u32("max_u32", 4_294_967_295u32)
+    s.set_f32("pos_f", 3.25f32)
+    s.set_f32("neg_f", -12.75f32)
+    s.set_f32("zero_f", 0.0f32)
+    s.set_str("plain", "hello world")
+    s.set_str("empty_val", "")
+    s.set_str("tricky=key\\path", "line1\nline2\r\neq=val\\slash\\=end")
+    s.set_str("utf8_name", "Piles 3D — テスト 🎮")
+
+    let enc1 = s.encode()
+    let enc2 = s.encode()
+    assert enc1 == enc2
+
+    let d = SaveStore.decode(enc1)
+    assert d.entries.len() == s.entries.len()
+
+    assert d.get_bool("flag_on") is .Some(true)
+    assert d.get_bool("flag_off") is .Some(false)
+    assert d.get_bool("missing") is .None
+
+    assert d.get_i64("neg_score") is .Some(-9_000_000_000i64)
+    assert d.get_i64("zero_i64") is .Some(0i64)
+    assert d.get_i64("pos_score") is .Some(42_123_456i64)
+    assert d.get_i64("plain") is .None
+
+    assert d.get_u32("level") is .Some(7u32)
+    assert d.get_u32("max_u32") is .Some(4_294_967_295u32)
+    assert d.get_u32("neg_score") is .None
+
+    if d.get_f32("pos_f") is .Some(v) {
+        assert (v - 3.25f32).abs() < 0.0001f32
+    } else {
+        assert false
+    }
+    if d.get_f32("neg_f") is .Some(v) {
+        assert (v + 12.75f32).abs() < 0.0001f32
+    } else {
+        assert false
+    }
+    if d.get_f32("zero_f") is .Some(v) {
+        assert v.abs() < 0.0001f32
+    } else {
+        assert false
+    }
+
+    assert d.get_str("plain") is .Some("hello world")
+    assert d.get_str("empty_val") is .Some("")
+    assert d.get_str("tricky=key\\path") is .Some("line1\nline2\r\neq=val\\slash\\=end")
+    assert d.get_str("utf8_name") is .Some("Piles 3D — テスト 🎮")
+}
+
+test "SaveStore overwrite and remove maintain clean entries" {
+    let s = SaveStore.new()
+    s.set_i64("coins", 10i64)
+    s.set_str("hero", "Ada")
+    s.set_i64("coins", 99i64)
+    assert s.entries.len() == 2u64
+    assert s.get_i64("coins") is .Some(99i64)
+
+    s.remove("coins")
+    assert s.entries.len() == 1u64
+    assert s.get_i64("coins") is .None
+    assert s.get_str("hero") is .Some("Ada")
+
+    // Removing missing key is a no-op
+    s.remove("does_not_exist")
+    assert s.entries.len() == 1u64
+}
+
+test "SaveStore decode tolerates comments, blank lines, CRLF, duplicates, and corrupt lines" {
+    let raw = "\n  # leading comment\r\nnot_a_pair_line\n=empty_key\nbad_escape=abc\\qdef\ntrailing_slash=abc\\\nvalid=1\r\nvalid=2\nok_backslash\\\\=value\n   \t  \n# trailing comment"
+    let d = SaveStore.decode(raw)
+    assert d.get_i64("valid") is .Some(2i64)
+    assert d.get_str("ok_backslash\\") is .Some("value")
+    assert d.get_str("bad_escape") is .None
+    assert d.get_str("trailing_slash") is .None
+    assert d.get_str("not_a_pair_line") is .None
+    assert d.entries.len() == 2u64
+}
+
+test "tilt_xy normalizes gravity, clamps extremes, and handles disabled or non-finite sensors" {
+    let disabled = SensorState { accel_x: 9.80665f32, accel_y: -9.80665f32, has_accel: 0u32 }
+    let t0 = tilt_xy(disabled)
+    assert t0.0 == 0.0f32 && t0.1 == 0.0f32
+
+    let flat = SensorState { accel_x: 0.0f32, accel_y: 0.0f32, accel_z: 9.80665f32, has_accel: 1u32 }
+    let t1 = tilt_xy(flat)
+    assert t1.0 == 0.0f32 && t1.1 == 0.0f32
+
+    let half = SensorState { accel_x: 4.903325f32, accel_y: -9.80665f32, has_accel: 1u32 }
+    let t2 = tilt_xy(half)
+    assert (t2.0 - 0.5f32).abs() < 0.001f32
+    assert (t2.1 + 1.0f32).abs() < 0.001f32
+
+    let clamped = SensorState { accel_x: 40.0f32, accel_y: -85.0f32, has_accel: 1u32 }
+    let t3 = tilt_xy(clamped)
+    assert t3.0 == 1.0f32 && t3.1 == -1.0f32
+
+    let non_finite = SensorState { accel_x: 0.0f32 / 0.0f32, accel_y: 1.0f32 / 0.0f32, has_accel: 1u32 }
+    let t4 = tilt_xy(non_finite)
+    assert t4.0 == 0.0f32 && t4.1 == 0.0f32
+}
+
+test "HapticKind maps cleanly to frozen C ABI ids" {
+    assert HapticKind.Tap.to_u32() == 0u32
+    assert HapticKind.Light.to_u32() == 1u32
+    assert HapticKind.Medium.to_u32() == 2u32
+    assert HapticKind.Heavy.to_u32() == 3u32
+    assert HapticKind.Success.to_u32() == 4u32
+    assert HapticKind.Error.to_u32() == 5u32
+}
+
+test "decode_tga_rgba decodes 24-bit bottom-origin and 32-bit top-origin TGA images" {
+    // 2x2 24-bit bottom-origin TGA with 4-byte ID field:
+    // Bottom row (y=1 in top-down): (10,20,30), (40,50,60)
+    // Top row (y=0 in top-down): (70,80,90), (100,110,120)
+    let tga24: Vec<u8> = []
+    push_tga_header(mut tga24, 4u8, 2u16, 2u16, 24u8, 0x00u8)
+    // BGR bottom row
+    tga24.push(30u8); tga24.push(20u8); tga24.push(10u8)
+    tga24.push(60u8); tga24.push(50u8); tga24.push(40u8)
+    // BGR top row
+    tga24.push(90u8); tga24.push(80u8); tga24.push(70u8)
+    tga24.push(120u8); tga24.push(110u8); tga24.push(100u8)
+
+    let img24 = decode_tga_rgba(tga24.view_of())
+    assert img24.is_some()
+    if img24 is .Some(im) {
+        assert im.width == 2u32 && im.height == 2u32
+        assert im.rgba.len() == 16u64
+        // Top-left (0,0) = (70,80,90,255)
+        assert im.rgba[0] == 70u8 && im.rgba[1] == 80u8 && im.rgba[2] == 90u8 && im.rgba[3] == 255u8
+        // Top-right (1,0) = (100,110,120,255)
+        assert im.rgba[4] == 100u8 && im.rgba[5] == 110u8 && im.rgba[6] == 120u8 && im.rgba[7] == 255u8
+        // Bottom-left (0,1) = (10,20,30,255)
+        assert im.rgba[8] == 10u8 && im.rgba[9] == 20u8 && im.rgba[10] == 30u8 && im.rgba[11] == 255u8
+        // Bottom-right (1,1) = (40,50,60,255)
+        assert im.rgba[12] == 40u8 && im.rgba[13] == 50u8 && im.rgba[14] == 60u8 && im.rgba[15] == 255u8
+    }
+
+    // 2x1 32-bit top-origin TGA (descriptor 0x28 = top-origin + 8 alpha bits)
+    let tga32: Vec<u8> = []
+    push_tga_header(mut tga32, 0u8, 2u16, 1u16, 32u8, 0x28u8)
+    // BGRA pixels
+    tga32.push(3u8); tga32.push(2u8); tga32.push(1u8); tga32.push(128u8)
+    tga32.push(33u8); tga32.push(22u8); tga32.push(11u8); tga32.push(200u8)
+
+    let img32 = decode_image_rgba(tga32.view_of())
+    assert img32.is_some()
+    if img32 is .Some(im) {
+        assert im.width == 2u32 && im.height == 1u32
+        assert im.rgba.len() == 8u64
+        assert im.rgba[0] == 1u8 && im.rgba[1] == 2u8 && im.rgba[2] == 3u8 && im.rgba[3] == 128u8
+        assert im.rgba[4] == 11u8 && im.rgba[5] == 22u8 && im.rgba[6] == 33u8 && im.rgba[7] == 200u8
+    }
+
+    // Truncated / malformed inputs return None
+    let tiny: [u8; 4] = [0u8, 0u8, 2u8, 0u8]
+    assert decode_tga_rgba(tiny).is_none()
+    assert decode_image_rgba(tiny).is_none()
+
+    // Unsupported bpp (16-bit) and truncated pixel payload return None
+    let bad_bpp: Vec<u8> = []
+    push_tga_header(mut bad_bpp, 0u8, 1u16, 1u16, 16u8, 0x20u8)
+    bad_bpp.push(0u8); bad_bpp.push(0u8)
+    assert decode_tga_rgba(bad_bpp.view_of()).is_none()
+
+    let trunc: Vec<u8> = []
+    push_tga_header(mut trunc, 0u8, 2u16, 2u16, 32u8, 0x28u8)
+    trunc.push(0u8); trunc.push(0u8); trunc.push(0u8); trunc.push(255u8)
+    assert decode_tga_rgba(trunc.view_of()).is_none()
+}
+
+test "decode_image_rgba decodes PNG via blood image package" {
+    let src_pixels: Vec<u8> = [
+        255u8, 0u8, 16u8, 255u8,
+        0u8, 128u8, 255u8, 200u8,
+    ]
+    let png_opt: Option<Vec<u8>> = try {
+        .Some(image.png_encode(image.Image { w: 2u32, h: 1u32, pixels: move src_pixels })?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    assert png_opt.is_some()
+    if png_opt is .Some(png_bytes) {
+        let dec = decode_image_rgba(png_bytes.view_of())
+        assert dec.is_some()
+        if dec is .Some(im) {
+            assert im.width == 2u32 && im.height == 1u32
+            assert im.rgba.len() == 8u64
+            assert im.rgba[0] == 255u8 && im.rgba[1] == 0u8 && im.rgba[2] == 16u8 && im.rgba[3] == 255u8
+            assert im.rgba[4] == 0u8 && im.rgba[5] == 128u8 && im.rgba[6] == 255u8 && im.rgba[7] == 200u8
+        }
+    }
+}

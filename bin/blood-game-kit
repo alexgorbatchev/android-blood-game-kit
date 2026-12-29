@@ -104,6 +104,8 @@ cmd_build() {
     APP_THEME="${APP_THEME:-@style/GameKit}"
     APP_MANIFEST="${APP_MANIFEST:-}"
     APP_MANIFEST_URL="${APP_MANIFEST_URL:-}"
+    APP_ORIENTATION="${APP_ORIENTATION:-}"
+    APP_HAPTICS="${APP_HAPTICS:-true}"
 
     if [[ -z "${APP_RES_DIR:-}" ]]; then
         if [[ -d "android/res" ]]; then
@@ -150,13 +152,19 @@ cmd_build() {
         manifest="$APP_MANIFEST"
     else
         manifest="$work/AndroidManifest.xml"
-        python3 - "${KIT_ROOT}/android/AndroidManifest.xml.tmpl" "$manifest" "$APP_PACKAGE" "$APP_LABEL" "$APP_LIB" "$APP_THEME" "$APP_MANIFEST_URL" <<'PY'
+        python3 - "${KIT_ROOT}/android/AndroidManifest.xml.tmpl" "$manifest" "$APP_PACKAGE" "$APP_LABEL" "$APP_LIB" "$APP_THEME" "$APP_MANIFEST_URL" "$APP_ORIENTATION" "$APP_HAPTICS" <<'PY'
 import pathlib, sys
 from xml.sax.saxutils import escape
 
-tmpl_path, out, pkg, label, lib, theme, manifest_url = sys.argv[1:8]
+tmpl_path, out, pkg, label, lib, theme, manifest_url, orientation, haptics = sys.argv[1:10]
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
 has_code = "true" if manifest_url else "false"
+vibrate_perm = ""
+if haptics.strip().lower() not in ("0", "false", "no", "off"):
+    vibrate_perm = '    <uses-permission android:name="android.permission.VIBRATE"/>\n'
+orientation_attr = ""
+if orientation.strip():
+    orientation_attr = f'\n            android:screenOrientation="{escape(orientation.strip(), {chr(34): "&quot;"})}"'
 permissions = ""
 meta_data = ""
 if manifest_url:
@@ -175,8 +183,10 @@ rendered = (
         .replace("@APP_LIB@", escape(lib, {'"': "&quot;"}))
         .replace("@APP_THEME@", escape(theme, {'"': "&quot;"}))
         .replace("@APP_HAS_CODE@", has_code)
+        .replace("@APP_VIBRATE_PERM@", vibrate_perm)
         .replace("@APP_PERMISSIONS@", permissions)
         .replace("@APP_META_DATA@", meta_data)
+        .replace("@APP_ORIENTATION_ATTR@", orientation_attr)
 )
 pathlib.Path(out).write_text(rendered, encoding="utf-8")
 PY
@@ -364,11 +374,12 @@ clean:
     rm -rf .tmp dist
 EOF
 
-    local s_core s_render s_audio s_hud s_android s_mac s_fcore s_f2d s_f3d s_phys s_updater
+    local s_core s_render s_audio s_hud s_platform s_android s_mac s_fcore s_f2d s_f3d s_phys s_updater
     s_core=$(dep_src "pkg/game_core" "$mode" "$rev")
     s_render=$(dep_src "pkg/game_render" "$mode" "$rev")
     s_audio=$(dep_src "pkg/game_audio" "$mode" "$rev")
     s_hud=$(dep_src "pkg/game_hud" "$mode" "$rev")
+    s_platform=$(dep_src "pkg/game_platform" "$mode" "$rev")
     s_android=$(dep_src "pkg/game_android" "$mode" "$rev")
     s_mac=$(dep_src "pkg/game_mac" "$mode" "$rev")
     s_fcore=$(dep_src "vendor/fletch_core" "$mode" "$rev")
@@ -396,6 +407,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "game_platform", source: ${s_platform}, allow_ffi: true },
         Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep { name: "fletch_core", source: ${s_fcore} },
         Dep { name: "fletch_2d", source: ${s_f2d} },
@@ -758,6 +770,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "game_platform", source: ${s_platform}, allow_ffi: true },
         Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep {
             name: "ui"
@@ -788,6 +801,10 @@ APP_VERSION="0.1.0"
 APP_VERSION_CODE="1"
 APP_OUT_NAME="${out_name}"
 APP_THEME="@style/GameKit"
+# Optional screen orientation lock (portrait, landscape, sensorLandscape, unspecified):
+# APP_ORIENTATION="portrait"
+# Include android.permission.VIBRATE for haptics (default: true; set false to omit):
+# APP_HAPTICS="true"
 # Uncomment to enable in-app updates via android-updater-kit:
 # APP_MANIFEST_URL="https://github.com/OWNER/REPO/releases/latest/download/update.json"
 EOF
@@ -884,6 +901,7 @@ Package {
         Dep { name: "game_render", source: ${s_render}, allow_ffi: true },
         Dep { name: "game_audio", source: ${s_audio}, allow_ffi: true },
         Dep { name: "game_hud", source: ${s_hud} },
+        Dep { name: "game_platform", source: ${s_platform}, allow_ffi: true },
         Dep { name: "android_updater_kit", source: ${s_updater}, allow_ffi: true },
         Dep {
             name: "ui"

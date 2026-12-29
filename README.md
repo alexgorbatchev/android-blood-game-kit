@@ -6,13 +6,15 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 
 | Package | Role |
 | --- | --- |
-| `pkg/game_core` | Pure-Blood (`caps: []`) fixed-timestep clock, deterministic RNG, orbit camera, Vulkan view-projection builder, screen-ray picking, palette/heat colors. |
-| `pkg/game_render` | Platform-neutral 3D render/input FFI contract (`Scene3D`, `Scene3DCamera`, `Scene3DInstance`, `Scene3DVertex`, `HostInput`), procedural cylinder mesh builder, and Fletch `Mesh3D` converter. |
-| `pkg/game_audio` | Pure-Blood 16-voice 48 kHz stereo DSP SFX mixer (`thud`, `pop`, `blast`, soft limiter) + `AudioOut` FFI contract. |
-| `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, top bar, sliders, segmented controls, toggle rows, tool dock, Nerd Stats overlay, and `android-updater-kit` update card). |
-| `pkg/game_android` | Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 2048×2048 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pan/pinch, gamepad/joystick polling, dynamic AAudio (`libaaudio.so`) output, and `android-updater-kit` Activity bridge. |
-| `pkg/game_mac` | macOS desktop backend implementing the exact same `Scene3D`/`AudioOut`/`HostInput` FFI contracts via Metal offscreen 3D rendering + CoreAudio `AudioQueue`. |
-| `examples/pile3d` | Reference 3D Pile physics game written in pure Blood (`caps: []`, zero platform code). |
+| `pkg/game_core` | Pure-Blood (`caps: []`) fixed-timestep clock, deterministic RNG, orbit / chase (`FollowCamera`) / 2D ortho (`OrthoCamera2D`) cameras, `ScreenShake`, `world_to_screen`, `ParticlePool`, `CalloutPool`, screen-ray picking, Nerd Stats, and palette/heat colors. |
+| `pkg/game_render` | Platform-neutral 3D render/input FFI contract (`Scene3D`, `Scene3DCamera`, `Scene3DInstance`, `Scene3DVertex`, `HostInput`), camera-shake builder, procedural cylinder mesh builder, and Fletch `Mesh3D` converter. |
+| `pkg/game_audio` | Pure-Blood 16-voice 48 kHz stereo DSP SFX mixer (`thud`, `pop`, `blast`), RIFF/WAVE PCM sample `ClipBank` with linear resampling, looping `MusicPlayer` with audio-focus ducking, and `AudioOut` FFI contract. |
+| `pkg/game_platform` | Pure-Blood atomic key-value `SaveStore`, bundled asset & image loader (PNG/JPEG/BMP/GIF/WebP/TGA), haptics (`HapticKind`), accelerometer/gyroscope `SensorState` + `tilt_xy`, Android Back interception, keep-screen-on, and audio-focus contract (`PlatformHost`). |
+| `pkg/game_hud` | Reusable Blood UI overlays (`SafeArea`, top bar, sliders, segmented controls, toggle rows, tool dock, Nerd Stats overlay, `android-updater-kit` update card, `ScreenFlow` title/pause/game-over modals, and projected `world_callouts`). |
+| `pkg/game_android` | Android `NativeActivity` host: Vulkan 1.1 instanced 3D underlay with 2048×2048 PCF directional shadows, custom meshes, 16 RGBA8 texture slots, real `WindowInsets`/`DisplayCutout` safe areas, two-finger pan/pinch, gamepad/joystick polling, dynamic AAudio (`libaaudio.so`), `PlatformHost` (`internalDataPath` atomic saves, `AAssetManager`, `VibrationEffect` haptics, `ASensorManager` accel/gyro, Back interception, `FLAG_KEEP_SCREEN_ON`), adaptive launcher icon, and `android-updater-kit` Activity bridge. |
+| `pkg/game_mac` | macOS desktop backend implementing the exact same `Scene3D`/`AudioOut`/`PlatformHost`/`HostInput` FFI contracts via Metal offscreen 3D rendering, CoreAudio `AudioQueue`, and atomic App Support saves. |
+| `examples/pile3d` | Reference 3D Pile physics game written in pure Blood (`caps: []`, zero platform code) demonstrating saves, WAV assets, haptics, Back-to-pause modal, burst particles, screen shake, world callouts, Nerd Stats, and self-updates. |
+| `examples/pile3d_headless` | Deterministic headless Metal screenshot runner (`just screenshots`) writing PNG frames directly via `image.png_encode` without opening a window. |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |
 | `examples/pile3d_mac` | Thin macOS desktop runner for `pile3d`. |
 | `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` for Blood `0.0.25`). |
@@ -21,7 +23,8 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 
 - `just setup` — fetch Blood package dependencies
 - `just check` — type- and ownership-check the full workspace
-- `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`)
+- `just test` — run pure-Blood unit tests (`game_core`, `game_render`, `game_audio`, `game_hud`, `game_platform`)
+- `just screenshots` — render deterministic headless Metal 3D PNG frames (`pile_settled.png`, `pile_blast.png`) into `.tmp/screenshots/` without opening a window
 - `just shaders` — recompile GLSL 3D & shadow shaders into `pkg/game_android/android/host/shaders_scene3d_spv.h` via `glslc`
 - `just run [GAME]` — build and launch the macOS desktop build (defaults to `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so`, package, align, and sign `dist/<name>-arm64-v8a.apk` (compiles `android-updater-kit` Java classes into `classes.dex` when `APP_MANIFEST_URL` is set)

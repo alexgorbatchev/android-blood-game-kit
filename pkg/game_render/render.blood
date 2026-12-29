@@ -113,7 +113,22 @@ pub fn shape_with_tex(shape_flags: u32, tex_slot: u32) -> u32 {
 }
 
 pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32, shadows: bool) -> Scene3DCamera {
-    let (vp, eye) = game_core.build_view_proj(orbit, zoom, vp_w, vp_h, 0.2f32, 160.0f32)
+    build_camera_with_shake(orbit, game_core.ScreenShake.new(), zoom, vp_w, vp_h, shadows)
+}
+
+pub fn build_camera_with_shake(
+    orbit: game_core.Orbit,
+    shake: game_core.ScreenShake,
+    zoom: f32,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+) -> Scene3DCamera {
+    let shifted = orbit
+    if shake.is_active() {
+        shifted.focus = shifted.focus.add(shake.offset)
+    }
+    let (vp, eye) = game_core.build_view_proj(shifted, zoom, vp_w, vp_h, 0.2f32, 160.0f32)
     let m: [f32; 16] = [
         vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w,
         vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w,

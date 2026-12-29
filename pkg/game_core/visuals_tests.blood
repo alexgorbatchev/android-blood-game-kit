@@ -1,0 +1,183 @@
+namespace game_core
+
+test "follow camera converges smoothly to target and applies velocity look-ahead" {
+    let cam = FollowCamera.new(math.Vec3.new(0.0f32, 4.0f32, 8.0f32), 0.5f32, 10.0f32)
+    cam.snap(math.Vec3.ZERO)
+    assert (cam.position.y - 4.0f32).abs() < 1e-4f32
+    assert (cam.position.z - 8.0f32).abs() < 1e-4f32
+
+    // Move target to (10, 2, -6) and step for 1.5 seconds at 60 Hz.
+    let target = math.Vec3.new(10.0f32, 2.0f32, -6.0f32)
+    for _ in 0u32..90u32 {
+        cam.step(target, math.Vec3.ZERO, 0.016666668f32)
+    }
+    assert cam.position.distance(target.add(cam.offset)) < 0.02f32
+    assert cam.look_at.distance(target.add(cam.look_offset)) < 0.02f32
+
+    // With positive X velocity, look_at leads ahead of target.
+    for _ in 0u32..60u32 {
+        cam.step(target, math.Vec3.new(6.0f32, 0.0f32, 0.0f32), 0.016666668f32)
+    }
+    assert cam.look_at.x > target.x + 2.5f32
+
+    // View-projection places look_at at viewport center.
+    let (vp, eye) = cam.build_view_proj(800.0f32, 600.0f32, 0.1f32, 200.0f32)
+    assert eye.distance(cam.position) < 1e-5f32
+    let proj = world_to_screen(vp, cam.look_at, 800.0f32, 600.0f32)
+    assert proj.is_some()
+    if proj is .Some(pt) {
+        assert (pt.x - 400.0f32).abs() < 0.5f32
+        assert (pt.y - 300.0f32).abs() < 0.5f32
+    }
+}
+
+test "ortho camera 2d projects Vulkan Y-down Z-[0,1] coordinates and respects zoom" {
+    let cam = OrthoCamera2D.new(3.0f32, -2.0f32, 10.0f32)
+    let vp = cam.build_view_proj(800.0f32, 400.0f32, -10.0f32, 10.0f32)
+
+    // Center projects to exact viewport center.
+    let c = world_to_screen(vp, math.Vec3.new(3.0f32, -2.0f32, 0.0f32), 800.0f32, 400.0f32)
+    assert c.is_some()
+    if c is .Some(pt) {
+        assert (pt.x - 400.0f32).abs() < 0.05f32
+        assert (pt.y - 200.0f32).abs() < 0.05f32
+    }
+
+    // Top of world (cy + half_height) maps to screen y = 0 (Vulkan Y-down).
+    let top = world_to_screen(vp, math.Vec3.new(3.0f32, 8.0f32, 0.0f32), 800.0f32, 400.0f32)
+    assert top.is_some()
+    if top is .Some(pt) {
+        assert (pt.x - 400.0f32).abs() < 0.05f32
+        assert pt.y.abs() < 0.05f32
+    }
+
+    // Right edge (cx + half_height * aspect = 3 + 20 = 23) maps to screen x = 800.
+    let right = world_to_screen(vp, math.Vec3.new(23.0f32, -2.0f32, 0.0f32), 800.0f32, 400.0f32)
+    assert right.is_some()
+    if right is .Some(pt) {
+        assert (pt.x - 800.0f32).abs() < 0.05f32
+        assert (pt.y - 200.0f32).abs() < 0.05f32
+    }
+
+    // Zoom 2x halves the visible world extents.
+    cam.zoom = 2.0f32
+    let vp_z = cam.build_view_proj(800.0f32, 400.0f32, -10.0f32, 10.0f32)
+    let top_z = world_to_screen(vp_z, math.Vec3.new(3.0f32, 3.0f32, 0.0f32), 800.0f32, 400.0f32)
+    assert top_z.is_some()
+    if top_z is .Some(pt) {
+        assert pt.y.abs() < 0.05f32
+    }
+
+    // Round-trip screen_to_world recovers center.
+    let w_center = cam.screen_to_world(800.0f32, 400.0f32, 400.0f32, 200.0f32)
+    assert (w_center.x - 3.0f32).abs() < 1e-4f32
+    assert (w_center.y - -2.0f32).abs() < 1e-4f32
+}
+
+test "screen shake accumulates trauma, produces deterministic offsets, and decays to zero" {
+    let a = ScreenShake.seeded(42u32)
+    let b = ScreenShake.seeded(42u32)
+    a.add_trauma(0.6f32)
+    a.add_trauma(0.8f32)
+    assert a.trauma == 1.0f32
+
+    b.add_trauma(1.0f32)
+    a.step(0.016f32)
+    b.step(0.016f32)
+    assert a.offset.x == b.offset.x
+    assert a.offset.y == b.offset.y
+    assert a.offset.z == b.offset.z
+    assert a.roll == b.roll
+    assert a.offset.length() > 0.0f32
+
+    // Decay over several seconds reaches exact zero.
+    for _ in 0u32..300u32 {
+        a.step(0.016666668f32)
+    }
+    assert a.trauma == 0.0f32
+    assert a.offset.length() == 0.0f32
+    assert a.roll == 0.0f32
+    assert !a.is_active()
+}
+
+test "world_to_screen projects center and culls behind-camera and out-of-range points" {
+    let orbit = Orbit {}
+    let (vp, eye) = build_view_proj(orbit, 1.0f32, 400.0f32, 800.0f32, 0.2f32, 100.0f32)
+
+    // Focus point projects directly to screen center.
+    let center = world_to_screen(vp, orbit.focus, 400.0f32, 800.0f32)
+    assert center.is_some()
+    if center is .Some(pt) {
+        assert (pt.x - 200.0f32).abs() < 0.1f32
+        assert (pt.y - 400.0f32).abs() < 0.1f32
+    }
+
+    // Point above focus projects to smaller screen Y (Vulkan Y-down).
+    let above = world_to_screen(vp, orbit.focus.add(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)), 400.0f32, 800.0f32)
+    assert above.is_some()
+    if above is .Some(pt) {
+        assert pt.y < 390.0f32
+    }
+
+    // Point behind the camera (eye + direction away from focus) returns .None.
+    let back_dir = eye.sub(orbit.focus).normalize_or_zero()
+    let behind = eye.add(back_dir.scale(5.0f32))
+    assert world_to_screen(vp, behind, 400.0f32, 800.0f32).is_none()
+
+    // Point beyond z_far returns .None.
+    let fwd_dir = orbit.focus.sub(eye).normalize_or_zero()
+    let too_far = eye.add(fwd_dir.scale(250.0f32))
+    assert world_to_screen(vp, too_far, 400.0f32, 800.0f32).is_none()
+}
+
+test "particle pool emits bursts and trails, simulates motion, and expires cleanly" {
+    let pool = ParticlePool.new(32u64)
+    let dice = Dice.seeded(7u32)
+    pool.emit_burst(math.Vec3.new(1.0f32, 5.0f32, 0.0f32), 16u32, 4.0f32, 0xFF8833u32, 0.2f32, 0.5f32, mut dice)
+    assert pool.active_count() == 16u64
+
+    pool.emit_trail(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0x44CCFFu32, 0.1f32, 0.3f32)
+    assert pool.active_count() == 17u64
+
+    // Stepping moves particles away from origin.
+    pool.step(0.1f32)
+    assert pool.active_count() == 17u64
+    assert pool.particles[0u64].position.distance(math.Vec3.new(1.0f32, 5.0f32, 0.0f32)) > 0.05f32
+
+    // After exceeding maximum lifetime, all particles expire.
+    for _ in 0u32..30u32 {
+        pool.step(0.05f32)
+    }
+    assert pool.active_count() == 0u64
+
+    // Clear resets active count immediately.
+    pool.emit_burst(math.Vec3.ZERO, 10u32, 2.0f32, 0xFFFFFFu32, 0.1f32, 1.0f32, mut dice)
+    assert pool.active_count() == 10u64
+    pool.clear()
+    assert pool.active_count() == 0u64
+}
+
+test "callout pool rises over time and removes expired entries" {
+    let pool = CalloutPool.new()
+    pool.spawn(math.Vec3.new(2.0f32, 1.0f32, -3.0f32), "+100", 0xFFD166u32, 0.6f32)
+    pool.spawn(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), "CRIT!", 0xFF5555u32, 1.2f32)
+    assert pool.active_count() == 2u64
+
+    pool.step(0.25f32)
+    assert pool.active_count() == 2u64
+    assert pool.items[0u64].world_pos.y > 1.2f32
+    assert pool.items[0u64].text == "+100"
+
+    // Step past first callout's 0.6s lifetime; second stays alive.
+    pool.step(0.45f32)
+    assert pool.active_count() == 1u64
+    assert pool.items[0u64].text == "CRIT!"
+
+    // Step past second callout's lifetime.
+    pool.step(0.6f32)
+    assert pool.active_count() == 0u64
+
+    pool.spawn(math.Vec3.ZERO, "GG", 0xFFFFFFu32, 1.0f32)
+    pool.clear()
+    assert pool.active_count() == 0u64
+}

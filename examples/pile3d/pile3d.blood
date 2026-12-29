@@ -27,6 +27,8 @@ pub enum Msg {
     ToggleSleep,
     ToggleShadows,
     ToggleSound,
+    ResumeFromPause,
+    RestartFromPause,
     UpdateCheck,
     UpdateInstall,
     UpdateDismiss,
@@ -42,6 +44,8 @@ pub struct Model {
     pub recs: Vec<BodyRec>
     pub insts: Vec<game_render.Scene3DInstance>
     pub mixer: game_audio.SfxMixer
+    pub clip_bank: game_audio.ClipBank
+    pub chime_clip: Option<u32> = .None
     pub audio_buf: Vec<f32>
     pub audio_started: bool = false
     pub prev_contacts: u64 = 0u64
@@ -49,6 +53,13 @@ pub struct Model {
     pub dice: game_core.Dice = game_core.Dice {}
     pub clock: game_core.FixedClock = game_core.FixedClock { fixed_dt: 0.016666668f32, pace: 1.4f32 }
     pub spawn_seq: u32 = 1000u32
+    pub particles: game_core.ParticlePool
+    pub callouts: game_core.CalloutPool
+    pub shake: game_core.ScreenShake = game_core.ScreenShake {}
+    pub screen_flow: game_hud.ScreenFlow = game_hud.ScreenFlow { current: .Playing }
+    pub platform_ready: bool = false
+    pub settings_dirty: bool = false
+    pub last_keep_screen_on: bool = false
 
     pub orbit: game_core.Orbit = game_core.Orbit {}
     pub zoom: f32 = 1.0f32
@@ -92,7 +103,10 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         recs: move recs,
         insts: move insts,
         mixer: game_audio.SfxMixer.new(),
+        clip_bank: game_audio.ClipBank.new(),
         audio_buf: move audio_buf,
+        particles: game_core.ParticlePool.new(128u64),
+        callouts: game_core.CalloutPool.new(),
         safe_area,
         stats: game_core.NerdStats.new(),
         updates: game_hud.Updates.new(),
@@ -208,7 +222,29 @@ fn spawn_at_screen(mut m: Model, sx: f32, sy: f32) {
     let rec = spawn_body(mut m.world, mut m.dice, m.spawn_seq, pt, m.bounce)
     m.spawn_seq += 1u32
     m.recs.push(rec)
+    m.particles.emit_burst(pt, 6u32, 3.8f32, 0x5fd4f0u32, 0.10f32, 0.42f32, mut m.dice)
     m.mixer.trigger_pop(0.85f32 + (m.spawn_seq % 5u32).to_f32() * 0.12f32)
+}
+
+pub fn trigger_blast_world(mut m: Model, center: math.Vec3) {
+    let radius = 9.0f32
+    m.mixer.trigger_blast(0.95f32)
+    m.particles.emit_burst(center, 28u32, 9.5f32, 0xffa94du32, 0.16f32, 0.65f32, mut m.dice)
+    m.shake.add_trauma(0.65f32)
+    m.callouts.spawn(center.add(math.Vec3.new(0.0f32, 0.8f32, 0.0f32)), "BLAST!", 0xff7a6bu32, 0.90f32)
+    m.world.wake_all()
+    for r in m.recs {
+        if m.world.position(r.id) is .Some(pos) {
+            let delta = pos.sub(center)
+            let dist = delta.length()
+            if dist < radius {
+                let falloff = 1.0f32 - (dist / radius)
+                let dir = if dist > 0.05f32 { delta.scale(1.0f32 / dist) } else { math.Vec3.Y }
+                let imp = dir.scale(16.0f32 * falloff).add(math.Vec3.new(0.0f32, 9.5f32 * falloff, 0.0f32))
+                m.world.apply_impulse(r.id, imp)
+            }
+        }
+    }
 }
 
 fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
@@ -222,19 +258,98 @@ fn blast_at_screen(mut m: Model, sx: f32, sy: f32) {
             .None => math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
         }
     }
-    let radius = 9.0f32
-    m.mixer.trigger_blast(0.95f32)
-    m.world.wake_all()
-    for r in m.recs {
-        if m.world.position(r.id) is .Some(pos) {
-            let delta = pos.sub(center)
-            let dist = delta.length()
-            if dist < radius {
-                let falloff = 1.0f32 - (dist / radius)
-                let dir = if dist > 0.05f32 { delta.scale(1.0f32 / dist) } else { math.Vec3.Y }
-                let imp = dir.scale(16.0f32 * falloff).add(math.Vec3.new(0.0f32, 9.5f32 * falloff, 0.0f32))
-                m.world.apply_impulse(r.id, imp)
-            }
+    trigger_blast_world(mut m, center)
+}
+
+/// Loads saved settings, loads bundled WAV assets, and configures Back/screen-on ergonomics once.
+pub fn init_platform(mut m: Model) needs { game_platform.PlatformHost } {
+    if m.platform_ready { return }
+    m.platform_ready = true
+
+    let store = game_platform.SaveStore.load("pile3d_settings")
+    let need_rebuild = false
+    if store.get_u32("target_bodies") is .Some(n) {
+        let clamped = if n < 20u32 { 20u32 } else if n > 200u32 { 200u32 } else { n }
+        if clamped != m.target_bodies {
+            m.target_bodies = clamped
+            need_rebuild = true
+        }
+    }
+    if store.get_f32("gravity") is .Some(g) {
+        let clamped = if g < 0.0f32 { 0.0f32 } else if g > 25.0f32 { 25.0f32 } else { g }
+        m.gravity = clamped
+        m.world.set_gravity(math.Vec3.new(0.0f32, -clamped, 0.0f32))
+    }
+    if store.get_f32("bounce") is .Some(b) {
+        let clamped = if b < 0.0f32 { 0.0f32 } else if b > 0.95f32 { 0.95f32 } else { b }
+        if (clamped - m.bounce).abs() > 0.001f32 {
+            m.bounce = clamped
+            need_rebuild = true
+        }
+    }
+    if store.get_u32("paint") is .Some(p) {
+        m.paint = game_core.PaintMode.from_index(p.to_u64())
+    }
+    if store.get_bool("sleeping") is .Some(sl) {
+        m.sleeping = sl
+        m.world.set_sleep_enabled(sl)
+    }
+    if store.get_bool("shadows") is .Some(sh) {
+        m.shadows = sh
+    }
+    if store.get_bool("muted") is .Some(mu) {
+        m.mixer.muted = mu
+    }
+    if store.get_bool("show_stats") is .Some(ss) {
+        m.show_stats = ss
+    }
+    if need_rebuild {
+        reset_pile(mut m)
+    }
+
+    if game_platform.load_asset_bytes("sfx/chime.wav") is .Some(wav) {
+        m.chime_clip = m.clip_bank.load_wav(wav.view_of())
+    }
+    game_platform.set_back_intercept(true)
+    game_platform.set_keep_screen_on(!m.paused)
+    m.last_keep_screen_on = !m.paused
+}
+
+fn save_settings(m: Model) needs { game_platform.PlatformHost } {
+    let store = game_platform.SaveStore.new()
+    store.set_u32("target_bodies", m.target_bodies)
+    store.set_f32("gravity", m.gravity)
+    store.set_f32("bounce", m.bounce)
+    store.set_u32("paint", m.paint.to_index().to_u32())
+    store.set_bool("sleeping", m.sleeping)
+    store.set_bool("shadows", m.shadows)
+    store.set_bool("muted", m.mixer.muted)
+    store.set_bool("show_stats", m.show_stats)
+    let _ = store.save("pile3d_settings")
+}
+
+/// Syncs dirty settings, audio focus, keep-screen-on, and Android Back button navigation.
+pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
+    if !m.platform_ready {
+        init_platform(mut m)
+    }
+    if m.settings_dirty {
+        m.settings_dirty = false
+        save_settings(m)
+    }
+    m.mixer.music.set_audio_focus(game_platform.has_audio_focus())
+    let want_awake = !m.paused && !(m.screen_flow.current is .Paused)
+    if want_awake != m.last_keep_screen_on {
+        m.last_keep_screen_on = want_awake
+        game_platform.set_keep_screen_on(want_awake)
+    }
+    if game_platform.poll_back_pressed() {
+        game_platform.haptic(.Tap, 0.5f32)
+        if m.menu_open {
+            m.menu_open = false
+        } else {
+            m.screen_flow.toggle_pause()
+            m.paused = m.screen_flow.current is .Paused
         }
     }
 }
@@ -276,6 +391,20 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) {
     }
 }
 
+/// Returns true while simulation, particles, callouts, shake, dragging, or active updates
+/// need continuous VSync frames; returns false when paused and idle so GPU usage drops to ~0%.
+pub fn Model.needs_continuous_frames(m: Model) -> bool {
+    if !m.paused { return true }
+    if m.particles.active_count() > 0u64 { return true }
+    if m.callouts.active_count() > 0u64 { return true }
+    if m.shake.is_active() { return true }
+    if !(m.hold is .None) { return true }
+    match m.updates.state {
+        .Checking | .Downloading { .. } | .Installing(_) => true
+        _ => false
+    }
+}
+
 pub fn step_physics(mut m: Model, now_ns: u64) {
     let t0 = std.perf.now_ns()
     let steps = m.clock.advance(now_ns, m.paused)
@@ -292,6 +421,9 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
             }
         }
         let _ = m.world.step(m.clock.fixed_dt, 4u32)
+        m.particles.step(m.clock.fixed_dt)
+        m.callouts.step(m.clock.fixed_dt)
+        m.shake.step(m.clock.fixed_dt)
         if m.thud_cooldown > 0.0f32 {
             m.thud_cooldown = m.thud_cooldown - m.clock.fixed_dt
         }
@@ -361,7 +493,7 @@ pub fn pump_audio(mut m: Model) needs { game_audio.AudioOut } {
     if queued < target_q {
         let need = (target_q - queued).to_u64()
         let chunk = if need > 2048u64 { 2048u64 } else { need }
-        m.mixer.render_stereo(mut m.audio_buf.view_of_mut(), chunk)
+        m.mixer.render_stereo_with_clips(mut m.clip_bank, mut m.audio_buf.view_of_mut(), chunk)
         let slice = m.audio_buf.view_of()
         let _ = game_audio.AudioOut.push(slice[0u64..(chunk * 2u64)])
     }
@@ -416,48 +548,112 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
         }
     }
 
-    let cam = game_render.build_camera(m.orbit, m.zoom, m.vp_w, m.vp_h, m.shadows)
+    let p_count = m.particles.particles.len()
+    for i in 0u64..p_count {
+        let pt = m.particles.particles[i]
+        if !pt.active { continue }
+        let shrink = 1.0f32 - pt.life_t() * 0.75f32
+        let r = pt.size * shrink
+        m.insts.push(game_render.Scene3DInstance {
+            pos: [pt.position.x, pt.position.y, pt.position.z],
+            shape: game_render.SHAPE_SPHERE,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [r, r, r],
+            color_rgba: game_core.rgba_from_rgb(pt.color_rgb),
+            material: [0.2f32, 0.0f32, 0.85f32, 1.0f32],
+        })
+    }
+
+    let cam = game_render.build_camera_with_shake(m.orbit, m.shake, m.zoom, m.vp_w, m.vp_h, m.shadows)
     game_render.Scene3D.set(cam, m.insts.view_of())
 }
 
-pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { android_updater_kit.NativeUpdater } {
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {
+    android_updater_kit.NativeUpdater,
+    game_platform.PlatformHost,
+} {
     match msg {
-        .TogglePause => { m.paused = !m.paused }
-        .Reset => {
+        .TogglePause => {
+            m.paused = !m.paused
+            if !m.paused && (m.screen_flow.current is .Paused) {
+                m.screen_flow.current = .Playing
+            }
+            game_platform.haptic(.Tap, 0.5f32)
+        }
+        .ResumeFromPause => {
+            m.screen_flow.current = .Playing
+            m.paused = false
+            game_platform.haptic(.Tap, 0.5f32)
+        }
+        .RestartFromPause => {
+            m.screen_flow.current = .Playing
+            m.paused = false
             m.orbit.focus = math.Vec3 { x: 0.0f32, y: 2.2f32, z: 0.0f32 }
+            m.particles.clear()
+            m.callouts.clear()
+            m.shake.reset()
             reset_pile(mut m)
             m.stats.restart()
+            game_platform.haptic(.Light, 0.7f32)
         }
-        .ToggleStats => { m.show_stats = !m.show_stats }
+        .Reset => {
+            m.orbit.focus = math.Vec3 { x: 0.0f32, y: 2.2f32, z: 0.0f32 }
+            m.particles.clear()
+            m.callouts.clear()
+            m.shake.reset()
+            reset_pile(mut m)
+            m.stats.restart()
+            if m.chime_clip is .Some(cid) {
+                m.mixer.trigger_clip(cid, 0.7f32, 1.0f32, 0.0f32)
+            }
+            game_platform.haptic(.Light, 0.7f32)
+        }
+        .ToggleStats => {
+            m.show_stats = !m.show_stats
+            m.settings_dirty = true
+        }
         .ToggleMenu => { m.menu_open = !m.menu_open }
         .SetTool(t) => { m.tool = t; m.hold = .None }
-        .SetPaint(p) => { m.paint = p }
+        .SetPaint(p) => {
+            m.paint = p
+            m.settings_dirty = true
+        }
         .SetBodies(val) => {
             let next = val.round().to_u32()
             let clamped = if next < 20u32 { 20u32 } else if next > 200u32 { 200u32 } else { next }
             if clamped != m.target_bodies {
                 m.target_bodies = clamped
+                m.settings_dirty = true
                 reset_pile(mut m)
             }
         }
         .SetGravity(g) => {
             m.gravity = g
+            m.settings_dirty = true
             m.world.set_gravity(math.Vec3.new(0.0f32, -g, 0.0f32))
             m.world.wake_all()
         }
         .SetBounce(b) => {
             m.bounce = b
+            m.settings_dirty = true
             reset_pile(mut m)
         }
         .SetZoom(z) => { m.zoom = game_core.clamp_zoom(z) }
         .ZoomDelta(factor) => { m.zoom = game_core.clamp_zoom(m.zoom * factor) }
         .ToggleSleep => {
             m.sleeping = !m.sleeping
+            m.settings_dirty = true
             m.world.set_sleep_enabled(m.sleeping)
             if !m.sleeping { m.world.wake_all() }
         }
-        .ToggleShadows => { m.shadows = !m.shadows }
-        .ToggleSound => { m.mixer.muted = !m.mixer.muted }
+        .ToggleShadows => {
+            m.shadows = !m.shadows
+            m.settings_dirty = true
+        }
+        .ToggleSound => {
+            m.mixer.muted = !m.mixer.muted
+            m.settings_dirty = true
+        }
         .UpdateCheck => {
             m.updates.prepare_check()
             android_updater_kit.check()
@@ -473,7 +669,14 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .DropTen => {
             m.world.wake_all()
-            m.mixer.trigger_pop(1.05f32)
+            if m.chime_clip is .Some(cid) {
+                m.mixer.trigger_clip(cid, 0.65f32, 1.15f32, 0.0f32)
+            } else {
+                m.mixer.trigger_pop(1.05f32)
+            }
+            m.particles.emit_burst(math.Vec3.new(0.0f32, 7.5f32, 0.0f32), 14u32, 5.0f32, 0x4fd1a5u32, 0.12f32, 0.55f32, mut m.dice)
+            m.callouts.spawn(math.Vec3.new(0.0f32, 7.2f32, 0.0f32), "+10", 0x4fd1a5u32, 0.85f32)
+            game_platform.haptic(.Light, 0.65f32)
             for i in 0u32..10u32 {
                 if m.recs.len() >= MAX_BODIES - 4u64 { break }
                 let px = m.dice.spread(2.2f32)
@@ -496,16 +699,19 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         m.grab_id = hit.body
                         m.grab_dist = hit.distance
                         m.world.wake_body(hit.body)
+                        game_platform.haptic(.Tap, 0.4f32)
                     } else {
                         m.hold = .Orbit
                     }
                 }
                 .Spawn => {
                     spawn_at_screen(mut m, x, y)
+                    game_platform.haptic(.Light, 0.55f32)
                     m.hold = .Pour
                 }
                 .Blast => {
                     blast_at_screen(mut m, x, y)
+                    game_platform.haptic(.Heavy, 0.95f32)
                     m.hold = .Orbit
                 }
             }
@@ -545,7 +751,30 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let status = if m.paused { "Paused" } else { "${fps_i} fps" }
     let subtitle = "${m.recs.len()} bodies · ${status}"
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
+    v.stack("pile_root_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if m.callouts.items.len() > 0u64 {
+            let shifted = m.orbit
+            if m.shake.is_active() {
+                shifted.focus = shifted.focus.add(m.shake.offset)
+            }
+            let (vp, _eye) = game_core.build_view_proj(shifted, m.zoom, m.vp_w, m.vp_h, 0.2f32, 160.0f32)
+            let projected: Vec<game_hud.ScreenCallout> = Vec.with_capacity(m.callouts.items.len())
+            for i in 0u64..m.callouts.items.len() {
+                let c = m.callouts.items[i]
+                if game_core.world_to_screen(vp, c.world_pos, m.vp_w, m.vp_h) is .Some(pt) {
+                    projected.push(game_hud.ScreenCallout {
+                        x: pt.x,
+                        y: pt.y,
+                        text: c.text.clone(),
+                        color_rgb: c.color_rgb,
+                        alpha: c.alpha(),
+                    })
+                }
+            }
+            game_hud.world_callouts(mut v, projected.view_of())
+        }
+
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, pad: m.safe_area.to_insets() }) { mut v =>
         game_hud.top_bar_with_stats(
             mut v, st, "3D Pile", subtitle, m.paused, m.show_stats, m.menu_open,
             .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
@@ -603,5 +832,10 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
         game_hud.tool_dock(mut v, st, tools, m.tool.to_index(), "+10", { i =>
             Msg.SetTool(game_core.GameTool.from_index(i))
         }, .DropTen)
+        }
+
+        if m.screen_flow.current is .Paused {
+            game_hud.pause_overlay(mut v, st, "3D Pile", .ResumeFromPause, .RestartFromPause, .ResumeFromPause)
+        }
     }
 }

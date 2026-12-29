@@ -6,7 +6,8 @@ Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and m
 
 - `just setup` — fetch Blood package dependencies
 - `just check` — type- and ownership-check all workspace packages
-- `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, and `pkg/game_audio`
+- `just test` — run unit tests across `pkg/game_core`, `pkg/game_render`, `pkg/game_audio`, `pkg/game_hud`, and `pkg/game_platform`
+- `just screenshots` — run the headless Metal screenshot harness (`examples/pile3d_headless`) writing PNG frames to `.tmp/screenshots/`
 - `just shaders` — recompile `pkg/game_android/android/host/shaders/*.{vert,frag}` into `shaders_scene3d_spv.h` (requires `glslc`)
 - `just run [GAME]` — launch the macOS desktop build (default: `pile3d`)
 - `just build [GAME|ENV]` — cross-compile arm64 `.so` and build/sign `dist/<name>-arm64-v8a.apk` (compiles pinned `android-updater-kit` Java into `classes.dex` when `APP_MANIFEST_URL` is set)
@@ -20,8 +21,8 @@ Reusable Blood (`0.0.25`) base layer for native Android (arm64 Vulkan 1.1) and m
 
 - Keep internal workspace dependencies as bare package names (`Dep { name: "game_core" }`, never relative `.Path`), because Blood `0.0.25` requires external Git dependencies to resolve transitive packages by locked name rather than path.
 - Keep game logic in `examples/<game>/` pure Blood (`caps: []`) with zero C/Objective-C/JNI/platform dependencies.
-- Keep all cross-platform 3D rendering, audio, and host input symbols behind `pkg/game_render` and `pkg/game_audio` (`extern service Scene3D` and `AudioOut`).
-- Any FFI symbol change in `pkg/game_render` or `pkg/game_audio` must be updated in **both** `pkg/game_android` (Vulkan 1.1 + AAudio + JNI) and `pkg/game_mac` (Metal + CoreAudio).
+- Keep all cross-platform 3D rendering, audio, host input, saves, assets, haptics, and sensor symbols behind `pkg/game_render`, `pkg/game_audio`, and `pkg/game_platform` (`extern service Scene3D`, `AudioOut`, `PlatformHost`).
+- Any FFI symbol change in `pkg/game_render`, `pkg/game_audio`, or `pkg/game_platform` must be updated in **both** `pkg/game_android` (Vulkan 1.1 + AAudio + NDK/JNI) and `pkg/game_mac` (Metal + CoreAudio + Foundation).
 
 ## Rendering & Platform Contracts
 

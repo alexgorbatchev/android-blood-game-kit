@@ -109,6 +109,8 @@ struct Scene3DVk {
     VkPipelineLayout shadow_layout;
     VkPipeline shadow_pipeline;
     bool shadow_ready;
+    uint64_t shadow_hash;
+    bool shadow_valid;
 
     // Main 3D pass
     VkPipelineLayout pipeline_layout;
@@ -1163,6 +1165,43 @@ static void s3d_draw_mesh_range(
     }
 }
 
+static uint64_t s3d_fnv_bytes(uint64_t h, const void *ptr, size_t n) {
+    const uint8_t *b = (const uint8_t *)ptr;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211uLL;
+    }
+    return h;
+}
+
+static uint64_t s3d_shadow_scene_hash(
+    bool want_shadows,
+    const float light_dir[4],
+    const Scene3DInstance *insts,
+    uint32_t count,
+    const Scene3DVk *s) {
+    uint64_t h = 14695981039346656037uLL;
+    uint32_t flag = want_shadows ? 1u : 0u;
+    h = s3d_fnv_bytes(h, &flag, sizeof(flag));
+    if (!want_shadows) return h;
+    h = s3d_fnv_bytes(h, light_dir, sizeof(float) * 3u);
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        if (s->custom_meshes[m].generation != 0u) {
+            h = s3d_fnv_bytes(h, &m, sizeof(m));
+            h = s3d_fnv_bytes(h, &s->custom_meshes[m].generation, sizeof(uint64_t));
+        }
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        uint32_t geom_shape = insts[i].shape & 0xFFFFu;
+        h = s3d_fnv_bytes(h, insts[i].pos, sizeof(float) * 3u);
+        h = s3d_fnv_bytes(h, &geom_shape, sizeof(geom_shape));
+        h = s3d_fnv_bytes(h, insts[i].quat, sizeof(float) * 4u);
+        h = s3d_fnv_bytes(h, insts[i].scale, sizeof(float) * 3u);
+    }
+    return h;
+}
+
 void scene3d_vk_record(
     Scene3DVk *s, VkCommandBuffer cmd, uint32_t frame_idx, uint32_t img_idx, uint32_t rot_bits) {
     if (!s || img_idx >= s->fb_count || s->render_pass == VK_NULL_HANDLE || s->pipeline == VK_NULL_HANDLE) return;
@@ -1194,41 +1233,46 @@ void scene3d_vk_record(
     float light_vp[16];
     s3d_build_light_vp(g_cam.light_dir, g_insts, g_inst_count, light_vp);
 
-    // 1. Directional Shadow Map Pass
+    // 1. Directional Shadow Map Pass (skip when shadow-casting geometry & light are unchanged)
     if (s->shadow_ready) {
-        const VkClearValue sclear = { .depthStencil = { 1.0f, 0u } };
-        const VkRenderPassBeginInfo srp = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = s->shadow_pass, .framebuffer = s->shadow_fb,
-            .renderArea = { .extent = { SHADOW_MAP_DIM, SHADOW_MAP_DIM } },
-            .clearValueCount = 1u, .pClearValues = &sclear,
-        };
-        s->vk.CmdBeginRenderPass(cmd, &srp, VK_SUBPASS_CONTENTS_INLINE);
-        if (want_shadows && total > 0u) {
-            const VkViewport svp = { 0.0f, 0.0f, (float)SHADOW_MAP_DIM, (float)SHADOW_MAP_DIM, 0.0f, 1.0f };
-            const VkRect2D ssc = { .extent = { SHADOW_MAP_DIM, SHADOW_MAP_DIM } };
-            s->vk.CmdSetViewport(cmd, 0u, 1u, &svp);
-            s->vk.CmdSetScissor(cmd, 0u, 1u, &ssc);
-            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->shadow_pipeline);
-            s->vk.CmdPushConstants(cmd, s->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, light_vp);
-            for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                if (counts[m] == 0u) continue;
-                // Draw contiguous shadow-casting runs inside each mesh bucket
-                uint32_t run_start = 0u, run_len = 0u;
-                for (uint32_t k = 0u; k < counts[m]; k++) {
-                    bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
-                    if (casts) {
-                        if (run_len == 0u) run_start = offsets[m] + k;
-                        run_len++;
-                    } else if (run_len > 0u) {
-                        s3d_draw_mesh_range(s, cmd, fi, m, run_start, run_len);
-                        run_len = 0u;
+        uint64_t shash = s3d_shadow_scene_hash(want_shadows, g_cam.light_dir, g_insts, g_inst_count, s);
+        if (!s->shadow_valid || s->shadow_hash != shash) {
+            const VkClearValue sclear = { .depthStencil = { 1.0f, 0u } };
+            const VkRenderPassBeginInfo srp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->shadow_pass, .framebuffer = s->shadow_fb,
+                .renderArea = { .extent = { SHADOW_MAP_DIM, SHADOW_MAP_DIM } },
+                .clearValueCount = 1u, .pClearValues = &sclear,
+            };
+            s->vk.CmdBeginRenderPass(cmd, &srp, VK_SUBPASS_CONTENTS_INLINE);
+            if (want_shadows && total > 0u) {
+                const VkViewport svp = { 0.0f, 0.0f, (float)SHADOW_MAP_DIM, (float)SHADOW_MAP_DIM, 0.0f, 1.0f };
+                const VkRect2D ssc = { .extent = { SHADOW_MAP_DIM, SHADOW_MAP_DIM } };
+                s->vk.CmdSetViewport(cmd, 0u, 1u, &svp);
+                s->vk.CmdSetScissor(cmd, 0u, 1u, &ssc);
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->shadow_pipeline);
+                s->vk.CmdPushConstants(cmd, s->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, light_vp);
+                for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+                    if (counts[m] == 0u) continue;
+                    // Draw contiguous shadow-casting runs inside each mesh bucket
+                    uint32_t run_start = 0u, run_len = 0u;
+                    for (uint32_t k = 0u; k < counts[m]; k++) {
+                        bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                        if (casts) {
+                            if (run_len == 0u) run_start = offsets[m] + k;
+                            run_len++;
+                        } else if (run_len > 0u) {
+                            s3d_draw_mesh_range(s, cmd, fi, m, run_start, run_len);
+                            run_len = 0u;
+                        }
                     }
+                    if (run_len > 0u) s3d_draw_mesh_range(s, cmd, fi, m, run_start, run_len);
                 }
-                if (run_len > 0u) s3d_draw_mesh_range(s, cmd, fi, m, run_start, run_len);
             }
+            s->vk.CmdEndRenderPass(cmd);
+            s->shadow_hash = shash;
+            s->shadow_valid = true;
         }
-        s->vk.CmdEndRenderPass(cmd);
     }
 
     // Update Frame UBO

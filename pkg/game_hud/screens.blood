@@ -1,0 +1,334 @@
+namespace game_hud
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Title,
+    LevelSelect,
+    Playing,
+    Paused,
+    GameOver,
+}
+
+@derive(Copy, Eq)
+pub struct ScreenFlow {
+    pub current: Screen = .Title
+    pub level: u32 = 0u32
+    pub score: i64 = 0i64
+    pub best_score: i64 = 0i64
+}
+
+pub fn ScreenFlow.new(initial: Screen) -> ScreenFlow {
+    ScreenFlow { current: initial }
+}
+
+pub fn ScreenFlow.start_play(mut f: ScreenFlow, level: u32) {
+    f.current = .Playing
+    f.level = level
+    f.score = 0i64
+}
+
+pub fn ScreenFlow.toggle_pause(mut f: ScreenFlow) {
+    match f.current {
+        .Playing => { f.current = .Paused }
+        .Paused => { f.current = .Playing }
+        _ => {}
+    }
+}
+
+pub fn ScreenFlow.finish_run(mut f: ScreenFlow, score: i64) {
+    f.score = score
+    if score > f.best_score {
+        f.best_score = score
+    }
+    f.current = .GameOver
+}
+
+pub fn ScreenFlow.go_title(mut f: ScreenFlow) {
+    f.current = .Title
+}
+
+pub fn ScreenFlow.go_levels(mut f: ScreenFlow) {
+    f.current = .LevelSelect
+}
+
+/// Handles hardware/system Back navigation. Returns `true` when consumed
+/// internally and `false` on `Title` so Android can exit cleanly.
+pub fn ScreenFlow.handle_back(mut f: ScreenFlow) -> bool {
+    match f.current {
+        .Title => false
+        .LevelSelect => {
+            f.current = .Title
+            true
+        }
+        .Playing => {
+            f.current = .Paused
+            true
+        }
+        .Paused => {
+            f.current = .Playing
+            true
+        }
+        .GameOver => {
+            f.current = .Title
+            true
+        }
+    }
+}
+
+fn overlay_button<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    key: str,
+    lbl: str,
+    primary: bool,
+    move on_click: Msg,
+) {
+    let box_st = if primary {
+        st.btn_md_pri
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x1b2230u32, 0.96f32)),
+            border: .Some(ui.Color.from_rgb(0xffffffu32, 0.14f32)),
+            border_w: 1.0f32,
+            radius: 3.0f32,
+            pad: ui.Insets { left: 11.0f32, top: 7.0f32, right: 11.0f32, bottom: 7.0f32, specified: true },
+        })
+    }
+    let txt_st = if primary { st.btn_txt_pri } else { st.btn_txt }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 34.0f32, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.on_click(move on_click)
+        v.text("t", lbl, txt_st)
+    }
+}
+
+fn overlay_backdrop_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x060910u32, 0.72f32)),
+        overlay: true,
+        blocks_input: true,
+    })
+}
+
+fn overlay_card_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141923u32, 0.96f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.16f32)),
+        border_w: 1.0f32,
+        radius: 7.0f32,
+        pad: ui.Insets { left: 16.0f32, top: 16.0f32, right: 16.0f32, bottom: 16.0f32, specified: true },
+    })
+}
+
+fn overlay_stat_box_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0c1018u32, 0.96f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.10f32)),
+        border_w: 1.0f32,
+        radius: 4.0f32,
+        pad: ui.Insets { left: 10.0f32, top: 7.0f32, right: 10.0f32, bottom: 7.0f32, specified: true },
+    })
+}
+
+/// Full-screen title screen overlay matching `game_hud.styles`.
+pub fn title_overlay<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    title: str,
+    subtitle: str,
+    best_score: i64,
+    move on_play: Msg,
+    move on_levels: Msg,
+) {
+    let backdrop = overlay_backdrop_style(mut v)
+    let card = overlay_card_style(mut v)
+    let stat_box = overlay_stat_box_style(mut v)
+    let heading_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 20.0f32, face: FACE_BOLD, explicit_face: true, align: .Center },
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
+        font: ui.Font { size_pt: 11.5f32, face: FACE_REGULAR, explicit_face: true, align: .Center },
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf8fafcu32, 1.0f32)),
+        font: ui.Font { size_pt: 13.0f32, face: FACE_BOLD, explicit_face: true, tabular_digits: true },
+    })
+
+    v.col("title_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("title_card", ui.Box { w: .Fixed { pt: 280.0f32 }, gap: 12.0f32, align: .Center, style: card }) { mut v =>
+            v.describe_dialog()
+            v.col("title_hdr", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+                v.text("title_txt", title, heading_st)
+                if subtitle.len() > 0u64 {
+                    v.text("title_sub", subtitle, sub_st)
+                }
+            }
+            if best_score > 0i64 {
+                v.row("title_best", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, justify: .SpaceBetween, style: stat_box }) { mut v =>
+                    v.text("k", "BEST", st.sub)
+                    v.text("v", "${best_score}", val_st)
+                }
+            }
+            v.col("title_actions", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                overlay_button(mut v, st, "btn_play", "Play", true, move on_play)
+                overlay_button(mut v, st, "btn_levels", "Levels", false, move on_levels)
+            }
+        }
+    }
+}
+
+/// Full-screen pause modal overlay matching `game_hud.styles`.
+pub fn pause_overlay<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    title: str,
+    move on_resume: Msg,
+    move on_restart: Msg,
+    move on_title: Msg,
+) {
+    let backdrop = overlay_backdrop_style(mut v)
+    let card = overlay_card_style(mut v)
+    let heading_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 18.0f32, face: FACE_BOLD, explicit_face: true, align: .Center },
+    })
+    let kicker_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x94a3b8u32, 1.0f32)),
+        font: ui.Font { size_pt: 10.0f32, face: FACE_REGULAR, explicit_face: true, align: .Center },
+    })
+    let heading = if title.len() > 0u64 { title } else { "Paused" }
+
+    v.col("pause_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("pause_card", ui.Box { w: .Fixed { pt: 280.0f32 }, gap: 12.0f32, align: .Center, style: card }) { mut v =>
+            v.describe_dialog()
+            v.col("pause_hdr", ui.Box { w: .Fill, gap: 3.0f32, align: .Center }) { mut v =>
+                if heading != "Paused" && heading != "PAUSED" {
+                    v.text("pause_kicker", "PAUSED", kicker_st)
+                }
+                v.text("pause_title", heading, heading_st)
+            }
+            v.col("pause_actions", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                overlay_button(mut v, st, "btn_resume", "Resume", true, move on_resume)
+                overlay_button(mut v, st, "btn_restart", "Restart", false, move on_restart)
+                overlay_button(mut v, st, "btn_title", "Title", false, move on_title)
+            }
+        }
+    }
+}
+
+/// Full-screen game over modal overlay matching `game_hud.styles`.
+pub fn game_over_overlay<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    score: i64,
+    best_score: i64,
+    move on_retry: Msg,
+    move on_title: Msg,
+) {
+    let backdrop = overlay_backdrop_style(mut v)
+    let card = overlay_card_style(mut v)
+    let stat_box = overlay_stat_box_style(mut v)
+    let heading_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 19.0f32, face: FACE_BOLD, explicit_face: true, align: .Center },
+    })
+    let badge_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x4fd1a5u32, 1.0f32)),
+        font: ui.Font { size_pt: 10.5f32, face: FACE_BOLD, explicit_face: true, align: .Center },
+    })
+    let score_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf8fafcu32, 1.0f32)),
+        font: ui.Font { size_pt: 16.0f32, face: FACE_BOLD, explicit_face: true, tabular_digits: true },
+    })
+    let best_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xcbd5e1u32, 1.0f32)),
+        font: ui.Font { size_pt: 12.5f32, face: FACE_REGULAR, explicit_face: true, tabular_digits: true },
+    })
+    let is_new_best = score > 0i64 && score >= best_score
+
+    v.col("game_over_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("game_over_card", ui.Box { w: .Fixed { pt: 280.0f32 }, gap: 12.0f32, align: .Center, style: card }) { mut v =>
+            v.describe_dialog()
+            v.col("go_hdr", ui.Box { w: .Fill, gap: 3.0f32, align: .Center }) { mut v =>
+                v.text("go_title", "Game Over", heading_st)
+                if is_new_best {
+                    v.text("go_new_best", "NEW BEST", badge_st)
+                }
+            }
+            v.col("go_scores", ui.Box { w: .Fill, gap: 6.0f32, style: stat_box }) { mut v =>
+                v.row("go_score_row", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("k", "SCORE", st.sub)
+                    v.text("v", "${score}", score_st)
+                }
+                v.row("go_best_row", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("k", "BEST", st.sub)
+                    v.text("v", "${best_score}", best_st)
+                }
+            }
+            v.col("go_actions", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                overlay_button(mut v, st, "btn_retry", "Retry", true, move on_retry)
+                overlay_button(mut v, st, "btn_title", "Title", false, move on_title)
+            }
+        }
+    }
+}
+
+pub struct ScreenCallout {
+    pub x: f32
+    pub y: f32
+    pub text: str
+    pub color_rgb: u32
+    pub alpha: f32
+}
+
+/// Renders projected world-space floating callouts at their `(x, y)` screen
+/// coordinates in a non-blocking overlay layer using `paint_rect` + Maple Mono `paint_text`.
+pub fn world_callouts<Msg>(mut v: ui.View<Msg>, callouts: [ScreenCallout]) {
+    if callouts.len() == 0u64 { return }
+
+    let layer_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let font = ui.Font {
+        size_pt: 11.0f32,
+        face: FACE_BOLD,
+        explicit_face: true,
+        align: .Center,
+        tabular_digits: true,
+    }
+
+    v.col("world_callouts", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        for i in 0u64..callouts.len() {
+            let c = callouts[i]
+            if c.text.len() == 0u64 { continue }
+            if !(c.x == c.x) || !(c.y == c.y) || !(c.alpha == c.alpha) { continue }
+            let a = if c.alpha < 0.0f32 { 0.0f32 } else if c.alpha > 1.0f32 { 1.0f32 } else { c.alpha }
+            if a <= 0.01f32 { continue }
+
+            let measured = v.measure_text(c.text, font)
+            let est_w = c.text.len().to_f32() * 6.8f32
+            let text_w = if measured > 1.0f32 { measured } else { est_w }
+            let pad_x = 6.0f32
+            let pad_y = 3.0f32
+            let box_w = text_w + pad_x * 2.0f32
+            let box_h = 18.0f32
+            let bx = c.x - box_w * 0.5f32
+            let by = c.y - box_h * 0.5f32
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: bx, y: by, w: box_w, h: box_h },
+                fill: ui.Color.from_rgb(0x0c1018u32, 0.86f32 * a),
+                radius: 4.0f32,
+                border_w: 1.0f32,
+                border_color: ui.Color.from_rgb(c.color_rgb, 0.55f32 * a),
+            })
+            let _ = v.paint_text(c.text, ui.PaintText {
+                at: ui.Rect { x: bx + pad_x, y: by + pad_y, w: text_w, h: box_h - pad_y * 2.0f32 },
+                color: ui.Color.from_rgb(c.color_rgb, a),
+                font,
+            })
+        }
+    }
+}

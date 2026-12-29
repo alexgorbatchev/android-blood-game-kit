@@ -12,7 +12,10 @@ check:
     blood check
 
 test:
-    blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/ pkg/game_hud/
+    blood test pkg/game_core/ pkg/game_render/ pkg/game_audio/ pkg/game_hud/ pkg/game_platform/
+
+screenshots:
+    blood run pile3d_headless.main --release
 
 shaders:
     bash scripts/compile-shaders.sh

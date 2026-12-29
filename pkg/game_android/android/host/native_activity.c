@@ -40,6 +40,7 @@
 #include "scene3d_vk.h"
 #include "game_host_ext.h"
 #include "audio_android.h"
+#include "platform_android.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -1856,6 +1857,13 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
             uint64_t qgen = host->input_queue_gen;
             host->key_handled = false;
             host->back_captured = false;
+            if (deliver && platform_android_back_intercept_enabled()) {
+                platform_android_note_back_pressed();
+                host->back_captured = true;
+                host->wants_frame = true;
+                blood_android_post_frame(host);
+                return 1;
+            }
             if (deliver) {
                 blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_ESCAPE);
             }
@@ -1868,7 +1876,7 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
     if (action != AKEY_EVENT_ACTION_UP) return 0;
     if (host->back_captured) {
         host->back_captured = false;
-        if (deliver) {
+        if (!platform_android_take_back_intercepted_press() && deliver) {
             blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY_UP, UI_KEY_ESCAPE);
         }
         return 1;
@@ -1940,6 +1948,8 @@ static int blood_android_handle_input_pinned(
                 (void)blood_android_dispatch_pinned(
                     host, BLOOD_ANDROID_EV_BLUR, 0u, ox, oy, now_ns, NULL, 0, false);
             }
+            host->wants_frame = true;
+            blood_android_post_frame(host);
             return 1;
         }
         return blood_android_handle_motion(host, token, queue, qgen, ev);
@@ -2046,6 +2056,8 @@ static void blood_android_on_resume(ANativeActivity *activity) {
     blood_android_pin(host);
     bool was_paused = host->paused;
     host->paused = false;
+    platform_android_on_resume(activity);
+    platform_android_set_audio_focus(!host->paused && host->window_focused);
     if (was_paused) {
         blood_android_bump_keyboard_show_seq(host);
     }
@@ -2170,6 +2182,8 @@ static void blood_android_on_pause(ANativeActivity *activity) {
     if (host == NULL || host->destroyed) return;
     blood_android_pin(host);
     host->paused = true;
+    platform_android_on_pause();
+    platform_android_set_audio_focus(false);
     host->wants_frame = false;
     host->retry = false;
     host->keyboard_open = false;
@@ -2187,6 +2201,7 @@ static void blood_android_on_stop(ANativeActivity *activity) {
     if (host == NULL || host->destroyed) return;
     blood_android_pin(host);
     host->stopped = true;
+    platform_android_set_audio_focus(false);
     host->wants_frame = false;
     host->retry = false;
     host->blur_pending = false;
@@ -2210,6 +2225,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     blood_android_fonts_close(&host->fonts, activity->env);
     host->activity = NULL;
     game_host_set_activity(NULL, NULL);
+    platform_android_destroy();
     blood_android_slot_release(host->frame_token);
     host->frame_token = 0uLL;
     blood_android_borrow_purge_host(host);
@@ -2264,6 +2280,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         blood_android_reset_pointer(host);
         game_host_reset_ext_input();
         game_audio_pause();
+        platform_android_set_audio_focus(false);
         if (host->event_in_flight || host->configure_in_flight || host->draining_retired) {
             host->blur_pending = true;
         } else {
@@ -2274,6 +2291,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
     } else {
         bool was_focused = host->window_focused;
         host->window_focused = true;
+        platform_android_set_audio_focus(!host->paused);
         host->blur_pending = false;
         if (!was_focused) {
             host->keyboard_dismissed = false;
@@ -2285,6 +2303,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         (void)blood_android_dispatch_pinned(
             host, BLOOD_ANDROID_EV_FOCUS, 0u, 0, 0, blood_android_mono_ns(), NULL, 0, false);
         (void)blood_android_sync_keyboard(host);
+        platform_android_sync_keep_screen_on(activity);
         game_host_query_window_insets(activity, host->scale);
         game_audio_resume();
     }
@@ -2493,6 +2512,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     game_host_set_activity(activity->vm, activity->clazz);
     host->ui_thread = pthread_self();
     host->looper = ALooper_forThread();
+    platform_android_init(activity, host->looper);
     host->choreographer = AChoreographer_getInstance();
     host->window_gen = 1uLL;
     host->input_queue_gen = 1uLL;

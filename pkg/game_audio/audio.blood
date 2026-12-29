@@ -2,6 +2,8 @@ namespace game_audio
 
 pub const SAMPLE_RATE: u32 = 48000u32
 pub const MAX_VOICES: u64 = 16u64
+pub const MAX_CLIP_VOICES: u64 = 16u64
+const FOCUS_RAMP_PER_SAMPLE: f32 = 0.0008333333f32
 
 @derive(Copy, Eq)
 pub enum VoiceKind {
@@ -22,21 +24,288 @@ pub struct Voice {
     pub pan: f32 = 0.0f32
 }
 
+/// Decoded PCM audio clip normalized to `[-1.0, 1.0]` (interleaved mono or stereo).
+pub struct AudioClip {
+    pub samples: Vec<f32>
+    pub channels: u16 = 1u16
+    pub sample_rate: u32 = 48000u32
+}
+
+pub fn AudioClip.frame_count(c: AudioClip) -> u64 {
+    if c.channels == 0u16 { return 0u64 }
+    c.samples.len() / c.channels.to_u64()
+}
+
+pub fn AudioClip.duration_secs(c: AudioClip) -> f32 {
+    if c.sample_rate == 0u32 { return 0.0f32 }
+    c.frame_count().to_f32() / c.sample_rate.to_f32()
+}
+
+/// Samples the clip at fractional frame index `pos` with linear interpolation.
+pub fn AudioClip.sample_stereo(c: AudioClip, pos: f64) -> (f32, f32) {
+    let frames = c.frame_count()
+    if frames == 0u64 || pos < 0.0 { return (0.0f32, 0.0f32) }
+    let i0 = pos.floor().to_u64()
+    if i0 >= frames { return (0.0f32, 0.0f32) }
+    let i1 = if i0 + 1u64 < frames { i0 + 1u64 } else { i0 }
+    let frac = (pos - i0.to_f64()).to_f32()
+    if c.channels == 1u16 {
+        let s0 = c.samples[i0]
+        let s1 = c.samples[i1]
+        let v = s0 + (s1 - s0) * frac
+        (v, v)
+    } else {
+        let l0 = c.samples[i0 * 2u64]
+        let r0 = c.samples[i0 * 2u64 + 1u64]
+        let l1 = c.samples[i1 * 2u64]
+        let r1 = c.samples[i1 * 2u64 + 1u64]
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn fourcc_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a && bytes[off + 1u64] == b && bytes[off + 2u64] == c && bytes[off + 3u64] == d
+}
+
+/// Decodes a standard RIFF/WAVE PCM (8-bit unsigned or 16-bit signed LE, mono/stereo) buffer.
+pub fn decode_wav_pcm(bytes: [u8]) -> Option<AudioClip> {
+    if bytes.len() < 12u64 { return .None }
+    // "RIFF" and "WAVE"
+    if !fourcc_eq(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) { return .None }
+    if !fourcc_eq(bytes, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8) { return .None }
+
+    let has_fmt = false
+    let has_data = false
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let off: u64 = 12u64
+    while off + 8u64 <= bytes.len() {
+        let chunk_size = read_u32_le(bytes, off + 4u64).to_u64()
+        let payload = off + 8u64
+        if chunk_size > bytes.len() - payload { return .None }
+
+        // "fmt "
+        if fourcc_eq(bytes, off, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) {
+            if chunk_size < 16u64 { return .None }
+            let audio_format = read_u16_le(bytes, payload)
+            if audio_format != 1u16 { return .None }
+            channels = read_u16_le(bytes, payload + 2u64)
+            sample_rate = read_u32_le(bytes, payload + 4u64)
+            bits_per_sample = read_u16_le(bytes, payload + 14u64)
+            if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 { return .None }
+            if bits_per_sample != 16u16 && bits_per_sample != 8u16 { return .None }
+            has_fmt = true
+        } else if fourcc_eq(bytes, off, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            // "data"
+            data_start = payload
+            data_len = chunk_size
+            has_data = true
+        }
+
+        let pad = chunk_size & 1u64
+        if chunk_size + pad > bytes.len() - payload { break }
+        off = payload + chunk_size + pad
+    }
+
+    if !has_fmt || !has_data { return .None }
+
+    let bytes_per_sample = (bits_per_sample / 8u16).to_u64()
+    let frame_stride = bytes_per_sample * channels.to_u64()
+    if frame_stride == 0u64 { return .None }
+    let total_frames = data_len / frame_stride
+    let total_samples = total_frames * channels.to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+
+    if bits_per_sample == 16u16 {
+        let i: u64 = 0u64
+        while i < total_samples {
+            let p = data_start + i * 2u64
+            let raw = read_u16_le(bytes, p).to_u32()
+            let signed = if raw >= 32768u32 { raw.to_i32() - 65536i32 } else { raw.to_i32() }
+            samples.push(signed.to_f32() / 32768.0f32)
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < total_samples {
+            let b = bytes[data_start + i]
+            samples.push((b.to_f32() - 128.0f32) / 128.0f32)
+            i += 1u64
+        }
+    }
+
+    .Some(AudioClip { samples, channels, sample_rate })
+}
+
+/// Bank of decoded `AudioClip` assets referenced by `u32` clip ID.
+pub struct ClipBank {
+    pub clips: Vec<AudioClip>
+}
+
+pub fn ClipBank.new() -> ClipBank {
+    ClipBank { clips: Vec.with_capacity(16u64) }
+}
+
+pub fn ClipBank.load_wav(mut bank: ClipBank, bytes: [u8]) -> Option<u32> {
+    match move decode_wav_pcm(bytes) {
+        .Some(clip) => {
+            let id = bank.clips.len().to_u32()
+            bank.clips.push(move clip)
+            .Some(id)
+        }
+        .None => .None
+    }
+}
+
+pub fn ClipBank.add_clip(mut bank: ClipBank, move clip: AudioClip) -> u32 {
+    let id = bank.clips.len().to_u32()
+    bank.clips.push(move clip)
+    id
+}
+
+pub fn ClipBank.len(bank: ClipBank) -> u64 {
+    bank.clips.len()
+}
+
+pub fn ClipBank.clear(mut bank: ClipBank) {
+    bank.clips.clear()
+}
+
+@derive(Copy)
+pub struct ClipVoice {
+    pub active: bool = false
+    pub clip_id: u32 = 0u32
+    pub pos: f64 = 0.0
+    pub gain: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub pan: f32 = 0.0f32
+}
+
+/// Looping background music player with smooth Android audio-focus ducking/muting.
+@derive(Copy)
+pub struct MusicPlayer {
+    pub clip_id: u32 = 0u32
+    pub has_track: bool = false
+    pub playing: bool = false
+    pub looping: bool = true
+    pub pos: f64 = 0.0
+    pub volume: f32 = 0.6f32
+    pub audio_focus: bool = true
+    pub focus_gain: f32 = 1.0f32
+}
+
+pub fn MusicPlayer.new() -> MusicPlayer {
+    MusicPlayer {}
+}
+
+pub fn MusicPlayer.set_track(mut mp: MusicPlayer, clip_id: u32, looping: bool) {
+    mp.clip_id = clip_id
+    mp.has_track = true
+    mp.looping = looping
+    mp.pos = 0.0
+}
+
+pub fn MusicPlayer.play(mut mp: MusicPlayer) {
+    if mp.has_track {
+        mp.playing = true
+    }
+}
+
+pub fn MusicPlayer.pause(mut mp: MusicPlayer) {
+    mp.playing = false
+}
+
+pub fn MusicPlayer.stop(mut mp: MusicPlayer) {
+    mp.playing = false
+    mp.pos = 0.0
+}
+
+pub fn MusicPlayer.set_volume(mut mp: MusicPlayer, v: f32) {
+    mp.volume = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+pub fn MusicPlayer.set_audio_focus(mut mp: MusicPlayer, focused: bool) {
+    mp.audio_focus = focused
+}
+
+priv fn step_music_frame(mut mp: MusicPlayer, bank: ClipBank) -> (f32, f32) {
+    // Smoothly ramp focus gain so focus loss/gain never clicks.
+    let target = if mp.audio_focus { 1.0f32 } else { 0.0f32 }
+    if mp.focus_gain < target {
+        let next = mp.focus_gain + FOCUS_RAMP_PER_SAMPLE
+        mp.focus_gain = if next > target { target } else { next }
+    } else if mp.focus_gain > target {
+        let next = mp.focus_gain - FOCUS_RAMP_PER_SAMPLE
+        mp.focus_gain = if next < target { target } else { next }
+    }
+
+    if !mp.playing || !mp.has_track { return (0.0f32, 0.0f32) }
+    let idx = mp.clip_id.to_u64()
+    if idx >= bank.clips.len() {
+        mp.playing = false
+        return (0.0f32, 0.0f32)
+    }
+    let frames = bank.clips[idx].frame_count()
+    if frames == 0u64 {
+        mp.playing = false
+        return (0.0f32, 0.0f32)
+    }
+
+    let (cl, cr) = bank.clips[idx].sample_stereo(mp.pos)
+    let step = bank.clips[idx].sample_rate.to_f64() / SAMPLE_RATE.to_f64()
+    let next_pos = mp.pos + step
+    let frames_f = frames.to_f64()
+    if next_pos >= frames_f {
+        if mp.looping {
+            mp.pos = next_pos - frames_f * (next_pos / frames_f).floor()
+        } else {
+            mp.pos = 0.0
+            mp.playing = false
+        }
+    } else {
+        mp.pos = next_pos
+    }
+
+    let g = mp.volume * mp.focus_gain
+    (cl * g, cr * g)
+}
+
 pub struct SfxMixer {
     pub voices: [Voice; 16]
+    pub clip_voices: [ClipVoice; 16]
+    pub music: MusicPlayer = MusicPlayer {}
     pub muted: bool = false
     pub master_gain: f32 = 0.75f32
     pub noise_state: u32 = 0x1357_9BDFu32
     pub next_slot: u64 = 0u64
+    pub next_clip_slot: u64 = 0u64
 }
 
 pub fn SfxMixer.new() -> SfxMixer {
     SfxMixer {
         voices: [Voice {}; 16],
+        clip_voices: [ClipVoice {}; 16],
+        music: MusicPlayer.new(),
         muted: false,
         master_gain: 0.75f32,
         noise_state: 0x1357_9BDFu32,
         next_slot: 0u64,
+        next_clip_slot: 0u64,
     }
 }
 
@@ -56,6 +325,15 @@ fn alloc_slot(mut m: SfxMixer) -> u64 {
     }
     let s = m.next_slot % MAX_VOICES
     m.next_slot += 1u64
+    s
+}
+
+priv fn alloc_clip_slot(mut m: SfxMixer) -> u64 {
+    for i in 0u64..MAX_CLIP_VOICES {
+        if !m.clip_voices[i].active { return i }
+    }
+    let s = m.next_clip_slot % MAX_CLIP_VOICES
+    m.next_clip_slot += 1u64
     s
 }
 
@@ -103,12 +381,71 @@ pub fn SfxMixer.trigger_blast(mut m: SfxMixer, intensity: f32) {
     }
 }
 
+/// Triggers a decoded `AudioClip` voice with gain, pitch multiplier, and stereo pan `[-1..1]`.
+pub fn SfxMixer.trigger_clip(mut m: SfxMixer, clip_id: u32, gain: f32, pitch: f32, pan: f32) {
+    if gain <= 0.001f32 { return }
+    let g = if gain > 2.0f32 { 2.0f32 } else { gain }
+    let p = if pitch < 0.25f32 { 0.25f32 } else if pitch > 4.0f32 { 4.0f32 } else { pitch }
+    let pn = if pan < -1.0f32 { -1.0f32 } else if pan > 1.0f32 { 1.0f32 } else { pan }
+    let slot = alloc_clip_slot(mut m)
+    m.clip_voices[slot] = ClipVoice {
+        active: true,
+        clip_id,
+        pos: 0.0,
+        gain: g,
+        pitch: p,
+        pan: pn,
+    }
+}
+
 fn soft_clip(x: f32) -> f32 {
     let a = x.abs()
     x / (1.0f32 + a * 0.6f32)
 }
 
-/// Renders `frames` interleaved stereo float samples into `out[0..frames*2]`.
+priv fn step_procedural_voices(mut m: SfxMixer, dt: f32, pi2: f32) -> (f32, f32) {
+    let left = 0.0f32
+    let right = 0.0f32
+    for vi in 0u64..MAX_VOICES {
+        let kind = m.voices[vi].kind
+        if kind is .Off { continue }
+        let age = m.voices[vi].age
+        let dur = m.voices[vi].duration
+        if age >= dur {
+            m.voices[vi].kind = .Off
+            continue
+        }
+        let t = age / dur
+        let inv = 1.0f32 - t
+        let env = inv * inv
+        let inst_f = match kind {
+            .Thud => m.voices[vi].freq * (0.45f32 + 0.55f32 * inv)
+            .Pop => m.voices[vi].freq * (1.0f32 + 0.9f32 * t)
+            .Blast => m.voices[vi].freq * (0.25f32 + 0.75f32 * inv * inv)
+            .Off => 0.0f32
+        }
+        let ph = m.voices[vi].phase + pi2 * inst_f * dt
+        let ph_wrap = if ph > pi2 { ph - pi2 } else { ph }
+        m.voices[vi].phase = ph_wrap
+        m.voices[vi].age = age + dt
+
+        let body = ph_wrap.sin()
+        let sig = match kind {
+            .Thud => (body * 0.8f32 + next_noise(mut m) * 0.2f32 * inv) * env * m.voices[vi].gain
+            .Pop => body * env * m.voices[vi].gain
+            .Blast => (body * 0.55f32 + next_noise(mut m) * 0.45f32) * env * m.voices[vi].gain
+            .Off => 0.0f32
+        }
+        let pan = m.voices[vi].pan
+        let gl = 0.5f32 * (1.0f32 - pan) + 0.5f32
+        let gr = 0.5f32 * (1.0f32 + pan) + 0.5f32
+        left = left + sig * (if gl > 1.0f32 { 1.0f32 } else { gl })
+        right = right + sig * (if gr > 1.0f32 { 1.0f32 } else { gr })
+    }
+    (left, right)
+}
+
+/// Renders `frames` interleaved stereo float samples of procedural SFX into `out[0..frames*2]`.
 pub fn SfxMixer.render_stereo(mut m: SfxMixer, mut out: [f32], frames: u64) {
     let max_f = out.len() / 2u64
     let n = if frames < max_f { frames } else { max_f }
@@ -119,42 +456,68 @@ pub fn SfxMixer.render_stereo(mut m: SfxMixer, mut out: [f32], frames: u64) {
         let left = 0.0f32
         let right = 0.0f32
         if !m.muted {
-            for vi in 0u64..MAX_VOICES {
-                let kind = m.voices[vi].kind
-                if kind is .Off { continue }
-                let age = m.voices[vi].age
-                let dur = m.voices[vi].duration
-                if age >= dur {
-                    m.voices[vi].kind = .Off
+            let (pl, pr) = step_procedural_voices(mut m, dt, pi2)
+            left = pl
+            right = pr
+        }
+        out[f * 2u64] = soft_clip(left * m.master_gain)
+        out[f * 2u64 + 1u64] = soft_clip(right * m.master_gain)
+    }
+}
+
+/// Renders procedural SFX, resampled `AudioClip` voices, and `MusicPlayer` into `out[0..frames*2]`.
+pub fn SfxMixer.render_stereo_with_clips(
+    mut m: SfxMixer,
+    mut bank: ClipBank,
+    mut out: [f32],
+    frames: u64,
+) {
+    let max_f = out.len() / 2u64
+    let n = if frames < max_f { frames } else { max_f }
+    let dt = 1.0f32 / SAMPLE_RATE.to_f32()
+    let pi2 = 6.283185307179586f32
+
+    for f in 0u64..n {
+        let left = 0.0f32
+        let right = 0.0f32
+        if !m.muted {
+            let (pl, pr) = step_procedural_voices(mut m, dt, pi2)
+            left = left + pl
+            right = right + pr
+
+            for ci in 0u64..MAX_CLIP_VOICES {
+                if !m.clip_voices[ci].active { continue }
+                let id = m.clip_voices[ci].clip_id.to_u64()
+                if id >= bank.clips.len() {
+                    m.clip_voices[ci].active = false
                     continue
                 }
-                let t = age / dur
-                let inv = 1.0f32 - t
-                let env = inv * inv
-                let inst_f = match kind {
-                    .Thud => m.voices[vi].freq * (0.45f32 + 0.55f32 * inv)
-                    .Pop => m.voices[vi].freq * (1.0f32 + 0.9f32 * t)
-                    .Blast => m.voices[vi].freq * (0.25f32 + 0.75f32 * inv * inv)
-                    .Off => 0.0f32
+                let clip_frames = bank.clips[id].frame_count()
+                if clip_frames == 0u64 || m.clip_voices[ci].pos >= clip_frames.to_f64() {
+                    m.clip_voices[ci].active = false
+                    continue
                 }
-                let ph = m.voices[vi].phase + pi2 * inst_f * dt
-                let ph_wrap = if ph > pi2 { ph - pi2 } else { ph }
-                m.voices[vi].phase = ph_wrap
-                m.voices[vi].age = age + dt
+                let (cl, cr) = bank.clips[id].sample_stereo(m.clip_voices[ci].pos)
+                let step = (bank.clips[id].sample_rate.to_f64() / SAMPLE_RATE.to_f64())
+                    * m.clip_voices[ci].pitch.to_f64()
+                let next_pos = m.clip_voices[ci].pos + step
+                if next_pos >= clip_frames.to_f64() {
+                    m.clip_voices[ci].active = false
+                } else {
+                    m.clip_voices[ci].pos = next_pos
+                }
 
-                let body = ph_wrap.sin()
-                let sig = match kind {
-                    .Thud => (body * 0.8f32 + next_noise(mut m) * 0.2f32 * inv) * env * m.voices[vi].gain
-                    .Pop => body * env * m.voices[vi].gain
-                    .Blast => (body * 0.55f32 + next_noise(mut m) * 0.45f32) * env * m.voices[vi].gain
-                    .Off => 0.0f32
-                }
-                let pan = m.voices[vi].pan
+                let pan = m.clip_voices[ci].pan
                 let gl = 0.5f32 * (1.0f32 - pan) + 0.5f32
                 let gr = 0.5f32 * (1.0f32 + pan) + 0.5f32
-                left = left + sig * (if gl > 1.0f32 { 1.0f32 } else { gl })
-                right = right + sig * (if gr > 1.0f32 { 1.0f32 } else { gr })
+                let gain = m.clip_voices[ci].gain
+                left = left + cl * gain * (if gl > 1.0f32 { 1.0f32 } else { gl })
+                right = right + cr * gain * (if gr > 1.0f32 { 1.0f32 } else { gr })
             }
+
+            let (ml, mr) = step_music_frame(mut m.music, bank)
+            left = left + ml
+            right = right + mr
         }
         out[f * 2u64] = soft_clip(left * m.master_gain)
         out[f * 2u64 + 1u64] = soft_clip(right * m.master_gain)

@@ -39,6 +39,19 @@ Package {
             "game_audio_stop",
             "game_audio_push",
             "game_audio_queued_frames",
+            "game_host_save_size",
+            "game_host_save_read",
+            "game_host_save_write",
+            "game_host_save_delete",
+            "game_host_asset_size",
+            "game_host_asset_read",
+            "game_host_haptic",
+            "game_host_keep_screen_on",
+            "game_host_sensors_enabled",
+            "game_host_poll_sensors",
+            "game_host_set_back_intercept",
+            "game_host_poll_back_pressed",
+            "game_host_has_audio_focus",
         ]
         common: Link {
             c_sources: [
@@ -50,6 +63,7 @@ Package {
                 "android/host/scene3d_vk.c",
                 "android/host/game_host_ext.c",
                 "android/host/audio_android.c",
+                "android/host/platform_android.c",
                 "android/host/bootstrap_android.c",
             ]
             include_dirs: ["android"]

@@ -121,6 +121,40 @@ typedef struct CpuTex {
 static CpuMesh g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuTex g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen = 1u;
+static uint64_t g_mac_shadow_hash = 0u;
+static bool g_mac_shadow_valid = false;
+
+static uint64_t mac_fnv_bytes(uint64_t h, const void *ptr, size_t n) {
+    const uint8_t *b = (const uint8_t *)ptr;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211uLL;
+    }
+    return h;
+}
+
+static uint64_t mac_shadow_scene_hash(bool want_shadows, const float light_dir[4], const Scene3DInstance *insts, uint32_t count) {
+    uint64_t h = 14695981039346656037uLL;
+    uint32_t flag = want_shadows ? 1u : 0u;
+    h = mac_fnv_bytes(h, &flag, sizeof(flag));
+    if (!want_shadows) return h;
+    h = mac_fnv_bytes(h, light_dir, sizeof(float) * 3u);
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        if (g_cpu_meshes[m].gen != 0u) {
+            h = mac_fnv_bytes(h, &m, sizeof(m));
+            h = mac_fnv_bytes(h, &g_cpu_meshes[m].gen, sizeof(uint64_t));
+        }
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if ((insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) == 0u) continue;
+        uint32_t geom_shape = insts[i].shape & 0xFFFFu;
+        h = mac_fnv_bytes(h, insts[i].pos, sizeof(float) * 3u);
+        h = mac_fnv_bytes(h, &geom_shape, sizeof(geom_shape));
+        h = mac_fnv_bytes(h, insts[i].quat, sizeof(float) * 4u);
+        h = mac_fnv_bytes(h, insts[i].scale, sizeof(float) * 3u);
+    }
+    return h;
+}
 
 void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count) {
     if (cam) g_cam = *cam;
@@ -823,33 +857,38 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
 
-        // 1. Shadow Pass
-        MTLRenderPassDescriptor *srp = [MTLRenderPassDescriptor renderPassDescriptor];
-        srp.depthAttachment.texture = g_shadow_tex;
-        srp.depthAttachment.loadAction = MTLLoadActionClear;
-        srp.depthAttachment.storeAction = MTLStoreActionStore;
-        srp.depthAttachment.clearDepth = 1.0;
-        id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:srp];
-        if (want_shadows && total > 0u) {
-            [senc setRenderPipelineState:g_shadow_pipe];
-            [senc setDepthStencilState:g_ds];
-            [senc setCullMode:MTLCullModeBack];
-            [senc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [senc setDepthBias:1.5f slopeScale:2.0f clamp:0.0f];
-            [senc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
-            [senc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
-            for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                if (counts[m] == 0u) continue;
-                uint32_t rs = 0u, rl = 0u;
-                for (uint32_t k = 0u; k < counts[m]; k++) {
-                    bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
-                    if (casts) { if (rl == 0u) rs = offsets[m] + k; rl++; }
-                    else if (rl > 0u) { draw_bucket(senc, m, rs, rl); rl = 0u; }
+        // 1. Shadow Pass (skip when shadow-casting geometry & light are unchanged)
+        uint64_t shash = mac_shadow_scene_hash(want_shadows, g_cam.light_dir, g_insts, g_inst_count);
+        if (!g_mac_shadow_valid || g_mac_shadow_hash != shash) {
+            MTLRenderPassDescriptor *srp = [MTLRenderPassDescriptor renderPassDescriptor];
+            srp.depthAttachment.texture = g_shadow_tex;
+            srp.depthAttachment.loadAction = MTLLoadActionClear;
+            srp.depthAttachment.storeAction = MTLStoreActionStore;
+            srp.depthAttachment.clearDepth = 1.0;
+            id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:srp];
+            if (want_shadows && total > 0u) {
+                [senc setRenderPipelineState:g_shadow_pipe];
+                [senc setDepthStencilState:g_ds];
+                [senc setCullMode:MTLCullModeBack];
+                [senc setFrontFacingWinding:MTLWindingCounterClockwise];
+                [senc setDepthBias:1.5f slopeScale:2.0f clamp:0.0f];
+                [senc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
+                [senc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
+                for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+                    if (counts[m] == 0u) continue;
+                    uint32_t rs = 0u, rl = 0u;
+                    for (uint32_t k = 0u; k < counts[m]; k++) {
+                        bool casts = (dst[offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                        if (casts) { if (rl == 0u) rs = offsets[m] + k; rl++; }
+                        else if (rl > 0u) { draw_bucket(senc, m, rs, rl); rl = 0u; }
+                    }
+                    if (rl > 0u) draw_bucket(senc, m, rs, rl);
                 }
-                if (rl > 0u) draw_bucket(senc, m, rs, rl);
             }
+            [senc endEncoding];
+            g_mac_shadow_hash = shash;
+            g_mac_shadow_valid = true;
         }
-        [senc endEncoding];
 
         // 2. Main Pass
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -919,6 +958,7 @@ void game_mac_shutdown(void) {
     g_color_tex = nil;
     g_depth_tex = nil;
     g_rt_w = 0u; g_rt_h = 0u;
+    g_mac_shadow_valid = false;
 }
 
 uint32_t game_mac_find_font(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {

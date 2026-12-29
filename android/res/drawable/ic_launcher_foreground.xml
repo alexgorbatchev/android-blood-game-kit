@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft grounded shadow inside 66/108 safe zone -->
+    <path
+        android:fillColor="#060910"
+        android:fillAlpha="0.48"
+        android:pathData="M54,32 L75.65,44.5 L75.65,69.5 L54,82 L32.35,69.5 L32.35,44.5 Z" />
+
+    <!-- Isometric cube: top face (#F8FAFC) -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M54,29 L75.65,41.5 L54,54 L32.35,41.5 Z" />
+
+    <!-- Subtle top bevel facet -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M54,34.5 L68.8,43.05 L54,51.6 L39.2,43.05 Z" />
+
+    <!-- Isometric cube: left face (#DC2626) -->
+    <path
+        android:fillColor="#DC2626"
+        android:pathData="M32.35,41.5 L54,54 L54,79 L32.35,66.5 Z" />
+
+    <!-- Isometric cube: right face (#5B9DFF) -->
+    <path
+        android:fillColor="#5B9DFF"
+        android:pathData="M54,54 L75.65,41.5 L75.65,66.5 L54,79 Z" />
+
+    <!-- Crisp edge seam highlights -->
+    <path
+        android:strokeColor="#0F172A"
+        android:strokeWidth="1.2"
+        android:strokeAlpha="0.55"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,29 L75.65,41.5 L75.65,66.5 L54,79 L32.35,66.5 L32.35,41.5 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.0"
+        android:strokeAlpha="0.45"
+        android:strokeLineCap="round"
+        android:pathData="M32.35,41.5 L54,54 L75.65,41.5 M54,54 L54,79" />
+</vector>

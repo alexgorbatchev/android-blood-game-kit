@@ -5,6 +5,7 @@ pub struct AppState {
     pub model: pile3d.Model
     pub fonts_loaded: bool = false
     pub updater_init: bool = false
+    pub idle_grace: u32 = 4u32
 }
 
 @export("blood_android_open")
@@ -41,6 +42,7 @@ pub fn blood_android_event(
     game_audio.AudioOut,
     game_android.AndroidActivity,
     android_updater_kit.NativeUpdater,
+    game_platform.PlatformHost,
 } {
     let _ = reduce_motion
     let req: u32 = 0u32
@@ -68,15 +70,23 @@ pub fn blood_android_event(
                 state.model.vp_w = a.to_f32() / 16.0f32
                 state.model.vp_h = b.to_f32() / 16.0f32
             }
+            if kind != ui.engine.EV_TICK {
+                state.idle_grace = 4u32
+            }
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route_with(mut state.surface.inner.window, mut state.model, ev, pile3d.draw, pile3d.on)
             if kind == ui.engine.EV_TICK {
                 if android_updater_kit.poll(mut state.model.updates.revision) is .Some(st) {
                     state.model.updates.state = move st
+                    state.idle_grace = 4u32
                 }
+                pile3d.sync_platform(mut state.model)
                 state.model.safe_area = game_android.safe_area()
                 let hin = game_render.HostInput {}
                 game_render.Scene3D.poll_input(mut hin)
+                if hin.pan_x.abs() > 0.01f32 || hin.pan_y.abs() > 0.01f32 || (hin.pinch_scale - 1.0f32).abs() > 0.001f32 || hin.buttons != 0u32 {
+                    state.idle_grace = 4u32
+                }
                 pile3d.apply_host_input(mut state.model, hin)
                 pile3d.step_physics(mut state.model, now_ns)
                 pile3d.pump_audio(mut state.model)
@@ -84,8 +94,13 @@ pub fn blood_android_event(
                 pile3d.record_stats(mut state.model, now_ns, 0.0f32)
                 state.surface.inner.window.invalidate()
                 state.surface.frame_with(state.model, handle, pile3d.draw)
+                if state.idle_grace > 0u32 {
+                    state.idle_grace -= 1u32
+                }
             }
-            req = state.surface.requests(0u32, false) | ui.android.REQ_WANTS_FRAME
+            let want_frame = state.model.needs_continuous_frames() || state.idle_grace > 0u32
+            let extra = if want_frame { ui.android.REQ_WANTS_FRAME } else { 0u32 }
+            req = state.surface.requests(0u32, false) | extra
             let _ = std.hot.try_box_put(handle, move state)
         }
         .None => {}

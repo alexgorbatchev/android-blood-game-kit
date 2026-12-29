@@ -21,12 +21,22 @@ fn draw_desktop(s: DesktopState, mut v: ui.View<pile3d.Msg>) {
     }
 }
 
-fn on_desktop(mut s: DesktopState, move msg: pile3d.Msg, move cmds: ui.Cmds<pile3d.Msg>) -> ui.Cmds<pile3d.Msg> needs { android_updater_kit.NativeUpdater } {
+fn on_desktop(mut s: DesktopState, move msg: pile3d.Msg, move cmds: ui.Cmds<pile3d.Msg>) -> ui.Cmds<pile3d.Msg> needs {
+    android_updater_kit.NativeUpdater,
+    game_platform.PlatformHost,
+} {
     pile3d.on(mut s.model, move msg, move cmds)
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, android_updater_kit.NativeUpdater } {
+    provide {
+        ui.WindowHost,
+        game_render.Scene3D,
+        game_audio.AudioOut,
+        game_mac.MacHost,
+        android_updater_kit.NativeUpdater,
+        game_platform.PlatformHost,
+    } {
         let init_w = 430.0f32
         let init_h = 860.0f32
         let sh = ui.Window.open(init_w, init_h, "3D Pile (Blood)", .Dark, .Standard)
@@ -57,6 +67,7 @@ pub fn main() -> u8 {
             let rh = if ps.h > 16u32 { ps.h } else { state.model.vp_h.round().to_u32() }
 
             let now_ns = std.perf.now_ns()
+            pile3d.sync_platform(mut state.model)
             pile3d.step_physics(mut state.model, now_ns)
             pile3d.pump_audio(mut state.model)
             pile3d.upload_scene(mut state.model)

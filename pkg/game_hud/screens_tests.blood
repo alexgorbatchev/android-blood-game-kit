@@ -1,0 +1,134 @@
+namespace game_hud
+
+test "screen_flow transitions cover Title, LevelSelect, Playing, Paused, and GameOver" {
+    let f = ScreenFlow.new(.Title)
+    assert f.current == .Title
+    assert f.level == 0u32
+    assert f.score == 0i64
+    assert f.best_score == 0i64
+
+    // Title -> LevelSelect
+    f.go_levels()
+    assert f.current == .LevelSelect
+
+    // LevelSelect -> Playing (sets level and clears current run score)
+    f.start_play(3u32)
+    assert f.current == .Playing
+    assert f.level == 3u32
+    assert f.score == 0i64
+
+    // Playing <-> Paused
+    f.toggle_pause()
+    assert f.current == .Paused
+    f.toggle_pause()
+    assert f.current == .Playing
+
+    // Playing -> GameOver
+    f.finish_run(420i64)
+    assert f.current == .GameOver
+    assert f.score == 420i64
+    assert f.best_score == 420i64
+
+    // toggle_pause is a no-op outside Playing/Paused
+    f.toggle_pause()
+    assert f.current == .GameOver
+
+    // GameOver -> Title preserves best_score
+    f.go_title()
+    assert f.current == .Title
+    assert f.best_score == 420i64
+
+    // toggle_pause is a no-op on Title and LevelSelect
+    f.toggle_pause()
+    assert f.current == .Title
+    f.go_levels()
+    f.toggle_pause()
+    assert f.current == .LevelSelect
+}
+
+test "screen_flow best_score maintains high-water mark across runs" {
+    let f = ScreenFlow.new(.Title)
+
+    f.start_play(1u32)
+    f.finish_run(150i64)
+    assert f.score == 150i64
+    assert f.best_score == 150i64
+
+    // Lower score on next run keeps previous best_score
+    f.start_play(2u32)
+    assert f.score == 0i64
+    assert f.best_score == 150i64
+    f.finish_run(90i64)
+    assert f.score == 90i64
+    assert f.best_score == 150i64
+
+    // Higher score raises best_score
+    f.start_play(2u32)
+    f.finish_run(310i64)
+    assert f.score == 310i64
+    assert f.best_score == 310i64
+
+    // Negative score never lowers best_score below 0 or existing high-water mark
+    let g = ScreenFlow.new(.Title)
+    g.start_play(0u32)
+    g.finish_run(-5i64)
+    assert g.score == -5i64
+    assert g.best_score == 0i64
+}
+
+test "screen_flow handle_back returns true internally and false on Title" {
+    // Title: unhandled so Android can exit cleanly
+    let f = ScreenFlow.new(.Title)
+    assert !f.handle_back()
+    assert f.current == .Title
+
+    // LevelSelect -> Title (handled)
+    f.go_levels()
+    assert f.handle_back()
+    assert f.current == .Title
+    assert !f.handle_back()
+
+    // Playing -> Paused -> Playing (both handled)
+    f.start_play(1u32)
+    assert f.handle_back()
+    assert f.current == .Paused
+    assert f.handle_back()
+    assert f.current == .Playing
+
+    // GameOver -> Title (handled)
+    f.finish_run(100i64)
+    assert f.current == .GameOver
+    assert f.handle_back()
+    assert f.current == .Title
+    assert !f.handle_back()
+}
+
+@derive(Copy, Eq)
+enum TestScreenMsg {
+    Play,
+    Levels,
+    Resume,
+    Restart,
+    Retry,
+    Title,
+}
+
+test "screen overlays and world_callouts build valid ui.View nodes" {
+    let v = ui.View.new<TestScreenMsg>(256u64, 430.0f32, 860.0f32)
+    v.begin()
+    let st = styles(mut v)
+    title_overlay(mut v, st, "Stack Lab", "Physics sandbox", 1250i64, .Play, .Levels)
+    pause_overlay(mut v, st, "Level 2", .Resume, .Restart, .Title)
+    game_over_overlay(mut v, st, 1500i64, 1500i64, .Retry, .Title)
+
+    let callouts: [ScreenCallout; 3] = [
+        ScreenCallout { x: 180.0f32, y: 240.0f32, text: "+250", color_rgb: 0x4fd1a5u32, alpha: 0.9f32 },
+        ScreenCallout { x: 220.0f32, y: 300.0f32, text: "COMBO x3", color_rgb: 0xffc857u32, alpha: 1.0f32 },
+        ScreenCallout { x: 100.0f32, y: 100.0f32, text: "HIDDEN", color_rgb: 0xffffffu32, alpha: 0.0f32 },
+    ]
+    world_callouts(mut v, callouts)
+
+    assert v.node_count() > 10u64
+    assert v.decl.paints.len() == 2u64
+    assert v.decl.paint_texts.len() == 2u64
+}

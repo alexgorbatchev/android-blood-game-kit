@@ -1,5 +1,60 @@
 namespace game_audio
 
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn build_wav_pcm16(sample_rate: u32, channels: u16, pcm: [i16]) -> Vec<u8> {
+    let data_bytes = (pcm.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let byte_rate = sample_rate * channels.to_u32() * 2u32
+    let block_align = channels * 2u16
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+
+    // "RIFF"
+    out.push(0x52u8)
+    out.push(0x49u8)
+    out.push(0x46u8)
+    out.push(0x46u8)
+    push_u32_le(mut out, riff_size)
+    // "WAVE"
+    out.push(0x57u8)
+    out.push(0x41u8)
+    out.push(0x56u8)
+    out.push(0x45u8)
+    // "fmt "
+    out.push(0x66u8)
+    out.push(0x6Du8)
+    out.push(0x74u8)
+    out.push(0x20u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, channels)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, 16u16)
+    // "data"
+    out.push(0x64u8)
+    out.push(0x61u8)
+    out.push(0x74u8)
+    out.push(0x61u8)
+    push_u32_le(mut out, data_bytes)
+    for s in pcm {
+        let u = if s < 0i16 { (s.to_i32() + 65536i32).to_u16() } else { s.to_u16() }
+        push_u16_le(mut out, u)
+    }
+    out
+}
+
 test "mixer renders silence when idle and muted" {
     let m = SfxMixer.new()
     let buf: Vec<f32> = Vec.filled(256u64, 0.0f32)
@@ -39,4 +94,110 @@ test "mixer synthesizes bounded energy for thud, pop, and blast and decays to si
         if s.abs() > tail_peak { tail_peak = s.abs() }
     }
     assert tail_peak == 0.0f32
+}
+
+test "decode_wav_pcm parses 16-bit mono and stereo WAV buffers and rejects corrupt headers" {
+    let mono_pcm: Vec<i16> = [0i16, 16384i16, 32767i16, -32768i16]
+    let wav = build_wav_pcm16(24000u32, 1u16, mono_pcm.view_of())
+    let decoded = decode_wav_pcm(wav.view_of())
+    assert decoded.is_some()
+    if decoded is .Some(clip) {
+        assert clip.sample_rate == 24000u32
+        assert clip.channels == 1u16
+        assert clip.frame_count() == 4u64
+        assert clip.samples[0u64].abs() < 1e-5f32
+        assert (clip.samples[1u64] - 0.5f32).abs() < 1e-4f32
+        assert clip.samples[2u64] > 0.999f32
+        assert (clip.samples[3u64] - -1.0f32).abs() < 1e-5f32
+    }
+
+    let stereo_pcm: Vec<i16> = [16384i16, -16384i16, 0i16, 32767i16]
+    let swav = build_wav_pcm16(48000u32, 2u16, stereo_pcm.view_of())
+    let sdec = decode_wav_pcm(swav.view_of())
+    assert sdec.is_some()
+    if sdec is .Some(clip) {
+        assert clip.channels == 2u16
+        assert clip.frame_count() == 2u64
+        let (l, r) = clip.sample_stereo(0.0)
+        assert (l - 0.5f32).abs() < 1e-4f32
+        assert (r - -0.5f32).abs() < 1e-4f32
+    }
+
+    let bad: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    assert decode_wav_pcm(bad.view_of()).is_none()
+}
+
+test "clip bank and mixer resample and pan clip voices cleanly" {
+    let bank = ClipBank.new()
+    // 24 kHz mono ramp (4 frames -> resampled at 48 kHz = 8 output frames).
+    let pcm: Vec<i16> = [0i16, 16384i16, 32767i16, 16384i16]
+    let wav = build_wav_pcm16(24000u32, 1u16, pcm.view_of())
+    let cid_opt = bank.load_wav(wav.view_of())
+    assert cid_opt.is_some()
+    let cid = cid_opt ?? 0u32
+    assert bank.len() == 1u64
+
+    let m = SfxMixer.new()
+    m.master_gain = 1.0f32
+    // Hard right pan (+1.0) at 1.0x pitch.
+    m.trigger_clip(cid, 0.8f32, 1.0f32, 1.0f32)
+
+    let out: Vec<f32> = Vec.filled(32u64, 0.0f32)
+    m.render_stereo_with_clips(mut bank, mut out.view_of_mut(), 16u64)
+
+    // Frame 1 interpolates pos = 0.5 between 0.0 and 0.5 => ~0.25 on right channel, 0.5x on left.
+    assert out[2u64] > 0.05f32
+    assert out[3u64] > out[2u64]
+    // After 8 output frames (pos >= 4.0), clip voice ends and remaining frames are silence.
+    assert out[24u64] == 0.0f32
+    assert out[25u64] == 0.0f32
+}
+
+test "music player loops seamlessly and mutes smoothly on audio focus loss" {
+    let bank = ClipBank.new()
+    // Constant +0.5 stereo clip of 16 frames at 48 kHz.
+    let pcm: Vec<i16> = Vec.with_capacity(32u64)
+    for _ in 0u32..32u32 {
+        pcm.push(16384i16)
+    }
+    let wav = build_wav_pcm16(48000u32, 2u16, pcm.view_of())
+    let tid = bank.load_wav(wav.view_of()) ?? 0u32
+
+    let m = SfxMixer.new()
+    m.master_gain = 1.0f32
+    m.music.set_track(tid, true)
+    m.music.set_volume(0.8f32)
+    m.music.play()
+
+    // Render 64 frames (4 full loops of the 16-frame clip).
+    let buf: Vec<f32> = Vec.filled(128u64, 0.0f32)
+    m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 64u64)
+    assert m.music.playing
+    assert buf[0u64] > 0.2f32
+    assert buf[126u64] > 0.2f32
+
+    // Lose Android audio focus: gain ramps down smoothly to exact 0.0 within ~1200 frames.
+    m.music.set_audio_focus(false)
+    let fade_buf: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    for _ in 0u32..12u32 {
+        m.render_stereo_with_clips(mut bank, mut fade_buf.view_of_mut(), 128u64)
+    }
+    assert m.music.focus_gain == 0.0f32
+    assert fade_buf[254u64] == 0.0f32
+    assert fade_buf[255u64] == 0.0f32
+
+    // Regain focus: ramps back up to 1.0 and restores music output.
+    m.music.set_audio_focus(true)
+    for _ in 0u32..12u32 {
+        m.render_stereo_with_clips(mut bank, mut fade_buf.view_of_mut(), 128u64)
+    }
+    assert m.music.focus_gain == 1.0f32
+    assert fade_buf[254u64] > 0.2f32
+
+    // Pause and stop silence output cleanly.
+    m.music.pause()
+    m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 16u64)
+    assert buf[0u64] == 0.0f32
+    m.music.stop()
+    assert m.music.pos == 0.0
 }

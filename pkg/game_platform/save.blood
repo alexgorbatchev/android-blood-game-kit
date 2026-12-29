@@ -1,0 +1,261 @@
+namespace game_platform
+
+pub struct SaveEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct SaveStore {
+    pub entries: Vec<SaveEntry>
+}
+
+pub fn SaveStore.new() -> SaveStore {
+    let entries: Vec<SaveEntry> = []
+    SaveStore { entries }
+}
+
+priv fn find_entry_index(s: SaveStore, key: str) -> Option<u64> {
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SaveStore.set_str(mut s: SaveStore, key: str, val: str) {
+    if key.len() == 0u64 { return }
+    if find_entry_index(s, key) is .Some(idx) {
+        s.entries[idx].value = val.clone()
+    } else {
+        s.entries.push(SaveEntry { key: key.clone(), value: val.clone() })
+    }
+}
+
+pub fn SaveStore.set_i64(mut s: SaveStore, key: str, val: i64) {
+    s.set_str(key, "${val}")
+}
+
+pub fn SaveStore.set_u32(mut s: SaveStore, key: str, val: u32) {
+    s.set_str(key, "${val}")
+}
+
+pub fn SaveStore.set_f32(mut s: SaveStore, key: str, val: f32) {
+    if !val.is_finite() { return }
+    s.set_str(key, "${val}")
+}
+
+pub fn SaveStore.set_bool(mut s: SaveStore, key: str, val: bool) {
+    s.set_str(key, if val { "true" } else { "false" })
+}
+
+pub fn SaveStore.get_str(s: SaveStore, key: str) -> Option<str> {
+    let .Some(idx) = find_entry_index(s, key) else { return .None }
+    .Some(s.entries[idx].value.clone())
+}
+
+pub fn SaveStore.get_i64(s: SaveStore, key: str) -> Option<i64> {
+    let .Some(raw) = s.get_str(key) else { return .None }
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+}
+
+pub fn SaveStore.get_u32(s: SaveStore, key: str) -> Option<u32> {
+    let .Some(raw) = s.get_str(key) else { return .None }
+    try {
+        .Some(std.num.parse_u32(raw)?)
+    } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+}
+
+pub fn SaveStore.get_f32(s: SaveStore, key: str) -> Option<f32> {
+    let .Some(raw) = s.get_str(key) else { return .None }
+    let parsed: Option<f32> = try {
+        .Some(std.num.parse_f32(raw)?)
+    } catch {
+        std.Malformed => .None
+    }
+    match parsed {
+        .Some(v) => if v.is_finite() { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn SaveStore.get_bool(s: SaveStore, key: str) -> Option<bool> {
+    let .Some(raw) = s.get_str(key) else { return .None }
+    if raw == "true" || raw == "1" {
+        .Some(true)
+    } else if raw == "false" || raw == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+pub fn SaveStore.remove(mut s: SaveStore, key: str) {
+    if find_entry_index(s, key) is .Some(idx) {
+        let _ = s.entries.remove(idx) ?? SaveEntry { key: "", value: "" }
+    }
+}
+
+priv fn push_escaped(mut out: Vec<u8>, text: str) {
+    let n = text.len()
+    for i in 0u64..n {
+        let b = std.text.byte(text, i)
+        if b == '\\' {
+            out.push('\\')
+            out.push('\\')
+        } else if b == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else if b == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if b == '=' {
+            out.push('\\')
+            out.push('=')
+        } else {
+            out.push(b)
+        }
+    }
+}
+
+/// Encodes all entries deterministically as line-oriented `key=value\n` text
+/// with `\\`, `\n`, `\r`, and `\=` escaping.
+pub fn SaveStore.encode(s: SaveStore) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.entries.len() * 32u64)
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].key.len() == 0u64 { continue }
+        push_escaped(mut out, s.entries[i].key)
+        out.push('=')
+        push_escaped(mut out, s.entries[i].value)
+        out.push('\n')
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn decode_escape(b: u8) -> Option<u8> {
+    if b == '\\' {
+        .Some('\\')
+    } else if b == 'n' {
+        .Some('\n')
+    } else if b == 'r' {
+        .Some('\r')
+    } else if b == '=' {
+        .Some('=')
+    } else {
+        .None
+    }
+}
+
+priv fn parse_line(bytes: [u8], start: u64, end_in: u64) -> Option<SaveEntry> {
+    let end = end_in
+    while end > start && bytes[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    let first_non_ws = start
+    while first_non_ws < end && (bytes[first_non_ws] == ' ' || bytes[first_non_ws] == '\t') {
+        first_non_ws += 1u64
+    }
+    if first_non_ws >= end { return .None }
+    if bytes[first_non_ws] == '#' { return .None }
+
+    let key_buf: Vec<u8> = Vec.with_capacity(32u64)
+    let val_buf: Vec<u8> = Vec.with_capacity(64u64)
+    let i = start
+    let found_sep = false
+
+    while i < end {
+        let b = bytes[i]
+        if b == '=' {
+            found_sep = true
+            i += 1u64
+            break
+        } else if b == '\\' {
+            if i + 1u64 >= end { return .None }
+            let .Some(unesc) = decode_escape(bytes[i + 1u64]) else { return .None }
+            key_buf.push(unesc)
+            i += 2u64
+        } else {
+            key_buf.push(b)
+            i += 1u64
+        }
+    }
+
+    if !found_sep || key_buf.len() == 0u64 { return .None }
+
+    while i < end {
+        let b = bytes[i]
+        if b == '\\' {
+            if i + 1u64 >= end { return .None }
+            let .Some(unesc) = decode_escape(bytes[i + 1u64]) else { return .None }
+            val_buf.push(unesc)
+            i += 2u64
+        } else {
+            val_buf.push(b)
+            i += 1u64
+        }
+    }
+
+    let key_opt: Option<str> = try {
+        .Some(std.text.from_utf8(key_buf)?)
+    } catch {
+        std.Malformed => .None
+    }
+    let .Some(key) = key_opt else { return .None }
+
+    let val_opt: Option<str> = try {
+        .Some(std.text.from_utf8(val_buf)?)
+    } catch {
+        std.Malformed => .None
+    }
+    let .Some(value) = val_opt else { return .None }
+
+    .Some(SaveEntry { key, value })
+}
+
+/// Decodes line-oriented `key=value` save text, skipping blank lines, `#` comments,
+/// and corrupt/malformed lines without panicking.
+pub fn SaveStore.decode(text: str) -> SaveStore {
+    let store = SaveStore.new()
+    let bytes = std.bytes.of_str(text)
+    let slice = bytes.view_of()
+    let n = slice.len()
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || slice[i] == '\n' {
+            if parse_line(slice, line_start, i) is .Some(entry) {
+                store.set_str(entry.key, entry.value)
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    store
+}
+
+pub fn SaveStore.load(slot: str) -> SaveStore needs { PlatformHost } {
+    let .Some(bytes) = load_save_bytes(slot) else { return SaveStore.new() }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed => .None
+    }
+    match text_opt {
+        .Some(text) => SaveStore.decode(text)
+        .None => SaveStore.new()
+    }
+}
+
+pub fn SaveStore.save(s: SaveStore, slot: str) -> bool needs { PlatformHost } {
+    let encoded = s.encode()
+    let bytes = std.bytes.of_str(encoded)
+    write_save_bytes(slot, bytes.view_of())
+}

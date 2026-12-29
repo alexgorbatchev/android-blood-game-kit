@@ -1,0 +1,269 @@
+namespace game_core
+
+pub const MAX_PARTICLES: u64 = 256u64
+pub const MAX_CALLOUTS: u64 = 64u64
+const TWO_PI: f32 = 6.283185307179586f32
+
+/// Single simulated particle with ballistic motion, drag, and fade lifetime.
+@derive(Copy)
+pub struct Particle {
+    pub position: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub velocity: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub color_rgb: u32 = 0xFFFFFFu32
+    pub size: f32 = 0.15f32
+    pub age: f32 = 0.0f32
+    pub lifetime: f32 = 0.5f32
+    pub gravity_scale: f32 = 1.0f32
+    pub drag: f32 = 0.8f32
+    pub active: bool = false
+}
+
+pub fn Particle.life_t(p: Particle) -> f32 {
+    if p.lifetime <= 1e-6f32 { return 1.0f32 }
+    let t = p.age / p.lifetime
+    if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+}
+
+pub fn Particle.alpha(p: Particle) -> f32 {
+    if !p.active { return 0.0f32 }
+    1.0f32 - p.life_t()
+}
+
+/// Fixed-capacity particle pool (up to `MAX_PARTICLES`) for bursts and trails.
+pub struct ParticlePool {
+    pub particles: Vec<Particle>
+    pub capacity: u64 = 256u64
+    pub next_slot: u64 = 0u64
+    pub gravity: f32 = -9.81f32
+}
+
+pub fn ParticlePool.new(cap: u64) -> ParticlePool {
+    let clamped = if cap == 0u64 {
+        1u64
+    } else if cap > MAX_PARTICLES {
+        MAX_PARTICLES
+    } else {
+        cap
+    }
+    let particles: Vec<Particle> = Vec.with_capacity(clamped)
+    for _ in 0u64..clamped {
+        particles.push(Particle {})
+    }
+    ParticlePool {
+        particles,
+        capacity: clamped,
+        next_slot: 0u64,
+        gravity: -9.81f32,
+    }
+}
+
+priv fn alloc_particle_slot(mut pool: ParticlePool) -> u64 {
+    let cap = pool.particles.len()
+    for i in 0u64..cap {
+        if !pool.particles[i].active { return i }
+    }
+    let slot = pool.next_slot % cap
+    pool.next_slot += 1u64
+    slot
+}
+
+/// Emits a radial burst of `count` particles from `origin` using `dice`.
+pub fn ParticlePool.emit_burst(
+    mut pool: ParticlePool,
+    origin: math.Vec3,
+    count: u32,
+    speed: f32,
+    color_rgb: u32,
+    size: f32,
+    lifetime: f32,
+    mut dice: Dice,
+) {
+    if pool.particles.len() == 0u64 || count == 0u32 { return }
+    let base_life = if lifetime > 0.02f32 { lifetime } else { 0.02f32 }
+    let base_size = if size > 0.005f32 { size } else { 0.005f32 }
+    let base_speed = if speed > 0.0f32 { speed } else { 0.0f32 }
+
+    for _ in 0u32..count {
+        let slot = alloc_particle_slot(mut pool)
+        let z = dice.spread(1.0f32)
+        let theta = dice.unit() * TWO_PI
+        let r_sq = 1.0f32 - z * z
+        let r = if r_sq > 0.0f32 { r_sq.pow(0.5f32) } else { 0.0f32 }
+        let (st, ct) = theta.sin_cos()
+        let dir = math.Vec3.new(r * ct, z, r * st)
+        let spd = base_speed * (0.45f32 + dice.unit() * 0.55f32)
+        let life = base_life * (0.7f32 + dice.unit() * 0.3f32)
+        let sz = base_size * (0.75f32 + dice.unit() * 0.5f32)
+
+        pool.particles[slot] = Particle {
+            position: origin,
+            velocity: dir.scale(spd),
+            color_rgb,
+            size: sz,
+            age: 0.0f32,
+            lifetime: life,
+            gravity_scale: 1.0f32,
+            drag: 0.8f32,
+            active: true,
+        }
+    }
+}
+
+/// Emits a single trail particle at `pos` with initial velocity `vel`.
+pub fn ParticlePool.emit_trail(
+    mut pool: ParticlePool,
+    pos: math.Vec3,
+    vel: math.Vec3,
+    color_rgb: u32,
+    size: f32,
+    lifetime: f32,
+) {
+    if pool.particles.len() == 0u64 { return }
+    let slot = alloc_particle_slot(mut pool)
+    let life = if lifetime > 0.02f32 { lifetime } else { 0.02f32 }
+    let sz = if size > 0.005f32 { size } else { 0.005f32 }
+    pool.particles[slot] = Particle {
+        position: pos,
+        velocity: vel,
+        color_rgb,
+        size: sz,
+        age: 0.0f32,
+        lifetime: life,
+        gravity_scale: 0.0f32,
+        drag: 2.0f32,
+        active: true,
+    }
+}
+
+/// Steps all active particles forward by `dt` seconds and expires finished ones.
+pub fn ParticlePool.step(mut pool: ParticlePool, dt: f32) {
+    if dt <= 0.0f32 { return }
+    let n = pool.particles.len()
+    for i in 0u64..n {
+        if !pool.particles[i].active { continue }
+        let age = pool.particles[i].age + dt
+        if age >= pool.particles[i].lifetime {
+            pool.particles[i].active = false
+            pool.particles[i].age = pool.particles[i].lifetime
+            continue
+        }
+        pool.particles[i].age = age
+        let v = pool.particles[i].velocity
+        let vy = v.y + pool.gravity * pool.particles[i].gravity_scale * dt
+        let v_grav = math.Vec3.new(v.x, vy, v.z)
+        let drag = pool.particles[i].drag
+        let v_next = if drag > 0.0f32 {
+            v_grav.scale((-drag * dt).exp())
+        } else {
+            v_grav
+        }
+        pool.particles[i].velocity = v_next
+        pool.particles[i].position = pool.particles[i].position.add(v_next.scale(dt))
+    }
+}
+
+pub fn ParticlePool.active_count(pool: ParticlePool) -> u64 {
+    let count: u64 = 0u64
+    for p in pool.particles {
+        if p.active { count += 1u64 }
+    }
+    count
+}
+
+pub fn ParticlePool.clear(mut pool: ParticlePool) {
+    let n = pool.particles.len()
+    for i in 0u64..n {
+        pool.particles[i].active = false
+        pool.particles[i].age = 0.0f32
+    }
+    pool.next_slot = 0u64
+}
+
+/// Floating world-space text callout (e.g. score pops, hit damage) for HUD projection.
+pub struct WorldCallout {
+    pub world_pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub text: str = ""
+    pub color_rgb: u32 = 0xFFFFFFu32
+    pub age: f32 = 0.0f32
+    pub lifetime: f32 = 1.0f32
+    pub rise_speed: f32 = 1.2f32
+}
+
+pub fn WorldCallout.life_t(c: WorldCallout) -> f32 {
+    if c.lifetime <= 1e-6f32 { return 1.0f32 }
+    let t = c.age / c.lifetime
+    if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+}
+
+pub fn WorldCallout.alpha(c: WorldCallout) -> f32 {
+    1.0f32 - c.life_t()
+}
+
+/// Active list of floating world-space callouts for HUD projection and drawing.
+pub struct CalloutPool {
+    pub items: Vec<WorldCallout>
+    pub capacity: u64 = 64u64
+}
+
+pub fn CalloutPool.new() -> CalloutPool {
+    CalloutPool {
+        items: Vec.with_capacity(MAX_CALLOUTS),
+        capacity: MAX_CALLOUTS,
+    }
+}
+
+pub fn CalloutPool.spawn(
+    mut pool: CalloutPool,
+    world_pos: math.Vec3,
+    text: str,
+    color_rgb: u32,
+    lifetime: f32,
+) {
+    pool.spawn_with_rise(world_pos, text, color_rgb, lifetime, 1.2f32)
+}
+
+pub fn CalloutPool.spawn_with_rise(
+    mut pool: CalloutPool,
+    world_pos: math.Vec3,
+    text: str,
+    color_rgb: u32,
+    lifetime: f32,
+    rise_speed: f32,
+) {
+    let cap = if pool.capacity > 0u64 { pool.capacity } else { 1u64 }
+    if pool.items.len() >= cap {
+        let _ = pool.items.remove(0u64) ?? WorldCallout {}
+    }
+    let life = if lifetime > 0.02f32 { lifetime } else { 0.02f32 }
+    pool.items.push(WorldCallout {
+        world_pos,
+        text: text.clone(),
+        color_rgb,
+        age: 0.0f32,
+        lifetime: life,
+        rise_speed,
+    })
+}
+
+/// Advances all active callouts upward and removes expired entries.
+pub fn CalloutPool.step(mut pool: CalloutPool, dt: f32) {
+    if dt <= 0.0f32 { return }
+    let n = pool.items.len()
+    for i in 0u64..n {
+        pool.items[i].age = pool.items[i].age + dt
+        pool.items[i].world_pos.y = pool.items[i].world_pos.y + pool.items[i].rise_speed * dt
+    }
+    pool.items.retain({ c => c.age < c.lifetime })
+}
+
+pub fn CalloutPool.active_count(pool: CalloutPool) -> u64 {
+    pool.items.len()
+}
+
+pub fn CalloutPool.active(pool: CalloutPool) -> [WorldCallout] {
+    pool.items.view_of()
+}
+
+pub fn CalloutPool.clear(mut pool: CalloutPool) {
+    pool.items.clear()
+}

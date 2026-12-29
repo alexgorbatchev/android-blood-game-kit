@@ -1,0 +1,244 @@
+namespace game_platform
+
+const GRAVITY_MPS2: f32 = 9.80665f32
+const MAX_HOST_BLOB_BYTES: u64 = 67_108_864u64
+const MAX_TGA_PIXELS: u64 = 67_108_864u64
+
+@repr(C)
+@derive(Copy)
+pub struct SensorState {
+    pub accel_x: f32 = 0.0f32
+    pub accel_y: f32 = 0.0f32
+    pub accel_z: f32 = 0.0f32
+    pub gyro_x: f32 = 0.0f32
+    pub gyro_y: f32 = 0.0f32
+    pub gyro_z: f32 = 0.0f32
+    pub has_accel: u32 = 0u32
+    pub has_gyro: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub enum HapticKind {
+    Tap,
+    Light,
+    Medium,
+    Heavy,
+    Success,
+    Error,
+}
+
+pub fn HapticKind.to_u32(k: HapticKind) -> u32 {
+    match k {
+        .Tap => 0u32
+        .Light => 1u32
+        .Medium => 2u32
+        .Heavy => 3u32
+        .Success => 4u32
+        .Error => 5u32
+    }
+}
+
+extern service PlatformHost {
+    fn save_size(key: [u8]) -> i64 = "game_host_save_size"
+    fn save_read(key: [u8], mut out: [u8]) -> i64 = "game_host_save_read"
+    fn save_write(key: [u8], data: [u8]) -> bool = "game_host_save_write"
+    fn save_delete(key: [u8]) -> bool = "game_host_save_delete"
+    fn asset_size(path: [u8]) -> i64 = "game_host_asset_size"
+    fn asset_read(path: [u8], mut out: [u8]) -> i64 = "game_host_asset_read"
+    fn haptic(kind: u32, strength: f32) = "game_host_haptic"
+    fn keep_screen_on(on: bool) = "game_host_keep_screen_on"
+    fn sensors_enabled(on: bool) = "game_host_sensors_enabled"
+    fn poll_sensors(mut out: SensorState) = "game_host_poll_sensors"
+    fn set_back_intercept(enabled: bool) = "game_host_set_back_intercept"
+    fn poll_back_pressed() -> bool = "game_host_poll_back_pressed"
+    fn has_audio_focus() -> bool = "game_host_has_audio_focus"
+}
+
+pub fn load_save_bytes(slot: str) -> Option<Vec<u8>> needs { PlatformHost } {
+    if slot.len() == 0u64 { return .None }
+    let key = std.bytes.of_str(slot)
+    let raw_size = PlatformHost.save_size(key.view_of())
+    if raw_size < 0i64 { return .None }
+    let size = raw_size.to_u64()
+    if size > MAX_HOST_BLOB_BYTES { return .None }
+    if size == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    let buf: Vec<u8> = Vec.filled(size, 0u8)
+    let got = PlatformHost.save_read(key.view_of(), mut buf.view_of_mut())
+    if got < 0i64 { return .None }
+    let got_u = got.to_u64()
+    if got_u < buf.len() {
+        buf.truncate(got_u)
+    }
+    .Some(move buf)
+}
+
+pub fn write_save_bytes(slot: str, data: [u8]) -> bool needs { PlatformHost } {
+    if slot.len() == 0u64 { return false }
+    let key = std.bytes.of_str(slot)
+    PlatformHost.save_write(key.view_of(), data)
+}
+
+pub fn delete_save(slot: str) -> bool needs { PlatformHost } {
+    if slot.len() == 0u64 { return false }
+    let key = std.bytes.of_str(slot)
+    PlatformHost.save_delete(key.view_of())
+}
+
+pub fn load_asset_bytes(path: str) -> Option<Vec<u8>> needs { PlatformHost } {
+    if path.len() == 0u64 { return .None }
+    let p = std.bytes.of_str(path)
+    let raw_size = PlatformHost.asset_size(p.view_of())
+    if raw_size < 0i64 { return .None }
+    let size = raw_size.to_u64()
+    if size > MAX_HOST_BLOB_BYTES { return .None }
+    if size == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    let buf: Vec<u8> = Vec.filled(size, 0u8)
+    let got = PlatformHost.asset_read(p.view_of(), mut buf.view_of_mut())
+    if got < 0i64 { return .None }
+    let got_u = got.to_u64()
+    if got_u < buf.len() {
+        buf.truncate(got_u)
+    }
+    .Some(move buf)
+}
+
+pub fn load_asset_text(path: str) -> Option<str> needs { PlatformHost } {
+    let .Some(bytes) = load_asset_bytes(path) else { return .None }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+pub fn load_asset_image(path: str) -> Option<DecodedImage> needs { PlatformHost } {
+    let .Some(bytes) = load_asset_bytes(path) else { return .None }
+    decode_image_rgba(bytes.view_of())
+}
+
+pub fn haptic(kind: HapticKind, strength: f32) needs { PlatformHost } {
+    let clamped = if !strength.is_finite() || strength < 0.0f32 {
+        0.0f32
+    } else if strength > 1.0f32 {
+        1.0f32
+    } else {
+        strength
+    }
+    PlatformHost.haptic(kind.to_u32(), clamped)
+}
+
+pub fn set_keep_screen_on(on: bool) needs { PlatformHost } {
+    PlatformHost.keep_screen_on(on)
+}
+
+pub fn set_sensors_enabled(on: bool) needs { PlatformHost } {
+    PlatformHost.sensors_enabled(on)
+}
+
+pub fn poll_sensors() -> SensorState needs { PlatformHost } {
+    let s = SensorState {}
+    PlatformHost.poll_sensors(mut s)
+    s
+}
+
+pub fn set_back_intercept(enabled: bool) needs { PlatformHost } {
+    PlatformHost.set_back_intercept(enabled)
+}
+
+pub fn poll_back_pressed() -> bool needs { PlatformHost } {
+    PlatformHost.poll_back_pressed()
+}
+
+pub fn has_audio_focus() -> bool needs { PlatformHost } {
+    PlatformHost.has_audio_focus()
+}
+
+priv fn clamp_unit(v: f32) -> f32 {
+    if !v.is_finite() { return 0.0f32 }
+    if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+/// Converts raw accelerometer readings (m/s^2) into normalized [-1, 1] steering axes
+/// clamped by standard gravity (9.80665 m/s^2).
+pub fn tilt_xy(s: SensorState) -> (f32, f32) {
+    if s.has_accel == 0u32 {
+        return (0.0f32, 0.0f32)
+    }
+    (clamp_unit(s.accel_x / GRAVITY_MPS2), clamp_unit(s.accel_y / GRAVITY_MPS2))
+}
+
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Decodes uncompressed 24-bit (BGR) or 32-bit (BGRA) true-color TGA bytes into top-to-bottom RGBA8.
+pub fn decode_tga_rgba(bytes: [u8]) -> Option<DecodedImage> {
+    if bytes.len() < 18u64 { return .None }
+    let id_len = bytes[0].to_u64()
+    let color_map_type = bytes[1]
+    let image_type = bytes[2]
+    if color_map_type != 0u8 || image_type != 2u8 { return .None }
+
+    let width = bytes[12].to_u32() | (bytes[13].to_u32() << 8u32)
+    let height = bytes[14].to_u32() | (bytes[15].to_u32() << 8u32)
+    let bpp = bytes[16]
+    let descriptor = bytes[17]
+    if width == 0u32 || height == 0u32 { return .None }
+    if bpp != 24u8 && bpp != 32u8 { return .None }
+
+    let bpp_bytes: u64 = if bpp == 32u8 { 4u64 } else { 3u64 }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pixels = w64 * h64
+    if pixels > MAX_TGA_PIXELS { return .None }
+
+    let data_offset = 18u64 + id_len
+    let data_bytes = pixels * bpp_bytes
+    if data_offset > bytes.len() || data_bytes > bytes.len() - data_offset {
+        return .None
+    }
+
+    let top_origin = (descriptor & 0x20u8) != 0u8
+    let right_origin = (descriptor & 0x10u8) != 0u8
+    let out: Vec<u8> = Vec.with_capacity(pixels * 4u64)
+
+    for dst_y in 0u64..h64 {
+        let src_y = if top_origin { dst_y } else { h64 - 1u64 - dst_y }
+        let row_base = data_offset + src_y * w64 * bpp_bytes
+        for dst_x in 0u64..w64 {
+            let src_x = if right_origin { w64 - 1u64 - dst_x } else { dst_x }
+            let off = row_base + src_x * bpp_bytes
+            let b = bytes[off]
+            let g = bytes[off + 1u64]
+            let r = bytes[off + 2u64]
+            let a = if bpp == 32u8 { bytes[off + 3u64] } else { 255u8 }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+        }
+    }
+
+    .Some(DecodedImage { width, height, rgba: move out })
+}
+
+/// Decodes PNG, JPEG, BMP, GIF, WebP, QOI, PPM (via `image`), or uncompressed 24/32-bit TGA into RGBA8.
+pub fn decode_image_rgba(bytes: [u8]) -> Option<DecodedImage> {
+    let decoded: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    match decoded {
+        .Some(img) => .Some(DecodedImage { width: img.w, height: img.h, rgba: move img.pixels })
+        .None => decode_tga_rgba(bytes)
+    }
+}
