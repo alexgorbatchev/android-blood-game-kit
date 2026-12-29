@@ -94,6 +94,17 @@ pub struct LabDemo {
     pub keep_screen_on: bool = true
     pub back_intercept: bool = true
     pub back_press_count: u32 = 0u32
+
+    // v2 Kit Lab inspectors: dynamic lights, v2 assets, QOA codec, snapshots, lifecycle, crash log
+    pub lights_on: bool = true
+    pub sprites_bytes: u64 = 0u64
+    pub star_bytes: u64 = 0u64
+    pub star_verts: u64 = 0u64
+    pub qoa_status: str = "Tap QOA to test 5:1 codec"
+    pub snapshot_status: str = ""
+    pub lifecycle_last: str = "Active"
+    pub lifecycle_count: u32 = 0u32
+    pub crash_preview: str = "Clean (no crash log)"
 }
 
 priv fn lab_clamp(v: f32, lo: f32, hi: f32) -> f32 {
@@ -151,6 +162,17 @@ pub fn LabDemo.record_assets(
     l.ambience_dur_ms = ambience_dur_ms
     l.ofl_bytes = ofl_bytes
     l.assets_loaded = true
+}
+
+pub fn LabDemo.record_v2_assets(
+    mut l: LabDemo,
+    sprites_bytes: u64,
+    star_bytes: u64,
+    star_verts: u64,
+) {
+    l.sprites_bytes = sprites_bytes
+    l.star_bytes = star_bytes
+    l.star_verts = star_verts
 }
 
 pub fn LabDemo.subtitle(l: LabDemo) -> str {
@@ -221,9 +243,29 @@ pub fn LabDemo.chime_asset_line(l: LabDemo) -> str {
 
 pub fn LabDemo.ambience_asset_line(l: LabDemo) -> str {
     if l.ambience_bytes > 0u64 {
-        "sfx/ambience.wav · ${l.ambience_dur_ms} ms (${l.ambience_bytes} B)"
+        if l.ambience_bytes < 81920u64 {
+            "sfx/ambience.wav · IMA-ADPCM ${l.ambience_dur_ms} ms (${l.ambience_bytes} B)"
+        } else {
+            "sfx/ambience.wav · ${l.ambience_dur_ms} ms (${l.ambience_bytes} B)"
+        }
     } else {
         "sfx/ambience.wav · not loaded"
+    }
+}
+
+pub fn LabDemo.sprites_asset_line(l: LabDemo) -> str {
+    if l.sprites_bytes > 0u64 {
+        "textures/sprites.png · 2×2 sheet (${l.sprites_bytes} B)"
+    } else {
+        "textures/sprites.png · not loaded"
+    }
+}
+
+pub fn LabDemo.star_asset_line(l: LabDemo) -> str {
+    if l.star_bytes > 0u64 {
+        "models/star.obj · ${l.star_verts} verts (${l.star_bytes} B)"
+    } else {
+        "models/star.obj · not loaded"
     }
 }
 
@@ -237,7 +279,7 @@ pub fn LabDemo.ofl_asset_line(l: LabDemo) -> str {
 
 /// Verified bundled asset summary for the Storage tab.
 pub fn LabDemo.asset_summary(l: LabDemo) -> str {
-    "${l.crate_asset_line()}\n${l.chime_asset_line()}\n${l.ambience_asset_line()}\n${l.ofl_asset_line()}"
+    "${l.crate_asset_line()}\n${l.sprites_asset_line()}\n${l.star_asset_line()}\n${l.chime_asset_line()}\n${l.ambience_asset_line()}\n${l.ofl_asset_line()}"
 }
 
 pub fn LabDemo.step(mut l: LabDemo, dt: f32, sensors: game_platform.SensorState) {
@@ -401,7 +443,68 @@ pub fn LabDemo.build_scene(
         material: [0.16f32, 0.58f32, 0.22f32 + l.pulse_flash * 0.26f32, 1.0f32],
     })
 
+    // Hovering bundled `.obj` `MESH_STAR` crystal above the center crate
+    let bob_s = (l.time * 2.1f32 + 1.05f32).sin() * 0.14f32
+    let star_pos = slab_center.add(slab_rot.mul_vec3(math.Vec3.new(0.0f32, 2.72f32 + bob_s, -0.15f32)))
+    let star_q = math.Quat.mul(
+        slab_rot,
+        math.Quat.mul(
+            math.Quat.from_rotation_y(-l.spin * 1.45f32),
+            math.Quat.from_rotation_z(0.20f32 * (l.time * 1.1f32).sin()),
+        ),
+    )
+    insts.push(game_render.Scene3DInstance {
+        pos: [star_pos.x, star_pos.y, star_pos.z],
+        shape: MESH_STAR | shadow_flag,
+        quat: [star_q.x, star_q.y, star_q.z, star_q.w],
+        scale: [0.54f32 * pop, 0.54f32 * pop, 0.54f32 * pop],
+        color_rgba: game_core.rgba_from_rgb(0xd980fau32),
+        material: [0.14f32, 0.54f32, 0.30f32 + l.pulse_flash * 0.30f32, 1.0f32],
+    })
+
+    // Translucent glowing `FLAG_ALPHA_BLEND` energy shell enclosing the center crate (pushed last)
+    let shell_scale = 1.28f32 * pop + (l.time * 2.4f32).sin() * 0.04f32
+    insts.push(game_render.Scene3DInstance {
+        pos: [crate_pos.x, crate_pos.y, crate_pos.z],
+        shape: game_render.SHAPE_SPHERE | game_render.FLAG_ALPHA_BLEND,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [shell_scale, shell_scale, shell_scale],
+        color_rgba: game_render.rgba_from_rgb_alpha(0x5fd4f0u32, 0.34f32),
+        material: [0.14f32, 0.18f32, 0.32f32 + l.pulse_flash * 0.32f32, 1.0f32],
+    })
+
     let (vp, eye) = game_core.build_view_proj(l.orbit, 1.0f32, vp_w, vp_h, 0.2f32, 120.0f32)
     let scene_cam = make_camera(vp, eye, shadows, [0.006f32, 0.009f32, 0.016f32, 1.0f32])
     (scene_cam, vp)
+}
+
+/// Returns 2 colorful orbiting dynamic point lights (cyan + coral) illuminating the lab gimbal
+/// when `l.lights_on` is enabled.
+pub fn LabDemo.point_lights(l: LabDemo) -> Vec<game_render.PointLight> {
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(2u64)
+    if !l.lights_on { return lights }
+    let a = l.time * 1.15f32
+    let (sa, ca) = a.sin_cos()
+    let boost = l.pulse_flash * 2.2f32
+    lights.push(game_render.PointLight.new(
+        ca * 3.4f32,
+        2.15f32 + (l.time * 1.7f32).sin() * 0.45f32,
+        sa * 3.4f32,
+        10.0f32,
+        0.34f32,
+        0.86f32,
+        1.0f32,
+        4.6f32 + boost,
+    ))
+    lights.push(game_render.PointLight.new(
+        -ca * 3.4f32,
+        1.90f32 + (l.time * 1.5f32).cos() * 0.45f32,
+        -sa * 3.4f32,
+        10.0f32,
+        1.0f32,
+        0.48f32,
+        0.42f32,
+        4.4f32 + boost,
+    ))
+    lights
 }

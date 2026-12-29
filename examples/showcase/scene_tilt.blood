@@ -627,3 +627,24 @@ pub fn TiltDemo.build_scene(
     let cam = make_camera(vp, eye, shadows, [0.00518f32, 0.00860f32, 0.01550f32, 1.0f32])
     (cam, vp)
 }
+
+/// Returns a dynamic cyan-gold point light floating above the rolling player ball so it
+/// illuminates nearby crate perimeter walls and bumper cylinder pillars as you roll.
+pub fn TiltDemo.point_lights(t: TiltDemo) -> Vec<game_render.PointLight> {
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(1u64)
+    let mix_t = 0.5f32 + 0.5f32 * (t.anim_time * 2.6f32).sin()
+    let r = 0.37f32 + (1.00f32 - 0.37f32) * mix_t
+    let g = 0.85f32 + (0.82f32 - 0.85f32) * mix_t
+    let b = 0.96f32 + (0.42f32 - 0.96f32) * mix_t
+    lights.push(game_render.PointLight.new(
+        t.ball_pos.x,
+        t.ball_pos.y + 1.20f32,
+        t.ball_pos.z,
+        9.2f32,
+        r,
+        g,
+        b,
+        5.2f32,
+    ))
+    lights
+}

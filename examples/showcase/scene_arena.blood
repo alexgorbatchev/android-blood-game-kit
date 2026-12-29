@@ -1,0 +1,723 @@
+namespace showcase
+
+pub const ARENA_MAP_W: u32 = 9u32
+pub const ARENA_MAP_H: u32 = 11u32
+pub const ARENA_ORB_COUNT: u64 = 6u64
+const ARENA_TWO_PI: f32 = 6.283185307179586f32
+
+@derive(Copy)
+pub struct ArenaBolt {
+    pub pos: math.Vec2 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    pub vel: math.Vec2 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    pub age: f32 = 0.0f32
+    pub life: f32 = 1.0f32
+    pub active: bool = false
+}
+
+/// Self-contained top-down 2D Arena showcasing multi-touch `VirtualStick` + `ActionPad`,
+/// `TileMap` + `World2D` circle-vs-tile/circle physics, `TileMap.raycast` laser sight,
+/// `SpriteAtlas` + `SpriteAnim` animated sprites, `FLAG_ALPHA_BLEND | FLAG_UNLIT`,
+/// dynamic `PointLight`s, `Tween` (`BackOut`), and `SpringF32`.
+pub struct ArenaDemo {
+    pub cam: game_core.OrthoCamera2D
+    pub map: game_core.TileMap
+    pub world: game_core.World2D
+    pub stick: game_core.VirtualStick
+    pub pad: game_core.ActionPad
+    pub atlas: game_render.SpriteAtlas
+    pub anim: game_render.SpriteAnim
+    pub spawn_tweens: [game_core.Tween; 6]
+    pub dash_spring: game_core.SpringF32
+    pub bolts: Vec<ArenaBolt>
+    pub aim_dir: math.Vec2 = math.Vec2 { x: 0.0f32, y: 1.0f32 }
+    pub ray_hit: math.Vec2 = math.Vec2 { x: 0.0f32, y: 4.5f32 }
+    pub score: i64 = 0i64
+    pub best_score: i64 = 0i64
+    pub best_dirty: bool = false
+    pub dash_cd: f32 = 0.0f32
+    pub fire_cd: f32 = 0.0f32
+    pub time: f32 = 0.0f32
+    pub dice: game_core.Dice = game_core.Dice { state: 0xA2E4_91D7u32 }
+}
+
+priv fn arena_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn arena_quat_from_up_to_dir(dir: math.Vec2) -> math.Quat {
+    let n = dir.normalize_or_zero()
+    if n.length_sq() <= 1e-6f32 {
+        return math.Quat.IDENTITY
+    }
+    if n.y <= -0.9999f32 {
+        return math.Quat { x: 0.0f32, y: 0.0f32, z: 1.0f32, w: 0.0f32 }
+    }
+    math.Quat { x: 0.0f32, y: 0.0f32, z: -n.x, w: 1.0f32 + n.y }.normalize_or_identity()
+}
+
+priv fn arena_build_map() -> game_core.TileMap {
+    let m = game_core.TileMap.new(ARENA_MAP_W, ARENA_MAP_H, 1.0f32, -4.5f32, -5.5f32)
+    // Solid perimeter walls (tile value 1)
+    for tx in 0u32..ARENA_MAP_W {
+        m.set(tx, 0u32, 1u8)
+        m.set(tx, ARENA_MAP_H - 1u32, 1u8)
+    }
+    for ty in 0u32..ARENA_MAP_H {
+        m.set(0u32, ty, 1u8)
+        m.set(ARENA_MAP_W - 1u32, ty, 1u8)
+    }
+    // 4 symmetric inner cover blocks (tile value 2)
+    m.set(2u32, 3u32, 2u8)
+    m.set(6u32, 3u32, 2u8)
+    m.set(2u32, 7u32, 2u8)
+    m.set(6u32, 7u32, 2u8)
+    m
+}
+
+priv fn arena_initial_orb_tile(idx: u64) -> (u32, u32) {
+    match idx {
+        0u64 => (1u32, 1u32)
+        1u64 => (7u32, 1u32)
+        2u64 => (1u32, 9u32)
+        3u64 => (7u32, 9u32)
+        4u64 => (4u32, 2u32)
+        _ => (4u32, 8u32)
+    }
+}
+
+priv fn arena_pick_respawn_pos(
+    map: game_core.TileMap,
+    mut dice: game_core.Dice,
+    player_pos: math.Vec2,
+) -> math.Vec2 {
+    let best = map.tile_center(1u32, 1u32)
+    let best_d2 = -1.0f32
+    for _ in 0u32..24u32 {
+        let tx = 1u32 + (dice.next_u32() % (ARENA_MAP_W - 2u32))
+        let ty = 1u32 + (dice.next_u32() % (ARENA_MAP_H - 2u32))
+        if map.get(tx, ty) != 0u8 { continue }
+        let c = map.tile_center(tx, ty)
+        let d2 = c.sub(player_pos).length_sq()
+        if d2 > best_d2 {
+            best = c
+            best_d2 = d2
+        }
+        if d2 >= 9.0f32 {
+            return c
+        }
+    }
+    best
+}
+
+priv fn arena_random_orb_vel(mut dice: game_core.Dice) -> math.Vec2 {
+    let angle = dice.unit() * ARENA_TWO_PI
+    let (sa, ca) = angle.sin_cos()
+    let spd = 2.2f32 + dice.unit() * 1.1f32
+    math.Vec2.new(ca * spd, sa * spd)
+}
+
+pub fn ArenaDemo.new(best_score: i64) -> ArenaDemo {
+    let clamped_best = if best_score > 0i64 { best_score } else { 0i64 }
+    let cam = game_core.OrthoCamera2D.new(0.0f32, -0.35f32, 10.4f32)
+    let map = arena_build_map()
+    let world = game_core.World2D.new(math.Vec2.ZERO)
+    let stick = game_core.VirtualStick.new(52.0f32, true)
+    let pad = game_core.ActionPad.new_two(344.0f32, 770.0f32, 258.0f32, 746.0f32, 34.0f32)
+    let atlas = game_render.SpriteAtlas.new(TEX_SPRITES, 2u32, 2u32)
+    let anim = game_render.SpriteAnim.new(0u32, 4u32, 7.0f32, true)
+    let tw = game_core.Tween.new(0.12f32, 1.0f32, 0.48f32, .BackOut)
+    let spawn_tweens: [game_core.Tween; 6] = [tw, tw, tw, tw, tw, tw]
+    let dash_spring = game_core.SpringF32.new(1.0f32, 14.0f32)
+    let bolts: Vec<ArenaBolt> = Vec.with_capacity(24u64)
+
+    let demo = ArenaDemo {
+        cam,
+        map: move map,
+        world: move world,
+        stick,
+        pad,
+        atlas,
+        anim,
+        spawn_tweens,
+        dash_spring,
+        bolts: move bolts,
+        best_score: clamped_best,
+    }
+    demo.layout_controls(412.0f32, 892.0f32, game_hud.SafeArea {})
+    demo.reset()
+    demo
+}
+
+pub fn ArenaDemo.subtitle(a: ArenaDemo) -> str {
+    "Score ${a.score} · Best ${a.best_score}"
+}
+
+pub fn ArenaDemo.reset(mut a: ArenaDemo) {
+    a.score = 0i64
+    a.dash_cd = 0.0f32
+    a.fire_cd = 0.0f32
+    a.time = 0.0f32
+    a.aim_dir = math.Vec2.new(0.0f32, 1.0f32)
+    a.dice = game_core.Dice.seeded(0xA2E4_91D7u32)
+    a.stick.reset()
+    a.anim.reset()
+    a.dash_spring = game_core.SpringF32.new(1.0f32, 14.0f32)
+    a.bolts.clear()
+
+    a.world.bodies.clear()
+    a.world.set_bounds(-3.5f32, -4.5f32, 3.5f32, 4.5f32)
+
+    // Body 0: Player ship at arena center (4, 5)
+    let p0 = a.map.tile_center(4u32, 5u32)
+    let _ = a.world.spawn(game_core.Body2D {
+        pos: p0,
+        vel: math.Vec2.ZERO,
+        radius: 0.36f32,
+        restitution: 0.35f32,
+        drag: 5.8f32,
+        mass: 1.4f32,
+        solid: true,
+        active: true,
+    })
+
+    // Bodies 1..6: Bouncing animated sprite orbs
+    for i in 0u64..ARENA_ORB_COUNT {
+        let (tx, ty) = arena_initial_orb_tile(i)
+        let pos = a.map.tile_center(tx, ty)
+        let vel = arena_random_orb_vel(mut a.dice)
+        let _ = a.world.spawn(game_core.Body2D {
+            pos,
+            vel,
+            radius: 0.42f32,
+            restitution: 0.96f32,
+            drag: 0.0f32,
+            mass: 1.0f32,
+            solid: true,
+            active: true,
+        })
+        a.spawn_tweens[i] = game_core.Tween.new(0.12f32, 1.0f32, 0.48f32, .BackOut)
+    }
+
+    a.ray_hit = a.map.raycast(p0, a.aim_dir, 14.0f32) ?? p0.add(a.aim_dir.scale(14.0f32))
+}
+
+pub fn ArenaDemo.layout_controls(mut a: ArenaDemo, vp_w: f32, vp_h: f32, sa: game_hud.SafeArea) {
+    let w = if vp_w > 100.0f32 { vp_w } else { 412.0f32 }
+    let h = if vp_h > 100.0f32 { vp_h } else { 892.0f32 }
+    let r = a.stick.radius
+    let home_x = sa.left + 16.0f32 + r
+    let home_y = h - sa.bottom - 18.0f32 - r
+    let zone_max_x = w * 0.52f32
+    let zone_min_y = sa.top + 96.0f32
+    let zone_max_y = if h - sa.bottom > zone_min_y { h - sa.bottom } else { zone_min_y }
+
+    a.stick.set_zone(zone_max_x, zone_min_y, zone_max_y)
+    a.stick.set_home(home_x, home_y)
+    a.pad.layout_bottom_right(w, h, sa.right + 18.0f32, sa.bottom + 18.0f32)
+}
+
+pub fn ArenaDemo.update_touches(mut a: ArenaDemo, touches: [game_core.TouchSample]) {
+    a.stick.update(touches)
+    a.pad.update(touches, a.stick.pointer_id)
+}
+
+pub fn ArenaDemo.trigger_fire(
+    mut a: ArenaDemo,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut shake: game_core.ScreenShake,
+) -> bool {
+    if a.fire_cd > 0.0f32 || a.world.bodies.len() == 0u64 { return false }
+    a.fire_cd = 0.16f32
+
+    let dir = a.aim_dir.normalize_or_zero()
+    let fire_dir = if dir.length_sq() > 1e-6f32 { dir } else { math.Vec2.Y }
+    let ppos = a.world.bodies[0u64].pos
+    let muzzle = ppos.add(fire_dir.scale(0.48f32))
+
+    let bolt = ArenaBolt {
+        pos: muzzle,
+        vel: fire_dir.scale(13.5f32),
+        age: 0.0f32,
+        life: 1.15f32,
+        active: true,
+    }
+    let placed = false
+    for i in 0u64..a.bolts.len() {
+        if !a.bolts[i].active {
+            a.bolts[i] = bolt
+            placed = true
+            break
+        }
+    }
+    if !placed && a.bolts.len() < 24u64 {
+        a.bolts.push(bolt)
+    }
+
+    a.world.apply_impulse(0u64, fire_dir.scale(-0.75f32))
+    particles.emit_burst(
+        math.Vec3.new(muzzle.x, muzzle.y, 0.25f32),
+        5u32,
+        3.6f32,
+        0xffc857u32,
+        0.08f32,
+        0.22f32,
+        mut a.dice,
+    )
+    let pan = arena_clamp(ppos.x / 4.0f32, -0.7f32, 0.7f32)
+    mixer.trigger_pop(1.38f32)
+    if chime is .Some(cid) {
+        mixer.trigger_clip(cid, 0.28f32, 1.65f32, pan)
+    }
+    shake.add_trauma(0.10f32)
+    true
+}
+
+pub fn ArenaDemo.trigger_dash(
+    mut a: ArenaDemo,
+    mut mixer: game_audio.SfxMixer,
+    mut particles: game_core.ParticlePool,
+    mut shake: game_core.ScreenShake,
+) -> bool {
+    if a.dash_cd > 0.0f32 || a.world.bodies.len() == 0u64 { return false }
+    a.dash_cd = 0.72f32
+
+    let dir = a.aim_dir.normalize_or_zero()
+    let dash_dir = if dir.length_sq() > 1e-6f32 { dir } else { math.Vec2.Y }
+    let ppos = a.world.bodies[0u64].pos
+
+    a.world.apply_impulse(0u64, dash_dir.scale(16.0f32))
+    a.dash_spring.value = 1.68f32
+    a.dash_spring.velocity = 8.5f32
+    a.dash_spring.set_target(1.0f32)
+
+    particles.emit_burst(
+        math.Vec3.new(ppos.x, ppos.y, 0.22f32),
+        14u32,
+        5.5f32,
+        0x5fd4f0u32,
+        0.12f32,
+        0.38f32,
+        mut a.dice,
+    )
+    mixer.trigger_blast(0.42f32)
+    shake.add_trauma(0.24f32)
+    true
+}
+
+/// Steps the Arena 2D simulation and returns a haptic hint code in `0..4`.
+/// `key_x` / `key_y` follow screen-Y-down stick axes (negative `key_y` = up).
+pub fn ArenaDemo.step(
+    mut a: ArenaDemo,
+    dt: f32,
+    key_x: f32,
+    key_y: f32,
+    mut mixer: game_audio.SfxMixer,
+    chime: Option<u32>,
+    mut particles: game_core.ParticlePool,
+    mut callouts: game_core.CalloutPool,
+    mut shake: game_core.ScreenShake,
+) -> u32 {
+    if dt <= 0.0f32 || a.world.bodies.len() == 0u64 { return 0u32 }
+    a.time = a.time + dt
+    let _ = a.anim.advance(dt)
+    let _ = a.dash_spring.step(dt)
+    for i in 0u64..ARENA_ORB_COUNT {
+        let _ = a.spawn_tweens[i].step(dt)
+    }
+
+    if a.fire_cd > 0.0f32 {
+        let next = a.fire_cd - dt
+        a.fire_cd = if next < 0.0f32 { 0.0f32 } else { next }
+    }
+    if a.dash_cd > 0.0f32 {
+        let next = a.dash_cd - dt
+        a.dash_cd = if next < 0.0f32 { 0.0f32 } else { next }
+    }
+
+    // Combine floating VirtualStick with keyboard/gamepad movement (flip screen Y to world +Y).
+    let mx = a.stick.axis_x + key_x
+    let my = -(a.stick.axis_y + key_y)
+    let mag_sq = mx * mx + my * my
+    if mag_sq > 1.0f32 {
+        let inv = 1.0f32 / mag_sq.pow(0.5f32)
+        mx = mx * inv
+        my = my * inv
+    }
+
+    if mag_sq > 0.0064f32 {
+        let mvec = math.Vec2.new(mx, my)
+        a.aim_dir = mvec.normalize_or_zero()
+        let p = a.world.bodies[0u64]
+        p.vel = p.vel.add(mvec.scale(34.0f32 * dt))
+        a.world.bodies[0u64] = p
+    }
+
+    let haptic: u32 = 0u32
+    if a.pad.just_pressed(0u64) {
+        if a.trigger_fire(mut mixer, chime, mut particles, mut shake) {
+            haptic = 1u32
+        }
+    }
+    if a.pad.just_pressed(1u64) {
+        if a.trigger_dash(mut mixer, mut particles, mut shake) {
+            haptic = 2u32
+        }
+    }
+
+    a.world.step_with_tiles(dt, a.map)
+
+    // Keep bouncing sprite orbs energized in the arena.
+    let body_count = a.world.bodies.len()
+    let orb_end = if 1u64 + ARENA_ORB_COUNT < body_count { 1u64 + ARENA_ORB_COUNT } else { body_count }
+    for bi in 1u64..orb_end {
+        let b = a.world.bodies[bi]
+        if !b.active { continue }
+        let spd = b.vel.length()
+        if spd < 1.8f32 {
+            let dir = if spd > 1e-4f32 {
+                b.vel.scale(1.0f32 / spd)
+            } else {
+                arena_random_orb_vel(mut a.dice).normalize_or_zero()
+            }
+            b.vel = dir.scale(2.4f32)
+            a.world.bodies[bi] = b
+        } else if spd > 5.2f32 {
+            b.vel = b.vel.scale(5.2f32 / spd)
+            a.world.bodies[bi] = b
+        }
+    }
+
+    // Update laser sight DDA raycast against tilemap walls.
+    let ppos = a.world.bodies[0u64].pos
+    a.ray_hit = a.map.raycast(ppos, a.aim_dir, 14.0f32) ?? ppos.add(a.aim_dir.scale(14.0f32))
+
+    // Step bolts and test wall + orb collisions.
+    for bi in 0u64..a.bolts.len() {
+        if !a.bolts[bi].active { continue }
+        let bolt = a.bolts[bi]
+        bolt.age = bolt.age + dt
+        if bolt.age >= bolt.life {
+            bolt.active = false
+            a.bolts[bi] = bolt
+            continue
+        }
+        bolt.pos = bolt.pos.add(bolt.vel.scale(dt))
+
+        let (tx, ty) = a.map.world_to_tile(bolt.pos.x, bolt.pos.y)
+        if a.map.is_solid(tx, ty) {
+            bolt.active = false
+            a.bolts[bi] = bolt
+            particles.emit_burst(
+                math.Vec3.new(bolt.pos.x, bolt.pos.y, 0.25f32),
+                6u32,
+                3.8f32,
+                0xffa94du32,
+                0.08f32,
+                0.24f32,
+                mut a.dice,
+            )
+            let pan = arena_clamp(bolt.pos.x / 4.0f32, -0.7f32, 0.7f32)
+            mixer.trigger_thud(0.24f32, 1.35f32, pan)
+            continue
+        }
+
+        let hit_orb = false
+        for oi in 1u64..orb_end {
+            let orb = a.world.bodies[oi]
+            if !orb.active { continue }
+            let hit_r = orb.radius + 0.24f32
+            let d2 = bolt.pos.sub(orb.pos).length_sq()
+            if d2 <= hit_r * hit_r {
+                hit_orb = true
+                bolt.active = false
+                a.bolts[bi] = bolt
+
+                a.score = a.score + 50i64
+                let new_best = false
+                if a.score > a.best_score {
+                    a.best_score = a.score
+                    a.best_dirty = true
+                    new_best = true
+                }
+
+                let hit_pos = math.Vec3.new(orb.pos.x, orb.pos.y, 0.30f32)
+                particles.emit_burst(hit_pos, 16u32, 6.0f32, 0x5fd4f0u32, 0.14f32, 0.50f32, mut a.dice)
+                particles.emit_burst(hit_pos, 10u32, 4.4f32, 0xffd166u32, 0.11f32, 0.42f32, mut a.dice)
+                callouts.spawn(
+                    math.Vec3.new(orb.pos.x, orb.pos.y + 0.35f32, 0.55f32),
+                    "+50",
+                    0xffd166u32,
+                    0.85f32,
+                )
+
+                let pan = arena_clamp(orb.pos.x / 4.0f32, -0.75f32, 0.75f32)
+                if chime is .Some(cid) {
+                    mixer.trigger_clip(cid, 0.78f32, 1.05f32 + (oi % 4u64).to_f32() * 0.08f32, pan)
+                } else {
+                    mixer.trigger_pop(1.25f32)
+                }
+                shake.add_trauma(0.28f32)
+                let h_code = if new_best { 4u32 } else { 2u32 }
+                if h_code > haptic { haptic = h_code }
+
+                // Respawn orb at a clear tile with elastic BackOut tween pop-in.
+                let respawn = arena_pick_respawn_pos(a.map, mut a.dice, ppos)
+                orb.pos = respawn
+                orb.vel = arena_random_orb_vel(mut a.dice)
+                a.world.bodies[oi] = orb
+                let tw_idx = oi - 1u64
+                if tw_idx < ARENA_ORB_COUNT {
+                    a.spawn_tweens[tw_idx].reset()
+                }
+                break
+            }
+        }
+        if !hit_orb {
+            a.bolts[bi] = bolt
+        }
+    }
+    a.bolts.retain({ b => b.active })
+
+    haptic
+}
+
+pub fn ArenaDemo.build_scene(
+    a: ArenaDemo,
+    shake: game_core.ScreenShake,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4, Vec<game_render.PointLight>) {
+    insts.clear()
+    let shadow_flag = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
+
+    // 1. Dark slate backplate behind the 9x11 arena
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, 0.0f32, -1.25f32],
+        shape: game_render.SHAPE_BOX,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [4.75f32, 5.75f32, 0.12f32],
+        color_rgba: game_core.rgba_from_rgb(0x111725u32),
+        material: [0.90f32, 0.0f32, 0.0f32, 1.0f32],
+    })
+
+    // Subtle tile grid lines on the arena floor
+    let grid_rgb = 0x202b42u32
+    let grid_mat: [f32; 4] = [0.85f32, 0.0f32, 0.06f32, 1.0f32]
+    for gx in 1u32..ARENA_MAP_W {
+        let x = a.map.origin_x + gx.to_f32() * a.map.tile_size
+        insts.push(game_render.Scene3DInstance {
+            pos: [x, 0.0f32, -1.08f32],
+            shape: game_render.SHAPE_BOX,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [0.018f32, 5.45f32, 0.02f32],
+            color_rgba: game_core.rgba_from_rgb(grid_rgb),
+            material: grid_mat,
+        })
+    }
+    for gy in 1u32..ARENA_MAP_H {
+        let y = a.map.origin_y + gy.to_f32() * a.map.tile_size
+        insts.push(game_render.Scene3DInstance {
+            pos: [0.0f32, y, -1.08f32],
+            shape: game_render.SHAPE_BOX,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [4.45f32, 0.018f32, 0.02f32],
+            color_rgba: game_core.rgba_from_rgb(grid_rgb),
+            material: grid_mat,
+        })
+    }
+
+    // 2. Textured crate tile walls (perimeter + 4 symmetric inner cover blocks)
+    for ty in 0u32..ARENA_MAP_H {
+        for tx in 0u32..ARENA_MAP_W {
+            let val = a.map.get(tx, ty)
+            if val == 0u8 { continue }
+            let c = a.map.tile_center(tx, ty)
+            let is_cover = val == 2u8
+            let tint = if is_cover { 0xffe2b8u32 } else { 0xc4d8f2u32 }
+            let depth = if is_cover { 0.48f32 } else { 0.36f32 }
+            let z_pos = if is_cover { 0.06f32 } else { -0.02f32 }
+            insts.push(game_render.Scene3DInstance {
+                pos: [c.x, c.y, z_pos],
+                shape: game_render.shape_with_tex(game_render.SHAPE_BOX | shadow_flag, TEX_CRATE),
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale: [0.48f32, 0.48f32, depth],
+                color_rgba: game_core.rgba_from_rgb(tint),
+                material: [0.58f32, 0.04f32, 0.04f32, 1.0f32],
+            })
+        }
+    }
+
+    let ppos = if a.world.bodies.len() > 0u64 { a.world.bodies[0u64].pos } else { math.Vec2.ZERO }
+
+    // 3. Laser aim sight dots from player ship to TileMap.raycast hit point
+    let beam = a.ray_hit.sub(ppos)
+    let beam_len = beam.length()
+    if beam_len > 0.35f32 {
+        let segs: u32 = 10u32
+        for s in 1u32..segs {
+            let frac = s.to_f32() / segs.to_f32()
+            let dp = ppos.add(beam.scale(frac))
+            let dot_r = 0.048f32 + (1.0f32 - frac) * 0.018f32
+            insts.push(game_render.Scene3DInstance {
+                pos: [dp.x, dp.y, 0.14f32],
+                shape: game_render.SHAPE_SPHERE | game_render.FLAG_UNLIT,
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale: [dot_r, dot_r, dot_r],
+                color_rgba: game_core.rgba_from_rgb(0x5fd4f0u32),
+                material: [0.2f32, 0.0f32, 0.85f32, 1.0f32],
+            })
+        }
+        // Bright laser impact marker at ray_hit
+        insts.push(game_render.Scene3DInstance {
+            pos: [a.ray_hit.x, a.ray_hit.y, 0.22f32],
+            shape: game_render.SHAPE_SPHERE | game_render.FLAG_UNLIT,
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [0.11f32, 0.11f32, 0.11f32],
+            color_rgba: game_core.rgba_from_rgb(0xffc857u32),
+            material: [0.1f32, 0.0f32, 1.0f32, 1.0f32],
+        })
+    }
+
+    // 4. Player ship (oriented along aim_dir)
+    let ship_q = arena_quat_from_up_to_dir(a.aim_dir)
+    insts.push(game_render.Scene3DInstance {
+        pos: [ppos.x, ppos.y, 0.24f32],
+        shape: MESH_DIAMOND | shadow_flag,
+        quat: [ship_q.x, ship_q.y, ship_q.z, ship_q.w],
+        scale: [0.36f32, 0.48f32, 0.28f32],
+        color_rgba: game_core.rgba_from_rgb(0x5fd4f0u32),
+        material: [0.16f32, 0.45f32, 0.32f32, 1.0f32],
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [ppos.x, ppos.y, 0.38f32],
+        shape: game_render.SHAPE_SPHERE | game_render.FLAG_UNLIT,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [0.14f32, 0.14f32, 0.14f32],
+        color_rgba: game_core.rgba_from_rgb(0xf8fafcu32),
+        material: [0.1f32, 0.0f32, 0.7f32, 1.0f32],
+    })
+
+    // 5. Glowing plasma bolts
+    let bolt_light_pos = a.ray_hit
+    let has_bolt_light = false
+    for i in 0u64..a.bolts.len() {
+        let b = a.bolts[i]
+        if !b.active { continue }
+        bolt_light_pos = b.pos
+        has_bolt_light = true
+        let bq = arena_quat_from_up_to_dir(b.vel)
+        insts.push(game_render.Scene3DInstance {
+            pos: [b.pos.x, b.pos.y, 0.30f32],
+            shape: game_render.SHAPE_CAPSULE | game_render.FLAG_UNLIT,
+            quat: [bq.x, bq.y, bq.z, bq.w],
+            scale: [0.10f32, 0.16f32, 0.10f32],
+            color_rgba: game_core.rgba_from_rgb(0xffc857u32),
+            material: [0.1f32, 0.0f32, 1.0f32, 1.0f32],
+        })
+    }
+
+    // 6. Alpha-blended animated TEX_SPRITES bouncing energy orbs (pushed after opaque geometry)
+    let body_count = a.world.bodies.len()
+    let orb_end = if 1u64 + ARENA_ORB_COUNT < body_count { 1u64 + ARENA_ORB_COUNT } else { body_count }
+    let base_frame = a.anim.current_frame()
+    for bi in 1u64..orb_end {
+        let orb = a.world.bodies[bi]
+        if !orb.active { continue }
+        let tw_idx = bi - 1u64
+        let raw_scale = if tw_idx < ARENA_ORB_COUNT { a.spawn_tweens[tw_idx].value() } else { 1.0f32 }
+        let pop = if raw_scale < 0.08f32 { 0.08f32 } else { raw_scale }
+        let size = orb.radius * 2.25f32 * pop
+        let frame = (base_frame + tw_idx.to_u32()) % 4u32
+        let wobble = (a.time * 2.6f32 + tw_idx.to_f32() * 1.1f32).sin() * 0.14f32
+        let oq = math.Quat.from_rotation_z(wobble)
+        insts.push(game_render.sprite_instance(
+            a.atlas,
+            frame,
+            [orb.pos.x, orb.pos.y, 0.32f32 + tw_idx.to_f32() * 0.02f32],
+            [oq.x, oq.y, oq.z, oq.w],
+            size,
+            size,
+            game_render.rgba_from_rgb_alpha(0xffffffu32, 1.0f32),
+        ))
+    }
+
+    // 7. Translucent alpha-blended dash shield ring around the player ship (driven by SpringF32)
+    let shield_scale = arena_clamp(a.dash_spring.value, 0.75f32, 2.2f32)
+    let boost_t = arena_clamp((shield_scale - 1.0f32) * 1.4f32, 0.0f32, 1.0f32)
+    let shield_alpha = 0.24f32 + boost_t * 0.28f32
+    insts.push(game_render.Scene3DInstance {
+        pos: [ppos.x, ppos.y, 0.26f32],
+        shape: game_render.SHAPE_SPHERE | game_render.FLAG_ALPHA_BLEND,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [0.54f32 * shield_scale, 0.54f32 * shield_scale, 0.16f32],
+        color_rgba: game_render.rgba_from_rgb_alpha(0x5fd4f0u32, shield_alpha),
+        material: [0.15f32, 0.10f32, 0.55f32 + boost_t * 0.45f32, 1.0f32],
+    })
+
+    // 8. Dynamic PointLights (cyan player light + amber bolt/sight light + violet orb accent)
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(3u64)
+    lights.push(game_render.PointLight.new(
+        ppos.x,
+        ppos.y,
+        1.65f32,
+        7.5f32,
+        0.35f32,
+        0.88f32,
+        1.0f32,
+        4.6f32 + boost_t * 2.8f32,
+    ))
+    if has_bolt_light {
+        lights.push(game_render.PointLight.new(
+            bolt_light_pos.x,
+            bolt_light_pos.y,
+            1.55f32,
+            6.0f32,
+            1.0f32,
+            0.72f32,
+            0.26f32,
+            5.4f32,
+        ))
+    } else {
+        lights.push(game_render.PointLight.new(
+            a.ray_hit.x,
+            a.ray_hit.y,
+            1.45f32,
+            4.8f32,
+            1.0f32,
+            0.68f32,
+            0.28f32,
+            2.9f32,
+        ))
+    }
+    if a.world.bodies.len() > 1u64 {
+        let op = a.world.bodies[1u64].pos
+        lights.push(game_render.PointLight.new(
+            op.x,
+            op.y,
+            1.50f32,
+            5.4f32,
+            0.84f32,
+            0.46f32,
+            1.0f32,
+            2.8f32,
+        ))
+    }
+
+    let cam = a.cam
+    if shake.is_active() {
+        cam.center = math.Vec2.new(
+            cam.center.x + shake.offset.x * 0.75f32,
+            cam.center.y + shake.offset.y * 0.75f32,
+        )
+        cam.rotation = cam.rotation + shake.roll * 0.45f32
+    }
+
+    let vp = cam.build_view_proj(vp_w, vp_h, -12.0f32, 12.0f32)
+    let eye = math.Vec3.new(cam.center.x, cam.center.y, 14.0f32)
+    let scene_cam = make_camera(vp, eye, shadows, [0.005f32, 0.008f32, 0.016f32, 1.0f32])
+    (scene_cam, vp, move lights)
+}

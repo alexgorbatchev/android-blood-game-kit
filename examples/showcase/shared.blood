@@ -2,13 +2,16 @@ namespace showcase
 
 pub const MESH_CYLINDER: u32 = game_render.FIRST_CUSTOM_MESH
 pub const MESH_DIAMOND: u32 = game_render.FIRST_CUSTOM_MESH + 1u32
+pub const MESH_STAR: u32 = game_render.FIRST_CUSTOM_MESH + 2u32
 pub const TEX_CRATE: u32 = 1u32
+pub const TEX_SPRITES: u32 = 2u32
 
 @derive(Copy, Eq)
 pub enum DemoScene {
     Pile,
     Tilt,
     Ortho,
+    Arena,
     Lab,
 }
 
@@ -17,7 +20,8 @@ pub fn DemoScene.to_index(s: DemoScene) -> u64 {
         .Pile => 0u64
         .Tilt => 1u64
         .Ortho => 2u64
-        .Lab => 3u64
+        .Arena => 3u64
+        .Lab => 4u64
     }
 }
 
@@ -26,6 +30,7 @@ pub fn DemoScene.from_index(i: u64) -> DemoScene {
         0u64 => .Pile
         1u64 => .Tilt
         2u64 => .Ortho
+        3u64 => .Arena
         _ => .Lab
     }
 }
@@ -35,7 +40,18 @@ pub fn DemoScene.title(s: DemoScene) -> str {
         .Pile => "Pile 3D"
         .Tilt => "Tilt Roll"
         .Ortho => "2D Ortho"
+        .Arena => "Arena 2D"
         .Lab => "Kit Lab"
+    }
+}
+
+pub fn DemoScene.tab_label(s: DemoScene) -> str {
+    match s {
+        .Pile => "Pile"
+        .Tilt => "Tilt"
+        .Ortho => "Ortho"
+        .Arena => "Arena"
+        .Lab => "Lab"
     }
 }
 

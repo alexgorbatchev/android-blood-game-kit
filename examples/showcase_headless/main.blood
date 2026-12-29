@@ -77,6 +77,9 @@ pub fn main() -> u8 needs { std.sys.Fs } {
         if !capture_scene(mut m, .Lab, 60u32, mut t_ns, w, h, "${out_dir}/showcase_lab.png") {
             return 5u8
         }
+        if !capture_scene(mut m, .Arena, 60u32, mut t_ns, w, h, "${out_dir}/showcase_arena.png") {
+            return 6u8
+        }
 
         0u8
     }

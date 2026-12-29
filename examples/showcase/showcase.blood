@@ -21,6 +21,7 @@ pub enum Msg {
 
     // Shared settings & updater
     ToggleShadows,
+    ToggleLights,
     ToggleSound,
     ToggleMusic,
     UpdateCheck,
@@ -47,6 +48,11 @@ pub enum Msg {
     OrthoReset,
     OrthoResetZoom,
 
+    // Arena 2D desktop controls & simulated tilt
+    SimTiltNudge { dx: f32, dy: f32 },
+    ArenaKeyFire,
+    ArenaKeyDash,
+
     // Kit Lab controls
     LabSelectTab(LabTab),
     LabHaptic(game_platform.HapticKind),
@@ -56,6 +62,7 @@ pub enum Msg {
     LabPlayPop,
     LabPlayBlast,
     LabPlayChime,
+    LabTestQoa,
     LabSetChimePitch(f32),
     LabMusicToggle,
     LabMusicStop,
@@ -64,9 +71,12 @@ pub enum Msg {
     LabSaveWrite,
     LabSaveReload,
     LabSaveDelete,
+    LabTestSnapshot,
     LabToggleKeepScreenOn,
     LabToggleBackIntercept,
     LabOpenModal(ModalPreview),
+    LabWriteCrashTest,
+    LabClearCrashLog,
     CloseModal,
 
     // Stage pointer & zoom
@@ -81,6 +91,7 @@ pub struct Model {
     pub pile: PileDemo
     pub tilt: TiltDemo
     pub ortho: OrthoDemo
+    pub arena: ArenaDemo
     pub lab: LabDemo
 
     pub insts: Vec<game_render.Scene3DInstance>
@@ -89,6 +100,7 @@ pub struct Model {
     pub clip_bank: game_audio.ClipBank
     pub chime_clip: Option<u32> = .None
     pub ambience_clip: Option<u32> = .None
+    pub qoa_clip: Option<u32> = .None
     pub audio_buf: Vec<f32>
     pub audio_started: bool = false
 
@@ -102,6 +114,7 @@ pub struct Model {
     pub safe_area: game_hud.SafeArea = game_hud.SafeArea {}
 
     pub shadows: bool = true
+    pub lights_enabled: bool = true
     pub paused: bool = false
     pub show_stats: bool = false
     pub menu_open: bool = false
@@ -118,6 +131,12 @@ pub struct Model {
     pub last_sensors: game_platform.SensorState = game_platform.SensorState {}
     pub stick_x: f32 = 0.0f32
     pub stick_y: f32 = 0.0f32
+    pub sim_tilt_x: f32 = 0.0f32
+    pub sim_tilt_y: f32 = 0.0f32
+    pub sim_key_timer: f32 = 0.0f32
+    pub mouse_touch_down: bool = false
+    pub mouse_touch_x: f32 = 0.0f32
+    pub mouse_touch_y: f32 = 0.0f32
     pub lab_dragging: bool = false
     pub lab_last_x: f32 = 0.0f32
     pub lab_last_y: f32 = 0.0f32
@@ -131,13 +150,14 @@ pub struct Model {
 }
 
 pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
-    let insts: Vec<game_render.Scene3DInstance> = Vec.with_capacity(PILE_MAX_BODIES + 96u64)
+    let insts: Vec<game_render.Scene3DInstance> = Vec.with_capacity(PILE_MAX_BODIES + 128u64)
     let audio_buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
-    Model {
+    let m = Model {
         scene: .Pile,
         pile: PileDemo.new(),
         tilt: TiltDemo.new(0i64),
         ortho: OrthoDemo.new(0i64),
+        arena: ArenaDemo.new(0i64),
         lab: LabDemo.new(),
         insts: move insts,
         mixer: game_audio.SfxMixer.new(),
@@ -149,96 +169,11 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         stats: game_core.NerdStats.new(),
         updates: game_hud.Updates.new(),
     }
+    m.arena.layout_controls(m.vp_w, m.vp_h, safe_area)
+    m
 }
 
-priv fn fire_haptic_code(code: u32, strength: f32) needs { game_platform.PlatformHost } {
-    if code == 0u32 { return }
-    match code {
-        1u32 => game_platform.haptic(.Tap, strength * 0.6f32)
-        2u32 => game_platform.haptic(.Light, strength * 0.8f32)
-        3u32 => game_platform.haptic(.Heavy, strength)
-        4u32 => game_platform.haptic(.Success, strength)
-        5u32 => game_platform.haptic(.Error, strength)
-        _ => game_platform.haptic(.Medium, strength * 0.9f32)
-    }
-}
-
-priv fn haptic_label(k: game_platform.HapticKind) -> str {
-    match k {
-        .Tap => "Tap"
-        .Light => "Light"
-        .Medium => "Medium"
-        .Heavy => "Heavy"
-        .Success => "Success"
-        .Error => "Error"
-    }
-}
-
-priv fn want_sensors_active(m: Model) -> bool {
-    match m.scene {
-        .Tilt => true
-        .Lab => m.lab.sensors_on
-        _ => false
-    }
-}
-
-priv fn load_assets_once(mut m: Model) needs { game_platform.PlatformHost } {
-    if m.lab.assets_loaded { return }
-
-    let crate_bytes: u64 = 0u64
-    let crate_w: u32 = 0u32
-    let crate_h: u32 = 0u32
-    if game_platform.load_asset_bytes("textures/crate.png") is .Some(raw) {
-        crate_bytes = raw.len()
-        if game_platform.decode_image_rgba(raw.view_of()) is .Some(img) {
-            crate_w = img.width
-            crate_h = img.height
-        }
-    }
-
-    let chime_bytes: u64 = 0u64
-    let chime_dur_ms: u32 = 0u32
-    if game_platform.load_asset_bytes("sfx/chime.wav") is .Some(wav) {
-        chime_bytes = wav.len()
-        if m.clip_bank.load_wav(wav.view_of()) is .Some(cid) {
-            m.chime_clip = .Some(cid)
-            let secs = m.clip_bank.clips[cid.to_u64()].duration_secs()
-            chime_dur_ms = (secs * 1000.0f32).round().to_u32()
-        }
-    }
-
-    let ambience_bytes: u64 = 0u64
-    let ambience_dur_ms: u32 = 0u32
-    if game_platform.load_asset_bytes("sfx/ambience.wav") is .Some(wav) {
-        ambience_bytes = wav.len()
-        if m.clip_bank.load_wav(wav.view_of()) is .Some(aid) {
-            m.ambience_clip = .Some(aid)
-            let secs = m.clip_bank.clips[aid.to_u64()].duration_secs()
-            ambience_dur_ms = (secs * 1000.0f32).round().to_u32()
-            m.mixer.music.set_track(aid, true)
-            m.mixer.music.set_volume(m.lab.music_volume)
-        }
-    }
-
-    let ofl_bytes: u64 = 0u64
-    if game_platform.load_asset_bytes("fonts/OFL.txt") is .Some(raw) {
-        ofl_bytes = raw.len()
-    }
-
-    m.lab.record_assets(
-        crate_bytes,
-        crate_w,
-        crate_h,
-        chime_bytes,
-        chime_dur_ms,
-        ambience_bytes,
-        ambience_dur_ms,
-        ofl_bytes,
-    )
-}
-
-priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
-    let store = game_platform.SaveStore.load(SAVE_SLOT)
+priv fn apply_store_to_model(mut m: Model, store: game_platform.SaveStore) {
     if store.get_u32("scene") is .Some(si) {
         m.scene = DemoScene.from_index(si.to_u64())
     }
@@ -253,6 +188,11 @@ priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
             m.ortho.best_score = ob
         }
     }
+    if store.get_i64("arena_best") is .Some(ab) {
+        if ab > 0i64 {
+            m.arena.best_score = ab
+        }
+    }
     if store.get_i64("lab_counter") is .Some(lc) {
         m.lab.lab_counter = lc
     }
@@ -261,6 +201,10 @@ priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
     }
     if store.get_bool("shadows") is .Some(sh) {
         m.shadows = sh
+    }
+    if store.get_bool("lights") is .Some(lg) {
+        m.lights_enabled = lg
+        m.lab.lights_on = lg
     }
     if store.get_bool("muted") is .Some(mu) {
         m.mixer.muted = mu
@@ -288,14 +232,16 @@ priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
     }
 }
 
-priv fn write_saved_state(m: Model) -> bool needs { game_platform.PlatformHost } {
+priv fn build_state_store(m: Model) -> game_platform.SaveStore {
     let store = game_platform.SaveStore.new()
     store.set_u32("scene", m.scene.to_index().to_u32())
     store.set_i64("tilt_best", m.tilt.flow.best_score)
     store.set_i64("ortho_best", m.ortho.best_score)
+    store.set_i64("arena_best", m.arena.best_score)
     store.set_i64("lab_counter", m.lab.lab_counter)
     store.set_bool("show_stats", m.show_stats)
     store.set_bool("shadows", m.shadows)
+    store.set_bool("lights", m.lights_enabled)
     store.set_bool("muted", m.mixer.muted)
     store.set_bool("keep_screen_on", m.lab.keep_screen_on)
     store.set_bool("back_intercept", m.lab.back_intercept)
@@ -304,6 +250,176 @@ priv fn write_saved_state(m: Model) -> bool needs { game_platform.PlatformHost }
     store.set_f32("pile_bounce", m.pile.bounce)
     store.set_u32("pile_paint", m.pile.paint.to_index().to_u32())
     store.set_bool("pile_sleeping", m.pile.sleeping)
+    store
+}
+
+pub fn Model.new_with_snapshot(safe_area: game_hud.SafeArea, snapshot: [u8]) -> Model {
+    let m = Model.new(safe_area)
+    if snapshot.len() > 0u64 {
+        let store = game_platform.SaveStore.decode_bytes(snapshot)
+        apply_store_to_model(mut m, store)
+        m.lab.snapshot_status = "Restored (${snapshot.len()} B)"
+    }
+    m
+}
+
+/// Android `blood_android_snapshot` bridge: returns required length when `out` is empty,
+/// or writes encoded snapshot bytes into `out` and returns bytes written.
+pub fn Model.write_snapshot(m: Model, mut out: [u8]) -> u64 {
+    let store = build_state_store(m)
+    if out.len() == 0u64 {
+        store.encode_bytes().len()
+    } else {
+        store.write_snapshot(mut out)
+    }
+}
+
+priv fn fire_haptic_code(code: u32, strength: f32) needs { game_platform.PlatformHost } {
+    if code == 0u32 { return }
+    match code {
+        1u32 => game_platform.haptic(.Tap, strength * 0.6f32)
+        2u32 => game_platform.haptic(.Light, strength * 0.8f32)
+        3u32 => game_platform.haptic(.Heavy, strength)
+        4u32 => game_platform.haptic(.Success, strength)
+        5u32 => game_platform.haptic(.Error, strength)
+        _ => game_platform.haptic(.Medium, strength * 0.9f32)
+    }
+}
+
+priv fn haptic_label(k: game_platform.HapticKind) -> str {
+    match k {
+        .Tap => "Tap"
+        .Light => "Light"
+        .Medium => "Medium"
+        .Heavy => "Heavy"
+        .Success => "Success"
+        .Error => "Error"
+    }
+}
+
+priv fn lifecycle_label(ev: game_platform.LifecycleEvent) -> str {
+    match ev {
+        .None => "Active"
+        .Paused => "Paused"
+        .Resumed => "Resumed"
+        .Backgrounded => "Backgrounded"
+        .Foregrounded => "Foregrounded"
+        .LowMemory => "LowMemory"
+    }
+}
+
+priv fn viewport_class_label(c: game_hud.ViewportClass) -> str {
+    match c {
+        .Compact => "Compact"
+        .Medium => "Medium"
+        .Expanded => "Expanded"
+    }
+}
+
+priv fn want_sensors_active(m: Model) -> bool {
+    match m.scene {
+        .Tilt => true
+        .Lab => m.lab.sensors_on
+        _ => false
+    }
+}
+
+priv fn refresh_crash_preview(mut m: Model) needs { game_platform.PlatformHost } {
+    match game_platform.read_crash_log() {
+        .Some(txt) => {
+            if txt.len() == 0u64 {
+                m.lab.crash_preview = "Clean (no crash log)"
+            } else if txt.len() > 44u64 {
+                m.lab.crash_preview = "Log: ${txt.len()} B recorded"
+            } else {
+                m.lab.crash_preview = txt
+            }
+        }
+        .None => {
+            m.lab.crash_preview = "Clean (no crash log)"
+        }
+    }
+}
+
+priv fn load_assets_once(mut m: Model) needs { game_platform.PlatformHost } {
+    if m.lab.assets_loaded { return }
+
+    let crate_bytes: u64 = 0u64
+    let crate_w: u32 = 0u32
+    let crate_h: u32 = 0u32
+    if game_platform.load_asset_bytes("textures/crate.png") is .Some(raw) {
+        crate_bytes = raw.len()
+        if game_platform.decode_image_rgba(raw.view_of()) is .Some(img) {
+            crate_w = img.width
+            crate_h = img.height
+        }
+    }
+
+    let sprites_bytes: u64 = 0u64
+    if game_platform.load_asset_bytes("textures/sprites.png") is .Some(raw) {
+        sprites_bytes = raw.len()
+    }
+
+    let star_bytes: u64 = 0u64
+    let star_verts: u64 = 0u64
+    if game_platform.load_asset_bytes("models/star.obj") is .Some(raw) {
+        star_bytes = raw.len()
+        if game_render.load_model_scene_meshes(raw.view_of()) is .Some(parts) {
+            if parts.len() > 0u64 {
+                star_verts = parts[0u64].0.len()
+            }
+        }
+    }
+
+    let chime_bytes: u64 = 0u64
+    let chime_dur_ms: u32 = 0u32
+    if game_platform.load_asset_bytes("sfx/chime.wav") is .Some(wav) {
+        chime_bytes = wav.len()
+        if m.clip_bank.load_audio(wav.view_of()) is .Some(cid) {
+            m.chime_clip = .Some(cid)
+            let secs = m.clip_bank.clips[cid.to_u64()].duration_secs()
+            chime_dur_ms = (secs * 1000.0f32).round().to_u32()
+        }
+    }
+
+    let ambience_bytes: u64 = 0u64
+    let ambience_dur_ms: u32 = 0u32
+    if game_platform.load_asset_bytes("sfx/ambience.wav") is .Some(wav) {
+        ambience_bytes = wav.len()
+        if m.clip_bank.load_audio(wav.view_of()) is .Some(aid) {
+            m.ambience_clip = .Some(aid)
+            let secs = m.clip_bank.clips[aid.to_u64()].duration_secs()
+            ambience_dur_ms = (secs * 1000.0f32).round().to_u32()
+            m.mixer.music.set_track(aid, true)
+            m.mixer.music.set_volume(m.lab.music_volume)
+        }
+    }
+
+    let ofl_bytes: u64 = 0u64
+    if game_platform.load_asset_bytes("fonts/OFL.txt") is .Some(raw) {
+        ofl_bytes = raw.len()
+    }
+
+    m.lab.record_assets(
+        crate_bytes,
+        crate_w,
+        crate_h,
+        chime_bytes,
+        chime_dur_ms,
+        ambience_bytes,
+        ambience_dur_ms,
+        ofl_bytes,
+    )
+    m.lab.record_v2_assets(sprites_bytes, star_bytes, star_verts)
+}
+
+priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
+    let store = game_platform.SaveStore.load(SAVE_SLOT)
+    apply_store_to_model(mut m, store)
+}
+
+priv fn write_saved_state(m: Model) -> bool needs { game_platform.PlatformHost } {
+    let store = build_state_store(m)
     store.save(SAVE_SLOT)
 }
 
@@ -313,6 +429,7 @@ pub fn init_platform(mut m: Model) needs { game_platform.PlatformHost } {
 
     load_saved_state(mut m)
     load_assets_once(mut m)
+    refresh_crash_preview(mut m)
 
     game_platform.set_back_intercept(m.lab.back_intercept)
     m.last_back_intercept = m.lab.back_intercept
@@ -355,12 +472,37 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
         init_platform(mut m)
     }
 
+    // Drain native OS lifecycle events: auto-pause + flush atomic save on pause/background.
+    for _ in 0u32..16u32 {
+        let ev = game_platform.poll_lifecycle()
+        if ev is .None { break }
+        m.lab.lifecycle_count += 1u32
+        m.lab.lifecycle_last = lifecycle_label(ev)
+        match ev {
+            .Paused | .Backgrounded => {
+                m.paused = true
+                if m.scene is .Tilt && (m.tilt.flow.current is .Playing) {
+                    m.tilt.flow.current = .Paused
+                }
+                let _ = write_saved_state(m)
+            }
+            .Resumed | .Foregrounded => {
+                refresh_crash_preview(mut m)
+            }
+            _ => {}
+        }
+    }
+
     if m.tilt.best_dirty {
         m.tilt.best_dirty = false
         m.settings_dirty = true
     }
     if m.ortho.best_dirty {
         m.ortho.best_dirty = false
+        m.settings_dirty = true
+    }
+    if m.arena.best_dirty {
+        m.arena.best_dirty = false
         m.settings_dirty = true
     }
     if m.settings_dirty {
@@ -401,6 +543,33 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
         m.last_sensors = game_platform.SensorState {}
     }
 
+    // Multi-touch polling for Arena 2D VirtualStick + ActionPad (with desktop mouse fallback).
+    if m.scene is .Arena {
+        m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+        let raw = game_platform.poll_touches()
+        let samples: Vec<game_core.TouchSample> = Vec.with_capacity(raw.len() + 1u64)
+        for i in 0u64..raw.len() {
+            let tp = raw[i]
+            if tp.active != 0u32 {
+                samples.push(game_core.TouchSample {
+                    id: tp.id,
+                    x: tp.x,
+                    y: tp.y,
+                    active: true,
+                })
+            }
+        }
+        if samples.len() == 0u64 && m.mouse_touch_down {
+            samples.push(game_core.TouchSample {
+                id: 99i32,
+                x: m.mouse_touch_x,
+                y: m.mouse_touch_y,
+                active: true,
+            })
+        }
+        m.arena.update_touches(samples.view_of())
+    }
+
     if game_platform.poll_back_pressed() {
         handle_back_action(mut m)
     }
@@ -438,7 +607,7 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) needs { game_p
                 m.lab.orbit.distance = if d < 6.0f32 { 6.0f32 } else if d > 18.0f32 { 18.0f32 } else { d }
             }
         }
-        .Tilt => {}
+        .Tilt | .Arena => {}
     }
 }
 
@@ -449,7 +618,7 @@ pub fn Model.needs_continuous_frames(m: Model) -> bool {
     if m.particles.active_count() > 0u64 { return true }
     if m.callouts.active_count() > 0u64 { return true }
     if m.shake.is_active() { return true }
-    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging { return true }
+    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging || m.arena.stick.active { return true }
     match m.updates.state {
         .Checking | .Downloading { .. } | .Installing(_) => true
         _ => false
@@ -463,6 +632,14 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
     m.last_steps = steps
     let dt = m.clock.fixed_dt
     for _ in 0u32..steps {
+        if m.sim_key_timer > 0.0f32 {
+            m.sim_key_timer = m.sim_key_timer - dt
+            if m.sim_key_timer <= 0.0f32 {
+                m.sim_key_timer = 0.0f32
+                m.sim_tilt_x = m.sim_tilt_x * 0.4f32
+                m.sim_tilt_y = m.sim_tilt_y * 0.4f32
+            }
+        }
         match m.scene {
             .Pile => {
                 m.pile.step(dt, mut m.mixer)
@@ -483,6 +660,21 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
             }
             .Ortho => {
                 m.ortho.step(dt)
+            }
+            .Arena => {
+                let kx = m.stick_x + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_x } else { 0.0f32 })
+                let ky = m.stick_y + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_y } else { 0.0f32 })
+                let h = m.arena.step(
+                    dt,
+                    kx,
+                    ky,
+                    mut m.mixer,
+                    m.chime_clip,
+                    mut m.particles,
+                    mut m.callouts,
+                    mut m.shake,
+                )
+                if h != 0u32 { m.pending_haptic = h }
             }
             .Lab => {
                 m.lab.step(dt, m.last_sensors)
@@ -522,9 +714,30 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
     let (dverts, dinds) = build_diamond_mesh()
     let _ = game_render.Scene3D.upload_mesh(MESH_DIAMOND, dverts.view_of(), dinds.view_of())
 
+    if game_platform.load_asset_bytes("models/star.obj") is .Some(obj_raw) {
+        if game_render.load_model_scene_meshes(obj_raw.view_of()) is .Some(parts) {
+            if parts.len() > 0u64 {
+                let _ = game_render.Scene3D.upload_mesh(
+                    MESH_STAR,
+                    parts[0u64].0.view_of(),
+                    parts[0u64].1.view_of(),
+                )
+            }
+        }
+    }
+
     if game_platform.load_asset_image("textures/crate.png") is .Some(img) {
         let _ = game_render.Scene3D.upload_texture(
             TEX_CRATE,
+            img.width,
+            img.height,
+            img.rgba.view_of(),
+        )
+    }
+
+    if game_platform.load_asset_image("textures/sprites.png") is .Some(img) {
+        let _ = game_render.Scene3D.upload_texture(
+            TEX_SPRITES,
             img.width,
             img.height,
             img.rgba.view_of(),
@@ -535,31 +748,56 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
 pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.PlatformHost } {
     ensure_gpu_assets(mut m)
 
+    let lights: Vec<game_render.PointLight> = []
     let (cam, vp) = match m.scene {
-        .Pile => m.pile.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
-        .Tilt => m.tilt.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
-        .Ortho => m.ortho.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
-        .Lab => m.lab.build_scene(m.vp_w, m.vp_h, m.shadows, mut m.insts)
+        .Pile => {
+            lights = m.pile.point_lights()
+            m.pile.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+        }
+        .Tilt => {
+            lights = m.tilt.point_lights()
+            m.tilt.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+        }
+        .Ortho => {
+            lights = m.ortho.point_lights()
+            m.ortho.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+        }
+        .Arena => {
+            let (ac, avp, al) = m.arena.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+            lights = move al
+            (ac, avp)
+        }
+        .Lab => {
+            lights = m.lab.point_lights()
+            m.lab.build_scene(m.vp_w, m.vp_h, m.shadows, mut m.insts)
+        }
     }
     m.last_vp = vp
 
-    // Append active particles from the shared ParticlePool across all 4 scenes.
+    // Append active particles from the shared ParticlePool across all 5 scenes.
     let p_count = m.particles.particles.len()
     for i in 0u64..p_count {
         let pt = m.particles.particles[i]
         if !pt.active { continue }
         let shrink = 1.0f32 - pt.life_t() * 0.75f32
         let r = pt.size * shrink
+        let alpha = pt.alpha()
         m.insts.push(game_render.Scene3DInstance {
             pos: [pt.position.x, pt.position.y, pt.position.z],
-            shape: game_render.SHAPE_SPHERE,
+            shape: game_render.SHAPE_SPHERE | game_render.FLAG_ALPHA_BLEND | game_render.FLAG_UNLIT,
             quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
             scale: [r, r, r],
-            color_rgba: game_core.rgba_from_rgb(pt.color_rgb),
+            color_rgba: game_render.rgba_from_rgb_alpha(pt.color_rgb, alpha),
             material: [0.2f32, 0.0f32, 0.85f32, 1.0f32],
         })
     }
 
+    if m.lights_enabled {
+        game_render.Scene3D.set_lights(lights.view_of())
+    } else {
+        let no_lights: Vec<game_render.PointLight> = []
+        game_render.Scene3D.set_lights(no_lights.view_of())
+    }
     game_render.Scene3D.set(cam, m.insts.view_of())
 }
 
@@ -573,7 +811,8 @@ pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game
         .Pile => m.pile.body_stats()
         .Tilt => (m.insts.len().to_u32(), 1u32, 0u64, 0u64, 1u32)
         .Ortho => (m.ortho.targets.len().to_u32(), m.ortho.targets.len().to_u32(), 0u64, 0u64, 1u32)
-        .Lab => (m.insts.len().to_u32(), 4u32, 0u64, 0u64, 1u32)
+        .Arena => (m.arena.world.bodies.len().to_u32(), m.arena.world.bodies.len().to_u32(), 0u64, 0u64, 1u32)
+        .Lab => (m.insts.len().to_u32(), 5u32, 0u64, 0u64, 1u32)
     }
     let ui_ms = if tel.is_shared_route != 0u32 { tel.ui_ms } else { ui_ms_override }
     m.stats.record(game_core.StatsSample {
@@ -647,6 +886,14 @@ pub fn prepare_headless_scene(mut m: Model, scene: DemoScene) {
                 mut m.shake,
             )
         }
+        .Arena => {
+            m.arena.reset()
+            m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+            m.stick_x = 0.55f32
+            m.stick_y = -0.35f32
+            let _ = m.arena.trigger_dash(mut m.mixer, mut m.particles, mut m.shake)
+            let _ = m.arena.trigger_fire(mut m.mixer, m.chime_clip, mut m.particles, mut m.shake)
+        }
         .Lab => {
             m.lab.tab = .Feel
             m.lab.trigger_pulse()
@@ -661,13 +908,47 @@ priv fn switch_scene(mut m: Model, next: DemoScene) {
     m.menu_open = false
     m.modal_preview = .None
     m.lab_dragging = false
+    m.mouse_touch_down = false
     m.pile.ptr_up()
     m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
+    m.arena.stick.reset()
     m.particles.clear()
     m.callouts.clear()
     m.shake.reset()
     m.stats.restart()
     m.settings_dirty = true
+}
+
+priv fn run_qoa_roundtrip_demo(mut m: Model) {
+    // Synthesize a 0.25s 48kHz harmonic arpeggio, encode to QOA (5:1), decode back, and play it.
+    let n: u64 = 12000u64
+    let pcm: Vec<f32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let t = i.to_f32() / 48000.0f32
+        let env = (1.0f32 - t * 4.0f32)
+        let e2 = if env > 0.0f32 { env * env } else { 0.0f32 }
+        let s = (pi2 * 523.25f32 * t).sin() * 0.45f32
+              + (pi2 * 659.25f32 * t).sin() * 0.30f32
+              + (pi2 * 783.99f32 * t).sin() * 0.25f32
+        pcm.push(s * e2 * 0.7f32)
+    }
+    let raw_bytes = n * 2u64
+    let qoa = game_audio.encode_qoa_mono(pcm.view_of(), 48000u32)
+    let qoa_bytes = qoa.len()
+    match m.clip_bank.load_audio(qoa.view_of()) {
+        .Some(cid) => {
+            m.qoa_clip = .Some(cid)
+            m.mixer.trigger_clip(cid, 0.85f32, 1.0f32, 0.0f32)
+            let ratio10 = if qoa_bytes > 0u64 { ((raw_bytes * 10u64) / qoa_bytes).to_u32() } else { 0u32 }
+            m.lab.qoa_status = "QOA ${ratio10 / 10u32}.${ratio10 % 10u32}:1 (${raw_bytes}B -> ${qoa_bytes}B)"
+            m.lab.last_audio = m.lab.qoa_status.clone()
+            m.lab.trigger_pulse()
+        }
+        .None => {
+            m.lab.qoa_status = "QOA decode failed"
+        }
+    }
 }
 
 pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {
@@ -711,6 +992,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 .Ortho => {
                     m.ortho.reset()
                 }
+                .Arena => {
+                    m.arena.reset()
+                    m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+                }
                 .Lab => {
                     m.lab.orbit = game_core.Orbit {
                         yaw: 0.36f32,
@@ -741,6 +1026,11 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         // Shared settings & updater
         .ToggleShadows => {
             m.shadows = !m.shadows
+            m.settings_dirty = true
+        }
+        .ToggleLights => {
+            m.lights_enabled = !m.lights_enabled
+            m.lab.lights_on = m.lights_enabled
             m.settings_dirty = true
         }
         .ToggleSound => {
@@ -856,6 +1146,24 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
         }
 
+        // Desktop simulated tilt & Arena keyboard controls
+        .SimTiltNudge { dx, dy } => {
+            m.sim_tilt_x = clamp_unit_f32(m.sim_tilt_x * 0.5f32 + dx * 2.0f32)
+            m.sim_tilt_y = clamp_unit_f32(m.sim_tilt_y * 0.5f32 + dy * 2.0f32)
+            m.sim_key_timer = 0.25f32
+            game_platform.set_sim_tilt(m.sim_tilt_x, m.sim_tilt_y)
+        }
+        .ArenaKeyFire => {
+            if m.scene is .Arena {
+                let _ = m.arena.trigger_fire(mut m.mixer, m.chime_clip, mut m.particles, mut m.shake)
+            }
+        }
+        .ArenaKeyDash => {
+            if m.scene is .Arena {
+                let _ = m.arena.trigger_dash(mut m.mixer, mut m.particles, mut m.shake)
+            }
+        }
+
         // Kit Lab controls
         .LabSelectTab(tab) => {
             m.lab.tab = tab
@@ -914,6 +1222,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             } else {
                 m.lab.last_audio = "chime.wav missing"
             }
+        }
+        .LabTestQoa => {
+            run_qoa_roundtrip_demo(mut m)
+            game_platform.haptic(.Light, m.lab.haptic_strength * 0.65f32)
         }
         .LabSetChimePitch(p) => {
             m.lab.set_chime_pitch(p)
@@ -974,6 +1286,15 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             m.lab.save_status = "Slot deleted"
             game_platform.haptic(.Medium, m.lab.haptic_strength * 0.7f32)
         }
+        .LabTestSnapshot => {
+            let store = build_state_store(m)
+            let bytes = store.encode_bytes()
+            let decoded = game_platform.SaveStore.decode_bytes(bytes.view_of())
+            let got = decoded.get_i64("lab_counter") ?? -1i64
+            m.lab.save_status = "Snap OK (${bytes.len()}B, c=${got})"
+            m.lab.snapshot_status = m.lab.save_status.clone()
+            game_platform.haptic(.Success, m.lab.haptic_strength * 0.65f32)
+        }
         .LabToggleKeepScreenOn => {
             m.lab.keep_screen_on = !m.lab.keep_screen_on
             m.settings_dirty = true
@@ -986,6 +1307,20 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .LabOpenModal(mp) => {
             m.modal_preview = mp
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .LabWriteCrashTest => {
+            let ok = game_platform.write_crash_log("diag: test report (counter=${m.lab.lab_counter})\n")
+            if ok {
+                refresh_crash_preview(mut m)
+            } else {
+                m.lab.crash_preview = "Write failed"
+            }
+            game_platform.haptic(.Light, m.lab.haptic_strength * 0.6f32)
+        }
+        .LabClearCrashLog => {
+            let _ = game_platform.clear_crash_log()
+            refresh_crash_preview(mut m)
             game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
         }
         .CloseModal => {
@@ -1035,6 +1370,11 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         game_platform.haptic(.Medium, m.lab.haptic_strength * 0.90f32)
                     }
                 }
+                .Arena => {
+                    m.mouse_touch_down = true
+                    m.mouse_touch_x = x
+                    m.mouse_touch_y = y
+                }
                 .Lab => {
                     m.lab_dragging = true
                     m.lab_last_x = x
@@ -1052,6 +1392,12 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         m.tilt.set_drag(true, x, y, m.vp_w, m.vp_h)
                     }
                 }
+                .Arena => {
+                    if m.mouse_touch_down {
+                        m.mouse_touch_x = x
+                        m.mouse_touch_y = y
+                    }
+                }
                 .Lab => {
                     if m.lab_dragging {
                         let dx = x - m.lab_last_x
@@ -1067,6 +1413,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .PtrUp => {
             m.pile.ptr_up()
             m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
+            m.mouse_touch_down = false
             m.lab_dragging = false
         }
         .ZoomDelta(factor) => {
@@ -1077,7 +1424,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     let d = m.lab.orbit.distance / factor
                     m.lab.orbit.distance = if d < 6.0f32 { 6.0f32 } else if d > 18.0f32 { 18.0f32 } else { d }
                 }
-                .Tilt => {}
+                .Tilt | .Arena => {}
             }
         }
     }
@@ -1117,16 +1464,16 @@ priv fn hug_btn<Msg>(
 }
 
 priv fn scene_switcher(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
-    let labels: [str; 4] = ["Pile 3D", "Tilt Roll", "2D Ortho", "Kit Lab"]
     let active_idx = m.scene.to_index()
     v.row("scene_bar", ui.Box { w: .Fill, gap: 2.0f32, align: .Center, style: st.seg_track }) { mut v =>
-        for i in 0u64..4u64 {
+        for i in 0u64..5u64 {
+            let sc = DemoScene.from_index(i)
             let active = i == active_idx
             let cell_st = if active { st.seg_on } else { st.seg_off }
             let txt_st = if active { st.seg_txt_on } else { st.seg_txt_off }
             v.row("sc_${i}", ui.Box { w: .Fill, align: .Center, justify: .Center, style: cell_st }) { mut v =>
-                v.on_click(Msg.SwitchScene(DemoScene.from_index(i)))
-                v.text("t", labels[i], txt_st)
+                v.on_click(Msg.SwitchScene(sc))
+                v.text("t", sc.tab_label(), txt_st)
             }
         }
     }
@@ -1140,6 +1487,7 @@ priv fn scene_subtitle(m: Model) -> str {
         .Pile => "${m.pile.recs.len()} bodies · ${fps_s}"
         .Tilt => "Score ${m.tilt.score} · Best ${m.tilt.flow.best_score}"
         .Ortho => m.ortho.subtitle()
+        .Arena => m.arena.subtitle()
         .Lab => "${m.lab.tab.title()} · ${fps_s}"
     }
 }
@@ -1148,7 +1496,7 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     v.col("tweaks", ui.Box { w: .Fill, gap: 9.0f32, style: st.panel }) { mut v =>
         if m.scene is .Pile {
             game_hud.slider_row(mut v, st, "row_bodies", "Bodies: ${m.pile.target_bodies}",
-                m.pile.target_bodies.to_f32(), 20.0f32, 200.0f32, 10.0f32) { val => Msg.PileSetBodies(val) }
+                m.pile.target_bodies.to_f32(), 20.0f32, 400.0f32, 10.0f32) { val => Msg.PileSetBodies(val) }
             let g10 = (m.pile.gravity * 10.0f32).round().to_u32()
             game_hud.slider_row(mut v, st, "row_grav", "Gravity: ${g10 / 10u32}.${g10 % 10u32}",
                 m.pile.gravity, 0.0f32, 25.0f32, 0.5f32) { val => Msg.PileSetGravity(val) }
@@ -1168,6 +1516,7 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             game_hud.toggle_row(mut v, st, "row_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
             game_hud.toggle_row(mut v, st, "row_back", "Back intercept", m.lab.back_intercept, .LabToggleBackIntercept)
         }
+        game_hud.toggle_row(mut v, st, "row_lights", "Point lights", m.lights_enabled, .ToggleLights)
         game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
         game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
         game_hud.update_about_row(mut v, st, m.app_version, m.updates, .UpdateCheck)
@@ -1232,11 +1581,12 @@ priv fn paint_axis_meter<Msg>(
 }
 
 priv fn draw_sensor_instrument(m: Model, mut v: ui.View<Msg>) {
-    let raw_bars_w = m.vp_w - m.safe_area.left - m.safe_area.right - 110.0f32
+    let panel_inner = game_hud.hud_inner_width(m.vp_w, m.safe_area, 10.0f32)
+    let raw_bars_w = panel_inner - 90.0f32
     let bars_w = if raw_bars_w < 160.0f32 {
         160.0f32
-    } else if raw_bars_w > 960.0f32 {
-        960.0f32
+    } else if raw_bars_w > 560.0f32 {
+        560.0f32
     } else {
         raw_bars_w
     }
@@ -1269,7 +1619,6 @@ priv fn draw_sensor_instrument(m: Model, mut v: ui.View<Msg>) {
     })
 
     v.row("sensor_viz", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
-        // Left: 2D spirit-level tilt bullseye (82 x 82 pt)
         v.col("tilt_scope", ui.Box { w: .Fixed { pt: 82.0f32 }, h: .Fixed { pt: 82.0f32 }, style: well_st }) { mut v =>
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect { x: 14.0f32, y: 14.0f32, w: 54.0f32, h: 54.0f32 },
@@ -1336,7 +1685,6 @@ priv fn draw_sensor_instrument(m: Model, mut v: ui.View<Msg>) {
             }
         }
 
-        // Right: Bi-directional Accel (X/Y/Z) & Gyro (X/Y/Z) axis bars (flush .Fill container)
         v.col("axis_meters", ui.Box { w: .Fill, h: .Fixed { pt: 82.0f32 }, style: well_st }) { mut v =>
             let s = m.lab.sensors
             paint_axis_meter(mut v, 7.0f32, "ACC X", s.accel_x, 12.0f32, 0x5fd4f0u32, sens_on, bars_w, axis_font)
@@ -1395,17 +1743,18 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                 draw_sensor_instrument(m, mut v)
             }
             .Audio => {
-                v.row("sfx_row", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                v.row("sfx_row", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
                     compact_btn(mut v, st, "a_thud", "Thud", false, .LabPlayThud)
                     compact_btn(mut v, st, "a_pop", "Pop", false, .LabPlayPop)
                     compact_btn(mut v, st, "a_blast", "Blast", false, .LabPlayBlast)
-                    compact_btn(mut v, st, "a_chime", "Chime", true, .LabPlayChime)
+                    compact_btn(mut v, st, "a_chime", "Chime", false, .LabPlayChime)
+                    compact_btn(mut v, st, "a_qoa", "QOA", false, .LabTestQoa)
                 }
                 game_hud.slider_row(mut v, st, "sl_pitch", "Pitch: ${game_core.fmt_2(m.lab.chime_pitch)}x",
                     m.lab.chime_pitch, 0.6f32, 1.6f32, 0.05f32) { val => Msg.LabSetChimePitch(val) }
                 v.row("mus_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
                     v.col("m_lbl", ui.Box { w: .Fill }) { mut v =>
-                        v.text("t", "Ambience WAV", st.label)
+                        v.text("t", "Ambience (IMA-ADPCM)", st.label)
                     }
                     hug_btn(mut v, st, "m_play", if m.lab.music_playing { "Pause" } else { "Play" }, m.lab.music_playing, .LabMusicToggle)
                     hug_btn(mut v, st, "m_stop", "Stop", false, .LabMusicStop)
@@ -1422,17 +1771,19 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                     }
                     v.text("st", m.lab.save_status, st.sub)
                 }
-                v.row("sav_btns", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                v.row("sav_btns", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
                     compact_btn(mut v, st, "s_inc", "+1", true, .LabCounterInc)
                     compact_btn(mut v, st, "s_save", "Save", false, .LabSaveWrite)
                     compact_btn(mut v, st, "s_load", "Reload", false, .LabSaveReload)
+                    compact_btn(mut v, st, "s_snap", "Snap", false, .LabTestSnapshot)
                     compact_btn(mut v, st, "s_del", "Delete", false, .LabSaveDelete)
                 }
                 v.col("asset_box", ui.Box { w: .Fill, gap: 1.0f32 }) { mut v =>
                     v.text("a1", m.lab.crate_asset_line(), mono_st)
-                    v.text("a2", m.lab.chime_asset_line(), mono_st)
-                    v.text("a3", m.lab.ambience_asset_line(), mono_st)
-                    v.text("a4", m.lab.ofl_asset_line(), mono_st)
+                    v.text("a2", m.lab.sprites_asset_line(), mono_st)
+                    v.text("a3", m.lab.star_asset_line(), mono_st)
+                    v.text("a4", m.lab.chime_asset_line(), mono_st)
+                    v.text("a5", m.lab.ambience_asset_line(), mono_st)
                 }
             }
             .System => {
@@ -1442,6 +1793,15 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                     compact_btn(mut v, st, "m_title", "Title UI", false, .LabOpenModal(.Title))
                     compact_btn(mut v, st, "m_pause", "Pause UI", false, .LabOpenModal(.Pause))
                     compact_btn(mut v, st, "m_over", "Game Over UI", false, .LabOpenModal(.GameOver))
+                }
+                v.row("sys_crash", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+                    v.col("cr_lbl", ui.Box { w: .Fill, gap: 1.0f32 }) { mut v =>
+                        let vp_cls = viewport_class_label(game_hud.viewport_class(m.vp_w))
+                        v.text("lc", "${vp_cls} (${m.vp_w.round().to_u32()}dp) · ${m.lab.lifecycle_last} (${m.lab.lifecycle_count})", mono_st)
+                        v.text("cr", m.lab.crash_preview, mono_st)
+                    }
+                    hug_btn(mut v, st, "cr_test", "Log", false, .LabWriteCrashTest)
+                    hug_btn(mut v, st, "cr_clr", "Clear", false, .LabClearCrashLog)
                 }
                 game_hud.update_about_row(mut v, st, m.app_version, m.updates, .UpdateCheck)
             }
@@ -1472,11 +1832,14 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             v.row("ortho_dock", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, style: st.panel }) { mut v =>
                 v.col("ortho_info", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
                     v.text("o_main", "Combo x${m.ortho.combo} · Hits ${m.ortho.hits}", st.label)
-                    v.text("o_hint", "Tap crates +25 · diamonds +60", st.sub)
+                    v.text("o_hint", "Tap crates +25 · diamonds +60 · sprites +80", st.sub)
                 }
                 let zpct = (m.ortho.cam.zoom * 100.0f32).round().to_u32()
                 hug_btn(mut v, st, "o_zoom", "Zoom ${zpct}%", false, .OrthoResetZoom)
             }
+        }
+        .Arena => {
+            // Arena 2D leaves the bottom area clear for the multi-touch VirtualStick and ActionPad!
         }
         .Lab => {
             draw_lab_dock(m, mut v, st)
@@ -1488,6 +1851,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let st = game_hud.styles(mut v)
     let title = m.scene.title()
     let subtitle = scene_subtitle(m)
+    let is_wide = !(game_hud.viewport_class(m.vp_w) is .Compact)
+    let max_panel_w = game_hud.hud_panel_max_width(m.vp_w, m.safe_area)
 
     v.stack("showcase_root_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // World-space floating callouts projected through the active scene's view-projection matrix.
@@ -1508,26 +1873,46 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             game_hud.world_callouts(mut v, projected.view_of())
         }
 
-        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: m.safe_area.to_insets() }) { mut v =>
-            game_hud.top_bar_with_stats(
-                mut v, st, title, subtitle, m.paused, m.show_stats, m.menu_open,
-                .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
-            )
+        // Multi-touch twin-stick + action pad overlay for Arena 2D (full viewport coordinates).
+        if m.scene is .Arena && (m.modal_preview is .None) {
+            let labels: [str; 2] = ["FIRE", "DASH"]
+            let colors: [u32; 2] = [0xff7a6bu32, 0x5fd4f0u32]
+            game_hud.virtual_controls(mut v, m.arena.stick, m.arena.pad, labels, colors)
+        }
 
-            scene_switcher(m, mut v, st)
-
-            if m.menu_open {
-                draw_tweaks_menu(m, mut v, st)
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, align: .Center, pad: m.safe_area.to_insets() }) { mut v =>
+            let top_box = if is_wide {
+                ui.Box { w: .Fixed { pt: max_panel_w }, gap: 8.0f32 }
+            } else {
+                ui.Box { w: .Fill, gap: 8.0f32 }
             }
+            let bot_box = if is_wide {
+                ui.Box { w: .Fixed { pt: max_panel_w }, gap: 8.0f32 }
+            } else {
+                ui.Box { w: .Fill, gap: 8.0f32 }
+            }
+            v.col("top_chrome", top_box) { mut v =>
+                game_hud.top_bar_with_stats(
+                    mut v, st, title, subtitle, m.paused, m.show_stats, m.menu_open,
+                    .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
+                )
 
-            if m.show_stats {
-                let eng = match m.scene {
-                    .Pile => "fletch_physics3d 0.1"
-                    .Tilt => "FollowCamera + Sensors"
-                    .Ortho => "OrthoCamera2D"
-                    .Lab => "Kit Hardware Lab"
+                scene_switcher(m, mut v, st)
+
+                if m.menu_open {
+                    draw_tweaks_menu(m, mut v, st)
                 }
-                game_hud.nerd_stats(mut v, m.stats, m.chip, eng, m.menu_open)
+
+                if m.show_stats {
+                    let eng = match m.scene {
+                        .Pile => "fletch_physics3d 0.1"
+                        .Tilt => "FollowCamera + Sensors"
+                        .Ortho => "OrthoCamera2D + Sprites"
+                        .Arena => "World2D + TileMap"
+                        .Lab => "Kit Hardware Lab"
+                    }
+                    game_hud.nerd_stats(mut v, m.stats, m.chip, eng, m.menu_open)
+                }
             }
 
             v.spacer("viewport", .Fill, .Fill)
@@ -1548,9 +1933,10 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 }
             }
 
-            game_hud.update_card(mut v, st, m.updates, .UpdateInstall, .UpdateDismiss)
-
-            draw_bottom_dock(m, mut v, st)
+            v.col("bot_chrome", bot_box) { mut v =>
+                game_hud.update_card(mut v, st, m.updates, .UpdateInstall, .UpdateDismiss)
+                draw_bottom_dock(m, mut v, st)
+            }
         }
 
         // Full-screen edge-to-edge modal overlays (ScreenFlow or Kit Lab previews).

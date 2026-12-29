@@ -1,13 +1,14 @@
 namespace showcase
 
 pub const PILE_FLOOR_HALF: f32 = 18.0f32
-pub const PILE_MAX_BODIES: u64 = 320u64
+pub const PILE_MAX_BODIES: u64 = 520u64
 
 @derive(Copy)
 pub struct PileBodyRec {
     pub id: fletch_physics3d.Body3DId
     pub shape: u32
     pub textured: bool
+    pub translucent: bool = false
     pub scale: math.Vec3
     pub color_slot: u32
 }
@@ -40,6 +41,10 @@ pub struct PileDemo {
     pub grab_id: fletch_physics3d.Body3DId = fletch_physics3d.Body3DId { id: 0u32, gen: 0u32 }
     pub grab_dist: f32 = 10.0f32
     pub prev_buttons: u32 = 0u32
+
+    pub blast_light_pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 1.5f32, z: 0.0f32 }
+    pub blast_light_t: f32 = 0.0f32
+    pub light_time: f32 = 0.0f32
 }
 
 pub fn PileDemo.new() -> PileDemo {
@@ -77,10 +82,12 @@ priv fn pile_spawn_body(
         def.restitution = bounce
         def.friction = 0.6f32
         let id = world.spawn(def)
+        let glass = ((k / 5u32) % 6u32) == 0u32
         return PileBodyRec {
             id,
             shape: game_render.SHAPE_SPHERE,
             textured: false,
+            translucent: glass,
             scale: math.Vec3.new(size, size, size),
             color_slot: k,
         }
@@ -163,6 +170,7 @@ pub fn PileDemo.reset(mut p: PileDemo) {
     p.hold = .None
     p.prev_contacts = 0u64
     p.thud_cooldown = 0.0f32
+    p.blast_light_t = 0.0f32
     p.world.clear()
     p.recs.clear()
     p.world.set_gravity(math.Vec3.new(0.0f32, -p.gravity, 0.0f32))
@@ -203,7 +211,7 @@ pub fn PileDemo.reset(mut p: PileDemo) {
 
 pub fn PileDemo.set_bodies(mut p: PileDemo, val: f32) -> bool {
     let next = val.round().to_u32()
-    let clamped = if next < 20u32 { 20u32 } else if next > 200u32 { 200u32 } else { next }
+    let clamped = if next < 20u32 { 20u32 } else if next > 400u32 { 400u32 } else { next }
     if clamped == p.target_bodies { return false }
     p.target_bodies = clamped
     p.reset()
@@ -315,6 +323,8 @@ pub fn PileDemo.blast_world(
     mut shake: game_core.ScreenShake,
 ) {
     let radius = 9.0f32
+    p.blast_light_pos = center.add(math.Vec3.new(0.0f32, 0.75f32, 0.0f32))
+    p.blast_light_t = 1.0f32
     mixer.trigger_blast(0.95f32)
     particles.emit_burst(center, 28u32, 9.5f32, 0xffa94du32, 0.16f32, 0.65f32, mut p.dice)
     shake.add_trauma(0.65f32)
@@ -509,6 +519,11 @@ pub fn PileDemo.apply_host_input(
 
 pub fn PileDemo.step(mut p: PileDemo, dt: f32, mut mixer: game_audio.SfxMixer) {
     if dt <= 0.0f32 { return }
+    p.light_time = p.light_time + dt
+    if p.blast_light_t > 0.0f32 {
+        let next_t = p.blast_light_t - dt * 1.15f32
+        p.blast_light_t = if next_t < 0.0f32 { 0.0f32 } else { next_t }
+    }
     if p.hold is .Body && p.world.is_alive(p.grab_id) {
         let ray = game_core.screen_ray(p.orbit, p.zoom, p.last_vp_w, p.last_vp_h, p.last_x, p.last_y)
         let target = ray.origin.add(ray.dir.scale(p.grab_dist))
@@ -552,7 +567,9 @@ pub fn PileDemo.build_scene(
         material: [0.85f32, 0.0f32, 0.0f32, 1.0f32],
     })
 
+    // Opaque pass first so translucent glass spheres blend cleanly over solid bodies.
     for rec in p.recs {
+        if rec.translucent { continue }
         if p.world.position(rec.id) is .Some(pos) {
             if p.world.rotation(rec.id) is .Some(rot) {
                 let rgb = match p.paint {
@@ -603,6 +620,36 @@ pub fn PileDemo.build_scene(
         }
     }
 
+    // Translucent glass spheres (every 6th sphere) blended over opaque geometry.
+    for rec in p.recs {
+        if !rec.translucent { continue }
+        if p.world.position(rec.id) is .Some(pos) {
+            if p.world.rotation(rec.id) is .Some(rot) {
+                let rgb = match p.paint {
+                    .Palette => game_core.palette_rgb(rec.color_slot)
+                    .Speed => {
+                        let spd = match p.world.velocity(rec.id) {
+                            .Some(v) => v.length()
+                            .None => 0.0f32
+                        }
+                        game_core.heat_rgb(spd)
+                    }
+                    .Sleep => {
+                        if p.world.is_body_sleeping(rec.id) { 0x5b6475u32 } else { 0xffb454u32 }
+                    }
+                }
+                insts.push(game_render.Scene3DInstance {
+                    pos: [pos.x, pos.y, pos.z],
+                    shape: game_render.SHAPE_SPHERE | game_render.FLAG_ALPHA_BLEND,
+                    quat: [rot.x, rot.y, rot.z, rot.w],
+                    scale: [rec.scale.x, rec.scale.y, rec.scale.z],
+                    color_rgba: game_render.rgba_from_rgb_alpha(rgb, 0.54f32),
+                    material: [0.10f32, 0.25f32, 0.14f32, 1.0f32],
+                })
+            }
+        }
+    }
+
     let shifted = p.orbit
     if shake.is_active() {
         shifted.focus = shifted.focus.add(shake.offset)
@@ -610,6 +657,55 @@ pub fn PileDemo.build_scene(
     let (vp, eye) = game_core.build_view_proj(shifted, p.zoom, vp_w, vp_h, 0.2f32, 160.0f32)
     let cam = make_camera(vp, eye, shadows, [0.00518f32, 0.00749f32, 0.01161f32, 1.0f32])
     (cam, vp)
+}
+
+/// Returns dynamic point lights for Pile 3D: a fading warm amber blast glow plus either
+/// a cool cyan grab spotlight or a gentle orbiting cyan accent light.
+pub fn PileDemo.point_lights(p: PileDemo) -> Vec<game_render.PointLight> {
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(2u64)
+    if p.blast_light_t > 0.01f32 {
+        lights.push(game_render.PointLight.new(
+            p.blast_light_pos.x,
+            p.blast_light_pos.y,
+            p.blast_light_pos.z,
+            10.5f32,
+            1.0f32,
+            0.58f32,
+            0.22f32,
+            7.8f32 * p.blast_light_t,
+        ))
+    }
+    let added_grab = false
+    if p.hold is .Body && p.world.is_alive(p.grab_id) {
+        if p.world.position(p.grab_id) is .Some(gpos) {
+            lights.push(game_render.PointLight.new(
+                gpos.x,
+                gpos.y + 0.95f32,
+                gpos.z,
+                7.8f32,
+                0.34f32,
+                0.86f32,
+                1.0f32,
+                5.0f32,
+            ))
+            added_grab = true
+        }
+    }
+    if !added_grab {
+        let a = p.light_time * 0.72f32
+        let (sa, ca) = a.sin_cos()
+        lights.push(game_render.PointLight.new(
+            ca * 4.2f32,
+            3.1f32 + (p.light_time * 1.1f32).sin() * 0.55f32,
+            sa * 4.2f32,
+            9.2f32,
+            0.36f32,
+            0.84f32,
+            1.0f32,
+            3.0f32,
+        ))
+    }
+    lights
 }
 
 /// Returns `(bodies, awake, contacts, joints, islands)`.

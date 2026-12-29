@@ -7,6 +7,7 @@ const ORTHO_TWO_PI: f32 = 6.283185307179586f32
 pub enum OrthoTargetKind {
     Crate,
     Diamond,
+    Sprite,
 }
 
 @derive(Copy)
@@ -60,6 +61,19 @@ pub struct OrthoDemo {
     pub arena_min_y: f32 = -4.55f32
     pub arena_max_y: f32 = 4.15f32
     pub spawn_seq: u32 = 0u32
+    pub atlas: game_render.SpriteAtlas = game_render.SpriteAtlas { tex_slot: TEX_SPRITES, cols: 2u32, rows: 2u32 }
+    pub anim: game_render.SpriteAnim = game_render.SpriteAnim {
+        start_frame: 0u32,
+        frame_count: 4u32,
+        fps: 7.0f32,
+        looping: true,
+        elapsed: 0.0f32,
+        finished: false,
+    }
+    pub last_blast_x: f32 = 0.0f32
+    pub last_blast_y: f32 = 0.0f32
+    pub last_blast_t: f32 = 0.0f32
+    pub last_blast_rgb: u32 = 0x5fd4f0u32
 }
 
 priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
@@ -104,8 +118,11 @@ priv fn make_target(
     o.spawn_seq += 1u32
 
     let is_diamond = kind is .Diamond
+    let is_sprite = kind is .Sprite
     let radius = if is_diamond {
         0.48f32 + o.dice.unit() * 0.10f32
+    } else if is_sprite {
+        0.56f32 + o.dice.unit() * 0.10f32
     } else {
         0.54f32 + o.dice.unit() * 0.14f32
     }
@@ -134,6 +151,8 @@ priv fn make_target(
     let angle = o.dice.unit() * ORTHO_TWO_PI
     let base_speed = if is_diamond {
         2.35f32 + o.dice.unit() * 1.15f32
+    } else if is_sprite {
+        1.85f32 + o.dice.unit() * 1.05f32
     } else {
         1.15f32 + o.dice.unit() * 0.95f32
     }
@@ -141,6 +160,8 @@ priv fn make_target(
     let spin_dir = if (seq & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
     let spin_speed = if is_diamond {
         spin_dir * (2.2f32 + o.dice.unit() * 1.1f32)
+    } else if is_sprite {
+        spin_dir * (1.2f32 + o.dice.unit() * 0.8f32)
     } else {
         spin_dir * (0.7f32 + o.dice.unit() * 0.9f32)
     }
@@ -155,7 +176,7 @@ priv fn make_target(
         spin_speed,
         tilt_phase: o.dice.unit() * ORTHO_TWO_PI,
         kind,
-        color_rgb: if is_diamond { diamond_rgb(seq) } else { crate_tint_rgb(seq) },
+        color_rgb: if is_diamond { diamond_rgb(seq) } else if is_sprite { 0xffffffu32 } else { crate_tint_rgb(seq) },
         pulse: 0.0f32,
         active: true,
     }
@@ -169,6 +190,8 @@ pub fn OrthoDemo.new(best_score: i64) -> OrthoDemo {
         targets: move targets,
         ripples: move ripples,
         best_score: clamped_best,
+        atlas: game_render.SpriteAtlas.new(TEX_SPRITES, 2u32, 2u32),
+        anim: game_render.SpriteAnim.new(0u32, 4u32, 7.0f32, true),
     }
     demo.reset()
     demo
@@ -186,9 +209,15 @@ pub fn OrthoDemo.reset(mut o: OrthoDemo) {
     o.misses = 0u32
     o.time = 0.0f32
     o.spawn_seq = 0u32
+    o.anim.reset()
+    o.last_blast_t = 0.0f32
 
     for i in 0u32..ORTHO_TARGET_COUNT {
-        let kind: OrthoTargetKind = if i % 3u32 == 2u32 { .Diamond } else { .Crate }
+        let kind: OrthoTargetKind = match i % 3u32 {
+            1u32 => .Diamond
+            2u32 => .Sprite
+            _ => .Crate
+        }
         let t = make_target(mut o, kind, 0.0f32, 0.0f32, false)
         // Initial wave appears already settled at full scale.
         t.pulse = 1.0f32
@@ -235,7 +264,11 @@ pub fn OrthoDemo.tap(
         let dx = world_pt.x - t.x
         let dy = world_pt.y - t.y
         let d2 = dx * dx + dy * dy
-        let hit_scale = if t.kind is .Diamond { 1.48f32 } else { 1.35f32 }
+        let hit_scale = match t.kind {
+            .Diamond => 1.48f32
+            .Sprite => 1.45f32
+            .Crate => 1.35f32
+        }
         let hit_r = t.radius * hit_scale
         if d2 <= hit_r * hit_r && d2 < best_dist_sq {
             best_dist_sq = d2
@@ -247,6 +280,8 @@ pub fn OrthoDemo.tap(
     if found {
         let hit = o.targets[best_idx]
         let is_diamond = hit.kind is .Diamond
+        let is_sprite = hit.kind is .Sprite
+        let is_bonus = is_diamond || is_sprite
 
         o.hits += 1u32
         o.combo += 1u32
@@ -256,7 +291,11 @@ pub fn OrthoDemo.tap(
         }
 
         let mult = if o.combo > 8u32 { 8u32 } else { o.combo }
-        let base_pts: i64 = if is_diamond { 60i64 } else { 25i64 }
+        let base_pts: i64 = match hit.kind {
+            .Sprite => 80i64
+            .Diamond => 60i64
+            .Crate => 25i64
+        }
         let pts = base_pts * mult.to_i64()
         o.score = o.score + pts
         if o.score > o.best_score {
@@ -265,14 +304,27 @@ pub fn OrthoDemo.tap(
         }
 
         let origin = math.Vec3.new(hit.x, hit.y, 0.25f32)
-        let primary_rgb = if is_diamond { hit.color_rgb } else { 0xffa94du32 }
+        let primary_rgb = if is_sprite {
+            0x5fd4f0u32
+        } else if is_diamond {
+            hit.color_rgb
+        } else {
+            0xffa94du32
+        }
+        o.last_blast_x = hit.x
+        o.last_blast_y = hit.y
+        o.last_blast_t = 1.0f32
+        o.last_blast_rgb = primary_rgb
+
         let accent_rgb = burst_accent_rgb(o.hits)
-        let burst_n: u32 = if is_diamond { 18u32 } else { 12u32 }
-        let accent_n: u32 = if is_diamond { 12u32 } else { 8u32 }
-        particles.emit_burst(origin, burst_n, if is_diamond { 6.8f32 } else { 5.2f32 }, primary_rgb, 0.16f32, 0.58f32, mut o.dice)
+        let burst_n: u32 = if is_bonus { 18u32 } else { 12u32 }
+        let accent_n: u32 = if is_bonus { 12u32 } else { 8u32 }
+        particles.emit_burst(origin, burst_n, if is_bonus { 6.8f32 } else { 5.2f32 }, primary_rgb, 0.16f32, 0.58f32, mut o.dice)
         particles.emit_burst(origin, accent_n, 4.4f32, accent_rgb, 0.12f32, 0.46f32, mut o.dice)
 
-        let trauma = if is_diamond {
+        let trauma = if is_sprite {
+            0.55f32
+        } else if is_diamond {
             0.52f32
         } else if o.combo >= 3u32 {
             0.38f32
@@ -281,7 +333,13 @@ pub fn OrthoDemo.tap(
         }
         shake.add_trauma(trauma)
 
-        let pts_rgb = if is_diamond { 0xffc857u32 } else { 0x4fd1a5u32 }
+        let pts_rgb = if is_sprite {
+            0x5fd4f0u32
+        } else if is_diamond {
+            0xffc857u32
+        } else {
+            0x4fd1a5u32
+        }
         callouts.spawn(
             math.Vec3.new(hit.x, hit.y + 0.35f32, 0.4f32),
             "+${pts}",
@@ -308,20 +366,20 @@ pub fn OrthoDemo.tap(
         let pitch_step = if o.combo > 9u32 { 9u32 } else { o.combo }
         let pitch = 0.90f32 + pitch_step.to_f32() * 0.08f32
         if chime is .Some(cid) {
-            mixer.trigger_clip(cid, if is_diamond { 0.85f32 } else { 0.65f32 }, pitch, pan)
+            mixer.trigger_clip(cid, if is_bonus { 0.85f32 } else { 0.65f32 }, pitch, pan)
             mixer.trigger_pop(clamp_f32(pitch * 1.05f32, 0.7f32, 1.75f32))
         } else {
             mixer.trigger_pop(clamp_f32(pitch, 0.7f32, 1.75f32))
         }
-        if is_diamond {
-            mixer.trigger_blast(0.35f32)
+        if is_bonus {
+            mixer.trigger_blast(if is_sprite { 0.40f32 } else { 0.35f32 })
         }
 
         // Respawn replacement target of the same class away from the blast spot.
         o.targets[best_idx] = make_target(mut o, hit.kind, hit.x, hit.y, true)
 
-        // Medium haptic for diamond bonus or streak >= 3; Light haptic for standard crate hit.
-        if is_diamond || o.combo >= 3u32 {
+        // Medium haptic for sprite/diamond bonus or streak >= 3; Light haptic for standard crate hit.
+        if is_bonus || o.combo >= 3u32 {
             2u32
         } else {
             1u32
@@ -368,6 +426,11 @@ pub fn OrthoDemo.tap(
 pub fn OrthoDemo.step(mut o: OrthoDemo, dt: f32) {
     if dt <= 0.0f32 { return }
     o.time = o.time + dt
+    let _ = o.anim.advance(dt)
+    if o.last_blast_t > 0.0f32 {
+        let next_bt = o.last_blast_t - dt * 1.5f32
+        o.last_blast_t = if next_bt < 0.0f32 { 0.0f32 } else { next_bt }
+    }
 
     if o.combo > 0u32 {
         o.combo_timer = o.combo_timer - dt
@@ -413,7 +476,7 @@ pub fn OrthoDemo.step(mut o: OrthoDemo, dt: f32) {
         o.targets[i].tilt_phase = o.targets[i].tilt_phase + dt * 2.1f32
 
         if o.targets[i].pulse < 1.0f32 {
-            let next_p = o.targets[i].pulse + dt * 4.5f32
+            let next_p = o.targets[i].pulse + dt * 3.2f32
             o.targets[i].pulse = if next_p > 1.0f32 { 1.0f32 } else { next_p }
         }
     }
@@ -543,11 +606,12 @@ pub fn OrthoDemo.build_scene(
         }
     }
 
-    // Floating textured crates and spinning diamond bonus targets
+    // Floating textured crates and spinning diamond bonus targets (opaque pass first)
     for i in 0u64..o.targets.len() {
         let t = o.targets[i]
-        if !t.active { continue }
-        let pop = 0.25f32 + 0.75f32 * t.pulse
+        if !t.active || (t.kind is .Sprite) { continue }
+        let eased = game_core.ease_eval(.BackOut, t.pulse)
+        let pop = 0.20f32 + 0.80f32 * eased
         let r = t.radius * pop
 
         let layer_z = (i.to_f32() - 4.5f32) * 0.24f32
@@ -599,7 +663,31 @@ pub fn OrthoDemo.build_scene(
                     material: [0.16f32, 0.56f32, 0.30f32, 1.0f32],
                 })
             }
+            .Sprite => {}
         }
+    }
+
+    // Animated alpha-blended sprite targets (pushed after opaque geometry)
+    let base_frame = o.anim.current_frame()
+    for i in 0u64..o.targets.len() {
+        let t = o.targets[i]
+        if !t.active || !(t.kind is .Sprite) { continue }
+        let eased = game_core.ease_eval(.BackOut, t.pulse)
+        let pop = 0.20f32 + 0.80f32 * eased
+        let r = t.radius * pop
+        let layer_z = (i.to_f32() - 4.5f32) * 0.24f32
+        let frame = (base_frame + (i.to_u32() % 4u32)) % 4u32
+        let wobble_z = (t.tilt_phase).sin() * 0.18f32
+        let q = math.Quat.from_rotation_z(wobble_z)
+        insts.push(game_render.sprite_instance(
+            o.atlas,
+            frame,
+            [t.x, t.y, layer_z + 2.1f32],
+            [q.x, q.y, q.z, q.w],
+            r * 2.15f32,
+            r * 2.15f32,
+            game_render.rgba_from_rgb_alpha(t.color_rgb, 1.0f32),
+        ))
     }
 
     let cam = o.cam
@@ -615,4 +703,51 @@ pub fn OrthoDemo.build_scene(
     let eye = math.Vec3.new(cam.center.x, cam.center.y, 14.0f32)
     let scene_cam = make_camera(vp, eye, shadows, [0.007f32, 0.010f32, 0.020f32, 1.0f32])
     (scene_cam, vp)
+}
+
+/// Returns a glowing dynamic accent point light near the latest blast or ripple.
+pub fn OrthoDemo.point_lights(o: OrthoDemo) -> Vec<game_render.PointLight> {
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(2u64)
+    if o.ripples.len() > 0u64 {
+        let rp = o.ripples[o.ripples.len() - 1u64]
+        let fade = 1.0f32 - clamp_f32(rp.age / rp.lifetime, 0.0f32, 1.0f32)
+        lights.push(game_render.PointLight.new(
+            rp.x,
+            rp.y,
+            1.65f32,
+            5.8f32,
+            0.37f32,
+            0.83f32,
+            0.94f32,
+            5.2f32 * fade,
+        ))
+    }
+    if o.last_blast_t > 0.01f32 {
+        let r = ((o.last_blast_rgb >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+        let g = ((o.last_blast_rgb >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+        let b = (o.last_blast_rgb & 0xFFu32).to_f32() / 255.0f32
+        lights.push(game_render.PointLight.new(
+            o.last_blast_x,
+            o.last_blast_y,
+            1.80f32,
+            6.5f32,
+            r,
+            g,
+            b,
+            5.8f32 * o.last_blast_t,
+        ))
+    }
+    if lights.len() == 0u64 {
+        lights.push(game_render.PointLight.new(
+            (o.time * 0.85f32).sin() * 1.8f32,
+            (o.time * 0.65f32).cos() * 1.8f32,
+            2.10f32,
+            7.0f32,
+            0.37f32,
+            0.83f32,
+            0.94f32,
+            2.4f32,
+        ))
+    }
+    lights
 }

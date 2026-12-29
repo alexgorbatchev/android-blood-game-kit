@@ -9,9 +9,9 @@ pub struct AppState {
 }
 
 @export("blood_android_open")
-pub fn blood_android_open(_snapshot: [u8]) -> u64 {
+pub fn blood_android_open(snapshot: [u8]) -> u64 {
     let surface = ui.android.Surface.new<showcase.Msg>(512u64, .Dark)
-    let model = showcase.Model.new(game_hud.SafeArea {})
+    let model = showcase.Model.new_with_snapshot(game_hud.SafeArea {}, snapshot)
     let state = AppState { surface: move surface, model: move model }
     match std.hot.try_box_new(move state) {
         .Ok(h) => h
@@ -109,8 +109,17 @@ pub fn blood_android_event(
 }
 
 @export("blood_android_snapshot")
-pub fn blood_android_snapshot(_handle: u64, mut _out: [u8]) -> u64 {
-    0u64
+pub fn blood_android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let n: u64 = 0u64
+    let claimed = std.hot.try_box_take<AppState>(handle)
+    match move claimed {
+        .Some(state) => {
+            n = state.model.write_snapshot(mut out)
+            let _ = std.hot.try_box_put(handle, move state)
+        }
+        .None => {}
+    }
+    n
 }
 
 pub fn main() -> u8 { 0u8 }
