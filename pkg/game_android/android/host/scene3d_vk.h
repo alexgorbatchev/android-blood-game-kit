@@ -23,6 +23,18 @@ extern "C" {
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
 #define SCENE3D_FLAG_ALPHA_BLEND 0x400u
 #define SCENE3D_FLAG_UNLIT       0x800u
+#define SCENE3D_MAT_SHIFT        12u
+#define SCENE3D_MAT_MASK         0xFu
+#define SCENE3D_MAT_DEFAULT      0u
+#define SCENE3D_MAT_TRAVERTINE   1u
+#define SCENE3D_MAT_FLAGSTONE    2u
+#define SCENE3D_MAT_WATER        3u
+#define SCENE3D_MAT_BRUSHED_GOLD 4u
+#define SCENE3D_MAT_WROUGHT_IRON 5u
+#define SCENE3D_MAT_FOLIAGE      6u
+#define SCENE3D_MAT_FROSTED_GLASS 7u
+#define SCENE3D_MAT_WOOD         8u
+#define SCENE3D_MAT_TERRACOTTA   9u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
 

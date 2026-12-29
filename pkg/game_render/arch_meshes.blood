@@ -1,0 +1,1032 @@
+namespace game_render
+
+const ARCH_PI: f32 = 3.141592653589793f32
+const ARCH_TWO_PI: f32 = 6.283185307179586f32
+const ARCH_INV_SQRT2: f32 = 0.7071067811865476f32
+const ARCH_INV_SQRT3: f32 = 0.5773502691896258f32
+
+priv fn arch_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() || v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+priv fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn v3_norm_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v3_dot(v, v)
+    if !l2.is_finite() || l2 < 1e-10f32 {
+        return fallback
+    }
+    let inv = 1.0f32 / l2.sqrt()
+    [v[0u64] * inv, v[1u64] * inv, v[2u64] * inv]
+}
+
+/// Pushes a flat-shaded triangle oriented CCW against `hint_normal`.
+priv fn push_oriented_tri(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+    hint_normal: [f32; 3],
+) {
+    let raw_n = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+    let flip = v3_dot(raw_n, hint_normal) < 0.0f32
+    let n = if flip {
+        v3_norm_or(v3_scale(raw_n, -1.0f32), v3_norm_or(hint_normal, [0.0f32, 1.0f32, 0.0f32]))
+    } else {
+        v3_norm_or(raw_n, v3_norm_or(hint_normal, [0.0f32, 1.0f32, 0.0f32]))
+    }
+    let base = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: p0, normal: n, uv: uv0 })
+    verts.push(Scene3DVertex { pos: p1, normal: n, uv: uv1 })
+    verts.push(Scene3DVertex { pos: p2, normal: n, uv: uv2 })
+    if flip {
+        inds.push(base); inds.push(base + 2u16); inds.push(base + 1u16)
+    } else {
+        inds.push(base); inds.push(base + 1u16); inds.push(base + 2u16)
+    }
+}
+
+/// Pushes a flat-shaded quad `(p0, p1, p2, p3)` oriented CCW against `hint_normal`.
+priv fn push_oriented_quad(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+    uv3: [f32; 2],
+    hint_normal: [f32; 3],
+) {
+    let raw_n = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+    let flip = v3_dot(raw_n, hint_normal) < 0.0f32
+    let n = if flip {
+        v3_norm_or(v3_scale(raw_n, -1.0f32), v3_norm_or(hint_normal, [0.0f32, 1.0f32, 0.0f32]))
+    } else {
+        v3_norm_or(raw_n, v3_norm_or(hint_normal, [0.0f32, 1.0f32, 0.0f32]))
+    }
+    let base = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: p0, normal: n, uv: uv0 })
+    verts.push(Scene3DVertex { pos: p1, normal: n, uv: uv1 })
+    verts.push(Scene3DVertex { pos: p2, normal: n, uv: uv2 })
+    verts.push(Scene3DVertex { pos: p3, normal: n, uv: uv3 })
+    if flip {
+        inds.push(base); inds.push(base + 2u16); inds.push(base + 1u16)
+        inds.push(base); inds.push(base + 3u16); inds.push(base + 2u16)
+    } else {
+        inds.push(base); inds.push(base + 1u16); inds.push(base + 2u16)
+        inds.push(base); inds.push(base + 2u16); inds.push(base + 3u16)
+    }
+}
+
+/// Pushes a flat-shaded closed prism/frustum box defined by 8 corners (bottom 0..3, top 4..7).
+/// Corners around each ring follow CCW order when viewed from +Y:
+/// `0:(-,-), 1:(+,-), 2:(+,+), 3:(-,+)`.
+priv fn push_hex_prism(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    b0: [f32; 3], b1: [f32; 3], b2: [f32; 3], b3: [f32; 3],
+    t0: [f32; 3], t1: [f32; 3], t2: [f32; 3], t3: [f32; 3],
+) {
+    let center = v3_scale(
+        v3_add(v3_add(v3_add(b0, b1), v3_add(b2, b3)), v3_add(v3_add(t0, t1), v3_add(t2, t3))),
+        0.125f32,
+    )
+    let u00 = [0.0f32, 0.0f32]
+    let u10 = [1.0f32, 0.0f32]
+    let u11 = [1.0f32, 1.0f32]
+    let u01 = [0.0f32, 1.0f32]
+
+    // Bottom face
+    let cb = v3_sub(v3_scale(v3_add(v3_add(b0, b1), v3_add(b2, b3)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, b0, b3, b2, b1, u00, u01, u11, u10, cb)
+    // Top face
+    let ct = v3_sub(v3_scale(v3_add(v3_add(t0, t1), v3_add(t2, t3)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, t0, t1, t2, t3, u00, u10, u11, u01, ct)
+    // 4 sides
+    let c01 = v3_sub(v3_scale(v3_add(v3_add(b0, b1), v3_add(t1, t0)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, b0, b1, t1, t0, u00, u10, u11, u01, c01)
+    let c12 = v3_sub(v3_scale(v3_add(v3_add(b1, b2), v3_add(t2, t1)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, b1, b2, t2, t1, u00, u10, u11, u01, c12)
+    let c23 = v3_sub(v3_scale(v3_add(v3_add(b2, b3), v3_add(t3, t2)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, b2, b3, t3, t2, u00, u10, u11, u01, c23)
+    let c30 = v3_sub(v3_scale(v3_add(v3_add(b3, b0), v3_add(t0, t3)), 0.25f32), center)
+    push_oriented_quad(mut verts, mut inds, b3, b0, t0, t3, u00, u10, u11, u01, c30)
+}
+
+/// Pushes a faceted N-sided frustum ring from `(y0, r0)` to `(y1, r1)` with optional caps.
+priv fn push_faceted_ring(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    sides: u32,
+    angle_offset: f32,
+    y0: f32,
+    r0: f32,
+    y1: f32,
+    r1: f32,
+    v0: f32,
+    v1: f32,
+) {
+    let nf = sides.to_f32()
+    for i in 0u32..sides {
+        let a0 = angle_offset + ARCH_TWO_PI * (i.to_f32() / nf)
+        let a1 = angle_offset + ARCH_TWO_PI * ((i + 1u32).to_f32() / nf)
+        let c0 = a0.cos()
+        let s0 = a0.sin()
+        let c1 = a1.cos()
+        let s1 = a1.sin()
+
+        let p00 = [r0 * c0, y0, r0 * s0]
+        let p10 = [r0 * c1, y0, r0 * s1]
+        let p11 = [r1 * c1, y1, r1 * s1]
+        let p01 = [r1 * c0, y1, r1 * s0]
+
+        let mid_a = 0.5f32 * (a0 + a1)
+        let dy = y1 - y0
+        let dr = r1 - r0
+        let hint = [dy * mid_a.cos(), -dr, dy * mid_a.sin()]
+
+        let u0 = i.to_f32() / nf
+        let u1 = (i + 1u32).to_f32() / nf
+        push_oriented_quad(
+            mut verts, mut inds,
+            p00, p01, p11, p10,
+            [u0, v0], [u0, v1], [u1, v1], [u1, v0],
+            hint,
+        )
+    }
+}
+
+/// Pushes a flat circular/polygonal disc cap at `y` with normal `(0, ny, 0)`.
+priv fn push_poly_cap(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    sides: u32,
+    angle_offset: f32,
+    y: f32,
+    r: f32,
+    up: bool,
+) {
+    let ny = if up { 1.0f32 } else { -1.0f32 }
+    let n = [0.0f32, ny, 0.0f32]
+    let center = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: [0.0f32, y, 0.0f32], normal: n, uv: [0.5f32, 0.5f32] })
+    let ring = verts.len().to_u16()
+    let nf = sides.to_f32()
+    for i in 0u32..sides {
+        let a = angle_offset + ARCH_TWO_PI * (i.to_f32() / nf)
+        let ca = a.cos()
+        let sa = a.sin()
+        verts.push(Scene3DVertex {
+            pos: [r * ca, y, r * sa],
+            normal: n,
+            uv: [0.5f32 + 0.5f32 * ca, 0.5f32 + 0.5f32 * sa],
+        })
+    }
+    for i in 0u32..sides {
+        let cur = ring + i.to_u16()
+        let nxt = ring + ((i + 1u32) % sides).to_u16()
+        if up {
+            inds.push(center); inds.push(nxt); inds.push(cur)
+        } else {
+            inds.push(center); inds.push(cur); inds.push(nxt)
+        }
+    }
+}
+
+/// Pushes an annular ring (flat washer) at `y` between `r_in` and `r_out`.
+priv fn push_poly_annulus(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    sides: u32,
+    angle_offset: f32,
+    y: f32,
+    r_in: f32,
+    r_out: f32,
+    up: bool,
+) {
+    let ny = if up { 1.0f32 } else { -1.0f32 }
+    let hint = [0.0f32, ny, 0.0f32]
+    let nf = sides.to_f32()
+    for i in 0u32..sides {
+        let a0 = angle_offset + ARCH_TWO_PI * (i.to_f32() / nf)
+        let a1 = angle_offset + ARCH_TWO_PI * ((i + 1u32).to_f32() / nf)
+        let c0 = a0.cos()
+        let s0 = a0.sin()
+        let c1 = a1.cos()
+        let s1 = a1.sin()
+
+        let pi0 = [r_in * c0, y, r_in * s0]
+        let po0 = [r_out * c0, y, r_out * s0]
+        let po1 = [r_out * c1, y, r_out * s1]
+        let pi1 = [r_in * c1, y, r_in * s1]
+
+        let u0 = i.to_f32() / nf
+        let u1 = (i + 1u32).to_f32() / nf
+        push_oriented_quad(
+            mut verts, mut inds,
+            pi0, po0, po1, pi1,
+            [u0, 0.0f32], [u0, 1.0f32], [u1, 1.0f32], [u1, 0.0f32],
+            hint,
+        )
+    }
+}
+
+/// 1. Sculpted unit box spanning `[-1, +1]` on X, Y, Z with chamfered bevel edges
+/// (`bevel` clamped to `[0.02, 0.28]`), 6 flat faces, 12 45-degree bevel strips,
+/// and 8 triangular corner facets.
+pub fn build_beveled_box_mesh(bevel: f32) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let b = arch_clamp(bevel, 0.02f32, 0.28f32)
+    let h = 1.0f32 - b
+    let u_lo = (1.0f32 - h) * 0.5f32
+    let u_hi = (1.0f32 + h) * 0.5f32
+
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(96u64)
+    let inds: Vec<u16> = Vec.with_capacity(132u64)
+
+    // 6 flat outer faces (±X, ±Y, ±Z)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [1.0f32, -h, -h], [1.0f32,  h, -h], [1.0f32,  h,  h], [1.0f32, -h,  h],
+        [u_lo, u_hi], [u_lo, u_lo], [u_hi, u_lo], [u_hi, u_hi],
+        [1.0f32, 0.0f32, 0.0f32],
+    )
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-1.0f32, -h,  h], [-1.0f32,  h,  h], [-1.0f32,  h, -h], [-1.0f32, -h, -h],
+        [u_lo, u_hi], [u_lo, u_lo], [u_hi, u_lo], [u_hi, u_hi],
+        [-1.0f32, 0.0f32, 0.0f32],
+    )
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-h,  1.0f32, -h], [-h,  1.0f32,  h], [ h,  1.0f32,  h], [ h,  1.0f32, -h],
+        [u_lo, u_lo], [u_lo, u_hi], [u_hi, u_hi], [u_hi, u_lo],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-h, -1.0f32,  h], [-h, -1.0f32, -h], [ h, -1.0f32, -h], [ h, -1.0f32,  h],
+        [u_lo, u_lo], [u_lo, u_hi], [u_hi, u_hi], [u_hi, u_lo],
+        [0.0f32, -1.0f32, 0.0f32],
+    )
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-h, -h,  1.0f32], [ h, -h,  1.0f32], [ h,  h,  1.0f32], [-h,  h,  1.0f32],
+        [u_lo, u_hi], [u_hi, u_hi], [u_hi, u_lo], [u_lo, u_lo],
+        [0.0f32, 0.0f32, 1.0f32],
+    )
+    push_oriented_quad(
+        mut verts, mut inds,
+        [ h, -h, -1.0f32], [-h, -h, -1.0f32], [-h,  h, -1.0f32], [ h,  h, -1.0f32],
+        [u_lo, u_hi], [u_hi, u_hi], [u_hi, u_lo], [u_lo, u_lo],
+        [0.0f32, 0.0f32, -1.0f32],
+    )
+
+    // 12 beveled edge strips (45-degree outward normals)
+    let signs: [f32; 2] = [-1.0f32, 1.0f32]
+    for i in 0u64..2u64 {
+        let s1 = signs[i]
+        for j in 0u64..2u64 {
+            let s2 = signs[j]
+
+            // Edges parallel to X (y=s1, z=s2)
+            push_oriented_quad(
+                mut verts, mut inds,
+                [-h, s1, s2 * h], [h, s1, s2 * h], [h, s1 * h, s2], [-h, s1 * h, s2],
+                [u_lo, 0.0f32], [u_hi, 0.0f32], [u_hi, b], [u_lo, b],
+                [0.0f32, s1 * ARCH_INV_SQRT2, s2 * ARCH_INV_SQRT2],
+            )
+            // Edges parallel to Y (x=s1, z=s2)
+            push_oriented_quad(
+                mut verts, mut inds,
+                [s1, -h, s2 * h], [s1, h, s2 * h], [s1 * h, h, s2], [s1 * h, -h, s2],
+                [0.0f32, u_hi], [0.0f32, u_lo], [b, u_lo], [b, u_hi],
+                [s1 * ARCH_INV_SQRT2, 0.0f32, s2 * ARCH_INV_SQRT2],
+            )
+            // Edges parallel to Z (x=s1, y=s2)
+            push_oriented_quad(
+                mut verts, mut inds,
+                [s1, s2 * h, -h], [s1, s2 * h, h], [s1 * h, s2, h], [s1 * h, s2, -h],
+                [0.0f32, u_lo], [0.0f32, u_hi], [b, u_hi], [b, u_lo],
+                [s1 * ARCH_INV_SQRT2, s2 * ARCH_INV_SQRT2, 0.0f32],
+            )
+        }
+    }
+
+    // 8 triangular corner facets ((±1, ±1, ±1) / sqrt(3) normals)
+    for ix in 0u64..2u64 {
+        let sx = signs[ix]
+        for iy in 0u64..2u64 {
+            let sy = signs[iy]
+            for iz in 0u64..2u64 {
+                let sz = signs[iz]
+                let px = [sx, sy * h, sz * h]
+                let py = [sx * h, sy, sz * h]
+                let pz = [sx * h, sy * h, sz]
+                push_oriented_tri(
+                    mut verts, mut inds,
+                    px, py, pz,
+                    [0.0f32, 0.0f32], [b, 0.0f32], [0.5f32 * b, b],
+                    [sx * ARCH_INV_SQRT3, sy * ARCH_INV_SQRT3, sz * ARCH_INV_SQRT3],
+                )
+            }
+        }
+    }
+
+    (move verts, move inds)
+}
+
+/// 2. Classical fluted column spanning `y in [-1, +1]`, nominal radius `1.0`,
+/// with sculpted Attic base (plinth torus lip + scotia cove), sinusoidally fluted
+/// shaft with analytical radial+tangential normals, and Doric/Ionic capital
+/// (echinus flare + abacus cap). `flutes` is clamped to `[8, 24]`.
+pub fn build_fluted_column_mesh(flutes: u32) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let f = if flutes < 8u32 { 8u32 } else if flutes > 24u32 { 24u32 } else { flutes }
+    let ff = f.to_f32()
+    // 6 samples per sinusoidal flute hits exact ridges (0 deg) and troughs (180 deg)
+    // and keeps the Attic base, echinus, and fountain pedestal completely free of faceting.
+    let segs = f * 6u32
+    let segs_f = segs.to_f32()
+
+    // 28 profile rings from Attic base (-1.0) through fluted shaft to abacus cap (+1.0):
+    // y_prof: vertical coordinate
+    // r_prof: base profile radius
+    // fl_prof: flute carving depth (0.065 along shaft)
+    // sq_prof: subtle 4-fold plinth/abacus squareness (peaks at 45 deg diagonals)
+    let rings: u64 = 28u64
+    let y_prof: [f32; 28] = [
+        // Attic base: plinth + lower torus + scotia cove + upper torus + astragal
+        -1.00f32, -0.97f32, -0.94f32, -0.91f32, -0.88f32, -0.855f32, -0.83f32, -0.805f32, -0.78f32,
+        // Fluted classical shaft with apophyge transitions and gentle entasis
+        -0.755f32, -0.71f32, -0.56f32, -0.36f32, -0.14f32, 0.08f32, 0.30f32, 0.52f32, 0.70f32, 0.735f32, 0.76f32,
+        // Doric/Ionic capital: necking ring + curved echinus flare + abacus cap
+        0.78f32, 0.805f32, 0.835f32, 0.87f32, 0.905f32, 0.93f32, 0.985f32, 1.00f32,
+    ]
+    let r_prof: [f32; 28] = [
+        1.19f32, 1.22f32, 1.22f32, 1.16f32, 1.085f32, 1.06f32, 1.095f32, 1.12f32, 1.01f32,
+        0.97f32, 0.96f32, 0.965f32, 0.968f32, 0.966f32, 0.962f32, 0.957f32, 0.952f32, 0.948f32, 0.958f32, 0.985f32,
+        1.025f32, 1.005f32, 1.075f32, 1.165f32, 1.225f32, 1.24f32, 1.24f32, 1.21f32,
+    ]
+    let fl_prof: [f32; 28] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.018f32, 0.065f32, 0.065f32, 0.065f32, 0.065f32, 0.065f32, 0.065f32, 0.065f32, 0.065f32, 0.020f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let sq_prof: [f32; 28] = [
+        0.045f32, 0.040f32, 0.025f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.015f32, 0.045f32, 0.045f32, 0.040f32,
+    ]
+
+    let stride = segs.to_u64() + 1u64
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(rings * stride + segs.to_u64() * 2u64 + 4u64)
+    let inds: Vec<u16> = Vec.with_capacity((rings - 1u64) * segs.to_u64() * 6u64 + segs.to_u64() * 6u64)
+
+    for j in 0u64..rings {
+        let y = y_prof[j]
+        let rb = r_prof[j]
+        let fd = fl_prof[j]
+        let sq = sq_prof[j]
+
+        // Finite-difference profile slope dr/dy for smooth transitions
+        let j_prev = if j == 0u64 { 0u64 } else { j - 1u64 }
+        let j_next = if j + 1u64 >= rings { rings - 1u64 } else { j + 1u64 }
+        let dy_span = y_prof[j_next] - y_prof[j_prev]
+        let drb_dy = (r_prof[j_next] - r_prof[j_prev]) / dy_span
+        let dfd_dy = (fl_prof[j_next] - fl_prof[j_prev]) / dy_span
+        let dsq_dy = (sq_prof[j_next] - sq_prof[j_prev]) / dy_span
+
+        let v_uv = 0.5f32 * (1.0f32 - y)
+
+        for i in 0u32..=segs {
+            let u = i.to_f32() / segs_f
+            let theta = ARCH_TWO_PI * u
+            let ct = theta.cos()
+            let st = theta.sin()
+            let f_ang = ff * theta
+            let flute_wave = 0.5f32 - 0.5f32 * f_ang.cos()
+            let c4 = (4.0f32 * theta).cos()
+            let s4 = (4.0f32 * theta).sin()
+
+            let r = rb - fd * flute_wave - sq * c4
+            let dr_dtheta = -fd * 0.5f32 * ff * f_ang.sin() + 4.0f32 * sq * s4
+            let dr_dy = drb_dy - dfd_dy * flute_wave - dsq_dy * c4
+
+            // Analytical outward normal: normalize(r * R - (dr/dtheta) * T - r * (dr/dy) * U)
+            // where R = (ct, 0, st), T = (-st, 0, ct), U = (0, 1, 0)
+            let nx = r * ct + dr_dtheta * st
+            let ny = -r * dr_dy
+            let nz = r * st - dr_dtheta * ct
+            let normal = v3_norm_or([nx, ny, nz], [ct, 0.0f32, st])
+
+            verts.push(Scene3DVertex {
+                pos: [r * ct, y, r * st],
+                normal,
+                uv: [u * 2.0f32, v_uv * 2.0f32],
+            })
+        }
+    }
+
+    for j in 0u64..(rings - 1u64) {
+        let row0 = (j * stride).to_u16()
+        let row1 = ((j + 1u64) * stride).to_u16()
+        for i in 0u32..segs {
+            let iu = i.to_u16()
+            let p00 = row0 + iu
+            let p10 = row0 + iu + 1u16
+            let p01 = row1 + iu
+            let p11 = row1 + iu + 1u16
+            inds.push(p00); inds.push(p01); inds.push(p11)
+            inds.push(p00); inds.push(p11); inds.push(p10)
+        }
+    }
+
+    // Bottom flat cap (y = -1.0, normal = (0, -1, 0)) matching plinth outline
+    let bot_center = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: [0.0f32, -1.0f32, 0.0f32], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+    let bot_ring = verts.len().to_u16()
+    for i in 0u32..segs {
+        let theta = ARCH_TWO_PI * (i.to_f32() / segs_f)
+        let ct = theta.cos()
+        let st = theta.sin()
+        let r = r_prof[0u64] - sq_prof[0u64] * (4.0f32 * theta).cos()
+        verts.push(Scene3DVertex {
+            pos: [r * ct, -1.0f32, r * st],
+            normal: [0.0f32, -1.0f32, 0.0f32],
+            uv: [0.5f32 + 0.4f32 * ct, 0.5f32 + 0.4f32 * st],
+        })
+    }
+    for i in 0u32..segs {
+        let cur = bot_ring + i.to_u16()
+        let nxt = bot_ring + ((i + 1u32) % segs).to_u16()
+        inds.push(bot_center); inds.push(cur); inds.push(nxt)
+    }
+
+    // Top flat cap (y = +1.0, normal = (0, +1, 0)) matching abacus outline
+    let top_center = verts.len().to_u16()
+    verts.push(Scene3DVertex { pos: [0.0f32, 1.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+    let top_ring = verts.len().to_u16()
+    let last = rings - 1u64
+    for i in 0u32..segs {
+        let theta = ARCH_TWO_PI * (i.to_f32() / segs_f)
+        let ct = theta.cos()
+        let st = theta.sin()
+        let r = r_prof[last] - sq_prof[last] * (4.0f32 * theta).cos()
+        verts.push(Scene3DVertex {
+            pos: [r * ct, 1.0f32, r * st],
+            normal: [0.0f32, 1.0f32, 0.0f32],
+            uv: [0.5f32 + 0.4f32 * ct, 0.5f32 + 0.4f32 * st],
+        })
+    }
+    for i in 0u32..segs {
+        let cur = top_ring + i.to_u16()
+        let nxt = top_ring + ((i + 1u32) % segs).to_u16()
+        inds.push(top_center); inds.push(nxt); inds.push(cur)
+    }
+
+    (move verts, move inds)
+}
+
+/// Evaluates the ray intersection from `(0, 0)` along `(cos(theta), sin(theta))`
+/// with the outer spandrel rectangle `x in [-1, +1]`, `y in [0, +1]`.
+priv fn arch_outer_xy(theta: f32) -> [f32; 2] {
+    let ct = theta.cos()
+    let st = theta.sin()
+    let ac = ct.abs()
+    if ac >= st {
+        let sx = if ct >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let y = if ac > 1e-6f32 { arch_clamp(st / ac, 0.0f32, 1.0f32) } else { 1.0f32 }
+        [sx, y]
+    } else {
+        let x = if st > 1e-6f32 { arch_clamp(ct / st, -1.0f32, 1.0f32) } else { 0.0f32 }
+        [x, 1.0f32]
+    }
+}
+
+/// 3. Semicircular Roman stone archway spanning `x in [-1, +1]`, `y in [0, +1]`,
+/// inner opening radius `0.66`, depth `z in [-0.5, +0.5]`, with flat outer
+/// rectangular spandrel top & sides, beveled inner architrave molding lip, and
+/// raised central keystone.
+pub fn build_arch_vault_mesh(segs: u32) -> (Vec<Scene3DVertex>, Vec<u16>) {
+    // High-resolution semicircular curve (>= 48 segments for default calls, always multiple of 4
+    // so 45/135 deg rays align with exact spandrel corners) for zero polygonal faceting.
+    let base = if segs < 24u32 { 24u32 } else if segs > 64u32 { 64u32 } else { segs }
+    let boosted = if base < 48u32 { base * 2u32 } else { base }
+    let clamped = if boosted > 64u32 { 64u32 } else { boosted }
+    let q = clamped / 4u32
+    let n = q * 4u32
+    let nf = n.to_f32()
+
+    let r_in = 0.66f32
+    let hz = 0.50f32
+
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity((n * 22u32 + 128u32).to_u64())
+    let inds: Vec<u16> = Vec.with_capacity((n * 54u32 + 192u32).to_u64())
+
+    // 1. Front (+Z) and Back (-Z) rectangular spandrel faces framing the arch opening
+    for i in 0u32..n {
+        let t0 = ARCH_PI * (i.to_f32() / nf)
+        let t1 = ARCH_PI * ((i + 1u32).to_f32() / nf)
+        let in0 = [r_in * t0.cos(), r_in * t0.sin()]
+        let in1 = [r_in * t1.cos(), r_in * t1.sin()]
+        let out0 = arch_outer_xy(t0)
+        let out1 = arch_outer_xy(t1)
+
+        // Front spandrel (+Z)
+        push_oriented_quad(
+            mut verts, mut inds,
+            [in0[0u64], in0[1u64], hz],
+            [out0[0u64], out0[1u64], hz],
+            [out1[0u64], out1[1u64], hz],
+            [in1[0u64], in1[1u64], hz],
+            [0.5f32 * (in0[0u64] + 1.0f32), 1.0f32 - in0[1u64]],
+            [0.5f32 * (out0[0u64] + 1.0f32), 1.0f32 - out0[1u64]],
+            [0.5f32 * (out1[0u64] + 1.0f32), 1.0f32 - out1[1u64]],
+            [0.5f32 * (in1[0u64] + 1.0f32), 1.0f32 - in1[1u64]],
+            [0.0f32, 0.0f32, 1.0f32],
+        )
+
+        // Back spandrel (-Z)
+        push_oriented_quad(
+            mut verts, mut inds,
+            [out0[0u64], out0[1u64], -hz],
+            [in0[0u64], in0[1u64], -hz],
+            [in1[0u64], in1[1u64], -hz],
+            [out1[0u64], out1[1u64], -hz],
+            [0.5f32 * (1.0f32 - out0[0u64]), 1.0f32 - out0[1u64]],
+            [0.5f32 * (1.0f32 - in0[0u64]), 1.0f32 - in0[1u64]],
+            [0.5f32 * (1.0f32 - in1[0u64]), 1.0f32 - in1[1u64]],
+            [0.5f32 * (1.0f32 - out1[0u64]), 1.0f32 - out1[1u64]],
+            [0.0f32, 0.0f32, -1.0f32],
+        )
+    }
+
+    // 2. Smooth inner curved soffit (radially inward normals into the arch opening)
+    let soffit_base = verts.len().to_u16()
+    for i in 0u32..=n {
+        let u = i.to_f32() / nf
+        let t = ARCH_PI * u
+        let ct = t.cos()
+        let st = t.sin()
+        let n_in = [-ct, -st, 0.0f32]
+        let px = r_in * ct
+        let py = r_in * st
+        verts.push(Scene3DVertex { pos: [px, py, hz], normal: n_in, uv: [u * 2.0f32, 0.0f32] })
+        verts.push(Scene3DVertex { pos: [px, py, -hz], normal: n_in, uv: [u * 2.0f32, 1.0f32] })
+    }
+    for i in 0u32..n {
+        let a = soffit_base + (i * 2u32).to_u16()
+        let b = a + 1u16
+        let c = a + 3u16
+        let d = a + 2u16
+        inds.push(a); inds.push(d); inds.push(c)
+        inds.push(a); inds.push(c); inds.push(b)
+    }
+
+    // 3. Outer rectangular spandrel perimeter faces (right, top, left, and two pier feet)
+    // Right side (+X)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [1.0f32, 0.0f32, hz], [1.0f32, 0.0f32, -hz], [1.0f32, 1.0f32, -hz], [1.0f32, 1.0f32, hz],
+        [0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32], [0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    )
+    // Top spandrel (+Y)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-1.0f32, 1.0f32, hz], [1.0f32, 1.0f32, hz], [1.0f32, 1.0f32, -hz], [-1.0f32, 1.0f32, -hz],
+        [0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32], [0.0f32, 1.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    // Left side (-X)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-1.0f32, 0.0f32, -hz], [-1.0f32, 0.0f32, hz], [-1.0f32, 1.0f32, hz], [-1.0f32, 1.0f32, -hz],
+        [0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32], [0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+    )
+    // Right bottom pier foot (-Y)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [r_in, 0.0f32, -hz], [1.0f32, 0.0f32, -hz], [1.0f32, 0.0f32, hz], [r_in, 0.0f32, hz],
+        [0.0f32, 0.0f32], [0.34f32, 0.0f32], [0.34f32, 1.0f32], [0.0f32, 1.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    )
+    // Left bottom pier foot (-Y)
+    push_oriented_quad(
+        mut verts, mut inds,
+        [-1.0f32, 0.0f32, -hz], [-r_in, 0.0f32, -hz], [-r_in, 0.0f32, hz], [-1.0f32, 0.0f32, hz],
+        [0.0f32, 0.0f32], [0.34f32, 0.0f32], [0.34f32, 1.0f32], [0.0f32, 1.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    )
+
+    // 4. Smooth raised beveled architrave molding lip along both front (+Z) and back (-Z) inner curves
+    //    Built as indexed quad strips with analytical conical normals for seamless rim-light shading.
+    let r_m0 = r_in
+    let r_m1 = r_in + 0.022f32
+    let r_m2 = r_in + 0.088f32
+    let r_m3 = r_in + 0.110f32
+    let z_lip = hz + 0.045f32
+    let bevel_dr = 0.022f32
+    let bevel_dz = 0.045f32
+    let z_signs: [f32; 2] = [1.0f32, -1.0f32]
+
+    for s_idx in 0u64..2u64 {
+        let sz = z_signs[s_idx]
+        let z0 = sz * hz
+        let z1 = sz * z_lip
+        let front = sz > 0.0f32
+
+        // 4a. Smooth inner chamfer bevel (catches continuous rim light along the curved opening)
+        let inner_base = verts.len().to_u16()
+        for i in 0u32..=n {
+            let u = i.to_f32() / nf
+            let t = ARCH_PI * u
+            let ct = t.cos()
+            let st = t.sin()
+            let n_in = v3_norm_or([-bevel_dz * ct, -bevel_dz * st, sz * bevel_dr], [0.0f32, 0.0f32, sz])
+            verts.push(Scene3DVertex { pos: [r_m0 * ct, r_m0 * st, z0], normal: n_in, uv: [u * 2.0f32, 0.0f32] })
+            verts.push(Scene3DVertex { pos: [r_m1 * ct, r_m1 * st, z1], normal: n_in, uv: [u * 2.0f32, 0.25f32] })
+        }
+        for i in 0u32..n {
+            let a0 = inner_base + (i * 2u32).to_u16()
+            let b0 = a0 + 1u16
+            let a1 = a0 + 2u16
+            let b1 = a0 + 3u16
+            if front {
+                inds.push(a0); inds.push(b0); inds.push(b1)
+                inds.push(a0); inds.push(b1); inds.push(a1)
+            } else {
+                inds.push(a0); inds.push(b1); inds.push(b0)
+                inds.push(a0); inds.push(a1); inds.push(b1)
+            }
+        }
+
+        // 4b. Flat proud architrave face
+        let face_base = verts.len().to_u16()
+        let n_face = [0.0f32, 0.0f32, sz]
+        for i in 0u32..=n {
+            let u = i.to_f32() / nf
+            let t = ARCH_PI * u
+            let ct = t.cos()
+            let st = t.sin()
+            verts.push(Scene3DVertex { pos: [r_m1 * ct, r_m1 * st, z1], normal: n_face, uv: [u * 2.0f32, 0.25f32] })
+            verts.push(Scene3DVertex { pos: [r_m2 * ct, r_m2 * st, z1], normal: n_face, uv: [u * 2.0f32, 0.75f32] })
+        }
+        for i in 0u32..n {
+            let a0 = face_base + (i * 2u32).to_u16()
+            let b0 = a0 + 1u16
+            let a1 = a0 + 2u16
+            let b1 = a0 + 3u16
+            if front {
+                inds.push(a0); inds.push(b0); inds.push(b1)
+                inds.push(a0); inds.push(b1); inds.push(a1)
+            } else {
+                inds.push(a0); inds.push(b1); inds.push(b0)
+                inds.push(a0); inds.push(a1); inds.push(b1)
+            }
+        }
+
+        // 4c. Smooth outer chamfer bevel
+        let outer_base = verts.len().to_u16()
+        for i in 0u32..=n {
+            let u = i.to_f32() / nf
+            let t = ARCH_PI * u
+            let ct = t.cos()
+            let st = t.sin()
+            let n_out = v3_norm_or([bevel_dz * ct, bevel_dz * st, sz * bevel_dr], [0.0f32, 0.0f32, sz])
+            verts.push(Scene3DVertex { pos: [r_m2 * ct, r_m2 * st, z1], normal: n_out, uv: [u * 2.0f32, 0.75f32] })
+            verts.push(Scene3DVertex { pos: [r_m3 * ct, r_m3 * st, z0], normal: n_out, uv: [u * 2.0f32, 1.0f32] })
+        }
+        for i in 0u32..n {
+            let a0 = outer_base + (i * 2u32).to_u16()
+            let b0 = a0 + 1u16
+            let a1 = a0 + 2u16
+            let b1 = a0 + 3u16
+            if front {
+                inds.push(a0); inds.push(b0); inds.push(b1)
+                inds.push(a0); inds.push(b1); inds.push(a1)
+            } else {
+                inds.push(a0); inds.push(b1); inds.push(b0)
+                inds.push(a0); inds.push(a1); inds.push(b1)
+            }
+        }
+
+        // Molding springer end caps at y = 0 (right and left)
+        push_oriented_quad(
+            mut verts, mut inds,
+            [r_m0, 0.0f32, z0], [r_m3, 0.0f32, z0], [r_m2, 0.0f32, z1], [r_m1, 0.0f32, z1],
+            [0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.8f32, 0.4f32], [0.2f32, 0.4f32],
+            [0.0f32, -1.0f32, 0.0f32],
+        )
+        push_oriented_quad(
+            mut verts, mut inds,
+            [-r_m3, 0.0f32, z0], [-r_m0, 0.0f32, z0], [-r_m1, 0.0f32, z1], [-r_m2, 0.0f32, z1],
+            [0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.8f32, 0.4f32], [0.2f32, 0.4f32],
+            [0.0f32, -1.0f32, 0.0f32],
+        )
+    }
+
+    // 5. Raised sculpted Roman trapezoidal keystone at the arch crown
+    let ky0 = 0.642f32
+    let ky1 = 0.965f32
+    let kw0 = 0.082f32
+    let kw1 = 0.142f32
+    let kz = hz + 0.072f32
+    push_hex_prism(
+        mut verts, mut inds,
+        [-kw0, ky0, -kz], [kw0, ky0, -kz], [kw0, ky0, kz], [-kw0, ky0, kz],
+        [-kw1, ky1, -kz], [kw1, ky1, -kz], [kw1, ky1, kz], [-kw1, ky1, kz],
+    )
+
+    (move verts, move inds)
+}
+
+/// 4. Sculpted wrought-iron street lantern fixture centered around `y in [-1, +1]`:
+/// octagonal base collar & saucer (`y in [-0.65, -0.35]`), 4 slender wrought-iron
+/// cage ribs (`y in [-0.38, +0.38]` at 45-degree corners, `r ~ 0.48`), stepped
+/// pyramidal roof cap (`y in [+0.36, +0.78]`, `r = 0.68` eaves), and pointed
+/// finial (`y in [+0.78, +1.0]`).
+pub fn build_lantern_housing_mesh() -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let sides = 8u32
+    let angle_off = 0.0f32 // vertices land at 0, 45, 90, 135, ... aligning with 45 deg ribs
+
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(512u64)
+    let inds: Vec<u16> = Vec.with_capacity(768u64)
+
+    // 1. Base collar & octagonal saucer (y in [-0.65, -0.35])
+    push_poly_cap(mut verts, mut inds, sides, angle_off, -0.65f32, 0.18f32, false)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, -0.65f32, 0.18f32, -0.58f32, 0.22f32, 0.00f32, 0.10f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, -0.58f32, 0.22f32, -0.53f32, 0.19f32, 0.10f32, 0.18f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, -0.53f32, 0.19f32, -0.44f32, 0.36f32, 0.18f32, 0.34f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, -0.44f32, 0.36f32, -0.37f32, 0.50f32, 0.34f32, 0.46f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, -0.37f32, 0.50f32, -0.35f32, 0.48f32, 0.46f32, 0.50f32)
+    push_poly_cap(mut verts, mut inds, sides, angle_off, -0.35f32, 0.48f32, true)
+
+    // 2. Four slender vertical wrought-iron cage ribs at 45-degree corners (y in [-0.38, +0.38])
+    let r_bot = 0.45f32
+    let r_top = 0.51f32
+    let half_w = 0.032f32
+    for k in 0u32..4u32 {
+        let ang = (0.25f32 + 0.5f32 * k.to_f32()) * ARCH_PI
+        let cr = ang.cos()
+        let sr = ang.sin()
+        let tx = -sr
+        let tz = cr
+
+        let bi_x = (r_bot - half_w) * cr
+        let bi_z = (r_bot - half_w) * sr
+        let bo_x = (r_bot + half_w) * cr
+        let bo_z = (r_bot + half_w) * sr
+
+        let ti_x = (r_top - half_w) * cr
+        let ti_z = (r_top - half_w) * sr
+        let to_x = (r_top + half_w) * cr
+        let to_z = (r_top + half_w) * sr
+
+        let b0 = [bi_x - half_w * tx, -0.38f32, bi_z - half_w * tz]
+        let b1 = [bo_x - half_w * tx, -0.38f32, bo_z - half_w * tz]
+        let b2 = [bo_x + half_w * tx, -0.38f32, bo_z + half_w * tz]
+        let b3 = [bi_x + half_w * tx, -0.38f32, bi_z + half_w * tz]
+
+        let t0 = [ti_x - half_w * tx, 0.38f32, ti_z - half_w * tz]
+        let t1 = [to_x - half_w * tx, 0.38f32, to_z - half_w * tz]
+        let t2 = [to_x + half_w * tx, 0.38f32, to_z + half_w * tz]
+        let t3 = [ti_x + half_w * tx, 0.38f32, ti_z + half_w * tz]
+
+        push_hex_prism(mut verts, mut inds, b0, b1, b2, b3, t0, t1, t2, t3)
+    }
+
+    // Slender upper octagonal collar tying the 4 ribs into the roof eaves
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.33f32, 0.54f32, 0.37f32, 0.55f32, 0.50f32, 0.55f32)
+    push_poly_annulus(mut verts, mut inds, sides, angle_off, 0.33f32, 0.45f32, 0.54f32, false)
+
+    // 3. Stepped pyramidal bronze roof cap (y in [+0.36, +0.78], flaring to r = 0.68 eaves)
+    // Underside soffit catches and bounces warm orb glow downward
+    push_poly_cap(mut verts, mut inds, sides, angle_off, 0.36f32, 0.68f32, false)
+    // Eaves fascia lip
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.36f32, 0.68f32, 0.42f32, 0.66f32, 0.55f32, 0.62f32)
+    // Lower hip tier
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.42f32, 0.66f32, 0.57f32, 0.39f32, 0.62f32, 0.74f32)
+    // Decorative stepped cornice ridge
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.57f32, 0.39f32, 0.595f32, 0.42f32, 0.74f32, 0.77f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.595f32, 0.42f32, 0.625f32, 0.36f32, 0.77f32, 0.80f32)
+    // Upper pyramidal roof tier
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.625f32, 0.36f32, 0.78f32, 0.12f32, 0.80f32, 0.90f32)
+
+    // 4. Pointed finial (y in [+0.78, +1.0])
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.78f32, 0.12f32, 0.82f32, 0.145f32, 0.90f32, 0.93f32)
+    push_faceted_ring(mut verts, mut inds, sides, angle_off, 0.82f32, 0.145f32, 0.86f32, 0.085f32, 0.93f32, 0.96f32)
+    // Spire converging cleanly to apex (0, 1.0, 0) via 8 outward triangles
+    let nf = sides.to_f32()
+    let apex = [0.0f32, 1.0f32, 0.0f32]
+    for i in 0u32..sides {
+        let a0 = angle_off + ARCH_TWO_PI * (i.to_f32() / nf)
+        let a1 = angle_off + ARCH_TWO_PI * ((i + 1u32).to_f32() / nf)
+        let p0 = [0.085f32 * a0.cos(), 0.86f32, 0.085f32 * a0.sin()]
+        let p1 = [0.085f32 * a1.cos(), 0.86f32, 0.085f32 * a1.sin()]
+        let mid_a = 0.5f32 * (a0 + a1)
+        let hint = [0.14f32 * mid_a.cos(), 0.085f32, 0.14f32 * mid_a.sin()]
+        push_oriented_tri(
+            mut verts, mut inds,
+            p0, apex, p1,
+            [i.to_f32() / nf, 0.96f32], [0.5f32, 1.0f32], [(i + 1u32).to_f32() / nf, 0.96f32],
+            hint,
+        )
+    }
+
+    (move verts, move inds)
+}
+
+/// Pushes an organically displaced icosahedral foliage tuft cluster centered at
+/// `(cx, cy, cz)` with radii `(rx, ry, rz)` and deterministic bump phase `seed`.
+/// Blended facet + radial outward normals create rich dappled botanical shading.
+priv fn push_foliage_cluster(
+    mut verts: Vec<Scene3DVertex>,
+    mut inds: Vec<u16>,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    yaw: f32,
+    seed: f32,
+) {
+    // Unit icosahedron base directions (phi = (1 + sqrt(5)) / 2, norm = 1 / sqrt(1 + phi^2))
+    let a = 0.5257311121191336f32
+    let b = 0.8506508083520400f32
+    let raw_dirs: [[f32; 3]; 12] = [
+        [-a,  b, 0.0f32], [ a,  b, 0.0f32], [-a, -b, 0.0f32], [ a, -b, 0.0f32],
+        [0.0f32, -a,  b], [0.0f32,  a,  b], [0.0f32, -a, -b], [0.0f32,  a, -b],
+        [ b, 0.0f32, -a], [ b, 0.0f32,  a], [-b, 0.0f32, -a], [-b, 0.0f32,  a],
+    ]
+    let faces: [[u64; 3]; 20] = [
+        [0u64, 11u64, 5u64], [0u64, 5u64, 1u64], [0u64, 1u64, 7u64], [0u64, 7u64, 10u64], [0u64, 10u64, 11u64],
+        [1u64, 5u64, 9u64],  [5u64, 11u64, 4u64], [11u64, 10u64, 2u64], [10u64, 7u64, 6u64], [7u64, 1u64, 8u64],
+        [3u64, 9u64, 4u64],  [3u64, 4u64, 2u64],  [3u64, 2u64, 6u64],   [3u64, 6u64, 8u64],  [3u64, 8u64, 9u64],
+        [4u64, 9u64, 5u64],  [2u64, 4u64, 11u64], [6u64, 2u64, 10u64],  [8u64, 6u64, 7u64],  [9u64, 8u64, 1u64],
+    ]
+
+    let cyaw = yaw.cos()
+    let syaw = yaw.sin()
+    let pts: [[f32; 3]; 12] = [[0.0f32, 0.0f32, 0.0f32]; 12]
+    let rads: [[f32; 3]; 12] = [[0.0f32, 1.0f32, 0.0f32]; 12]
+
+    for i in 0u64..12u64 {
+        let d = raw_dirs[i]
+        // Rotate unit direction around Y by `yaw` for natural whorl orientation variety
+        let dx = d[0u64] * cyaw - d[2u64] * syaw
+        let dy = d[1u64]
+        let dz = d[0u64] * syaw + d[2u64] * cyaw
+
+        // Organic radial displacement in [0.85, 1.15] so cluster stays strictly star-convex
+        let wave = 0.09f32 * (seed + dx * 3.7f32 + dy * 2.9f32).sin()
+            + 0.06f32 * (seed * 1.7f32 - dz * 4.1f32 + dy * 3.3f32).cos()
+        let bump = 1.0f32 + wave
+        let px = cx + dx * rx * bump
+        let py = arch_clamp(cy + dy * ry * bump, 0.0f32, 2.0f32)
+        let pz = cz + dz * rz * bump
+        pts[i] = [px, py, pz]
+        rads[i] = v3_norm_or([dx / rx, dy / ry, dz / rz], [dx, dy, dz])
+    }
+
+    let center = [cx, cy, cz]
+    for f_idx in 0u64..20u64 {
+        let tri = faces[f_idx]
+        let p0 = pts[tri[0u64]]
+        let p1 = pts[tri[1u64]]
+        let p2 = pts[tri[2u64]]
+
+        let raw_n = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+        let centroid = v3_scale(v3_add(v3_add(p0, p1), p2), 0.33333334f32)
+        let out_vec = v3_sub(centroid, center)
+        let flip = v3_dot(raw_n, out_vec) < 0.0f32
+        let face_n = if flip {
+            v3_norm_or(v3_scale(raw_n, -1.0f32), v3_norm_or(out_vec, [0.0f32, 1.0f32, 0.0f32]))
+        } else {
+            v3_norm_or(raw_n, v3_norm_or(out_vec, [0.0f32, 1.0f32, 0.0f32]))
+        }
+
+        // Blend 72% crisp facet normal + 28% radial normal for leafy dappled highlights
+        let n0 = v3_norm_or(v3_add(v3_scale(face_n, 0.72f32), v3_scale(rads[tri[0u64]], 0.28f32)), face_n)
+        let n1 = v3_norm_or(v3_add(v3_scale(face_n, 0.72f32), v3_scale(rads[tri[1u64]], 0.28f32)), face_n)
+        let n2 = v3_norm_or(v3_add(v3_scale(face_n, 0.72f32), v3_scale(rads[tri[2u64]], 0.28f32)), face_n)
+
+        let base = verts.len().to_u16()
+        verts.push(Scene3DVertex { pos: p0, normal: n0, uv: [0.5f32 + 0.5f32 * p0[0u64], 1.0f32 - 0.5f32 * p0[1u64]] })
+        verts.push(Scene3DVertex { pos: p1, normal: n1, uv: [0.5f32 + 0.5f32 * p1[0u64], 1.0f32 - 0.5f32 * p1[1u64]] })
+        verts.push(Scene3DVertex { pos: p2, normal: n2, uv: [0.5f32 + 0.5f32 * p2[0u64], 1.0f32 - 0.5f32 * p2[1u64]] })
+        if flip {
+            inds.push(base); inds.push(base + 2u16); inds.push(base + 1u16)
+        } else {
+            inds.push(base); inds.push(base + 1u16); inds.push(base + 2u16)
+        }
+    }
+}
+
+/// 5. Sculpted Mediterranean cypress / olive foliage canopy spanning `y in [0, +2.0]`,
+/// tapering organically from a `~0.55` lower belly to a pointed crown at `y = 2.0`,
+/// composed of layered golden-angle displaced foliage whorls around a sealed inner core.
+pub fn build_cypress_tree_mesh() -> (Vec<Scene3DVertex>, Vec<u16>) {
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(1800u64)
+    let inds: Vec<u16> = Vec.with_capacity(2048u64)
+
+    // 1. Sealed inner organic cypress foliage core so there are no pinholes between tufts
+    let core_sides = 8u32
+    push_poly_cap(mut verts, mut inds, core_sides, 0.2f32, 0.0f32, 0.22f32, false)
+    push_faceted_ring(mut verts, mut inds, core_sides, 0.2f32, 0.00f32, 0.22f32, 0.35f32, 0.38f32, 0.00f32, 0.18f32)
+    push_faceted_ring(mut verts, mut inds, core_sides, 0.2f32, 0.35f32, 0.38f32, 0.80f32, 0.34f32, 0.18f32, 0.40f32)
+    push_faceted_ring(mut verts, mut inds, core_sides, 0.2f32, 0.80f32, 0.34f32, 1.30f32, 0.24f32, 0.40f32, 0.65f32)
+    push_faceted_ring(mut verts, mut inds, core_sides, 0.2f32, 1.30f32, 0.24f32, 1.72f32, 0.12f32, 0.65f32, 0.86f32)
+    // Pointed crown tip meeting exact y = 2.0
+    let nf = core_sides.to_f32()
+    let crown_apex = [0.0f32, 2.0f32, 0.0f32]
+    for i in 0u32..core_sides {
+        let a0 = 0.2f32 + ARCH_TWO_PI * (i.to_f32() / nf)
+        let a1 = 0.2f32 + ARCH_TWO_PI * ((i + 1u32).to_f32() / nf)
+        let p0 = [0.12f32 * a0.cos(), 1.72f32, 0.12f32 * a0.sin()]
+        let p1 = [0.12f32 * a1.cos(), 1.72f32, 0.12f32 * a1.sin()]
+        let mid_a = 0.5f32 * (a0 + a1)
+        push_oriented_tri(
+            mut verts, mut inds,
+            p0, crown_apex, p1,
+            [i.to_f32() / nf, 0.86f32], [0.5f32, 1.0f32], [(i + 1u32).to_f32() / nf, 0.86f32],
+            [0.28f32 * mid_a.cos(), 0.12f32, 0.28f32 * mid_a.sin()],
+        )
+    }
+
+    // 2. Layered organic foliage whorls arranged in golden-angle phyllotaxis (~137.5 deg)
+    // 24 staggered whorls from lower skirt up to upper spire, plus 1 pointed apical tuft.
+    let golden_angle = 2.39996323f32
+    let num_whorls = 24u32
+    for k in 0u32..num_whorls {
+        let t = (k.to_f32() + 0.5f32) / num_whorls.to_f32() // in (0, 1)
+        let cy = 0.18f32 + t * 1.56f32 // spans y in [0.21, 1.71]
+
+        // Flame-shaped Tuscan cypress silhouette envelope:
+        // swells rapidly to full ~0.55 outer belly around t = 0.20..0.35, then tapers cleanly
+        let belly = if t < 0.24f32 {
+            let u = t / 0.24f32
+            0.78f32 + 0.22f32 * (u * ARCH_PI * 0.5f32).sin()
+        } else {
+            let u = (t - 0.24f32) / 0.76f32
+            (1.0f32 - u * 0.78f32) * (1.0f32 - 0.22f32 * u * u)
+        }
+
+        let ang = k.to_f32() * golden_angle
+        let orbit_r = 0.27f32 * belly * (0.90f32 + 0.14f32 * (k.to_f32() * 1.9f32).sin())
+        let sway_x = 0.025f32 * (t * ARCH_PI).sin()
+        let sway_z = -0.020f32 * (t * ARCH_TWO_PI).sin()
+        let cx = sway_x + orbit_r * ang.cos()
+        let cz = sway_z + orbit_r * ang.sin()
+
+        let tuft_r = (0.11f32 + 0.16f32 * belly) * (0.92f32 + 0.12f32 * (k.to_f32() * 2.7f32).cos())
+        let tuft_ry = tuft_r * 1.18f32
+        push_foliage_cluster(
+            mut verts, mut inds,
+            cx, cy, cz,
+            tuft_r, tuft_ry, tuft_r * 0.94f32,
+            ang + 0.35f32 * k.to_f32(),
+            k.to_f32() * 1.37f32 + 0.41f32,
+        )
+    }
+
+    // 3. Elongated apical foliage tuft crowning the cypress spire near y = 1.80..1.98
+    push_foliage_cluster(
+        mut verts, mut inds,
+        0.008f32, 1.81f32, -0.006f32,
+        0.105f32, 0.155f32, 0.105f32,
+        0.7f32, 7.25f32,
+    )
+
+    (move verts, move inds)
+}

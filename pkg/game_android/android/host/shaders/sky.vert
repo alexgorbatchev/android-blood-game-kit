@@ -16,6 +16,7 @@ layout(set = 0, binding = 0) uniform FrameUbo {
     vec4 atmo_sky_horiz_exp;
     vec4 atmo_gnd_amb_bloom;
     vec4 atmo_sky_params;
+    vec4 screen_params;
 } ubo;
 
 layout(location = 0) out vec2 v_ndc;

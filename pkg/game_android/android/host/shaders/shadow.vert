@@ -2,6 +2,7 @@
 
 layout(push_constant) uniform ShadowPc {
     mat4 light_vp;
+    vec4 light_pos_skip; // xyz = point light pos, w > 0 enables Pass 2 point-shadow skip & lantern saucer pull-in
 } pc;
 
 // Per-vertex (binding 0)
@@ -23,6 +24,14 @@ vec3 quat_rotate(vec4 q, vec3 v) {
 
 void main() {
     uint shape_flags = floatBitsToUint(in_inst_pos_shape.w);
+    if (pc.light_pos_skip.w > 0.0) {
+        uint mat_id = (shape_flags >> 12u) & 0xFu;
+        if (mat_id == 7u || length(in_inst_pos_shape.xyz - pc.light_pos_skip.xyz) < pc.light_pos_skip.w) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
+    }
+
     uint shape = shape_flags & 0xFFu;
     vec3 sc = in_inst_scale_col.xyz;
 
@@ -39,5 +48,14 @@ void main() {
     }
 
     vec3 world_pos = in_inst_pos_shape.xyz + quat_rotate(in_inst_quat, local_pos);
+    // Pass 2 point shadow: keep the lantern's 4 vertical corner struts & pyramidal roof cap intact so they cast
+    // crisp radial & roof shadows, while pulling only the wide bottom saucer inward to post radius.
+    if (pc.light_pos_skip.w > 0.0) {
+        vec3 d_l = world_pos - pc.light_pos_skip.xyz;
+        float r_xz = length(d_l.xz);
+        if (d_l.y < -0.13 && d_l.y > -0.38 && r_xz > 0.11 && r_xz < 0.38) {
+            world_pos.xz = pc.light_pos_skip.xz + d_l.xz * (0.11 / r_xz);
+        }
+    }
     gl_Position = pc.light_vp * vec4(world_pos, 1.0);
 }

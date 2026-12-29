@@ -19,7 +19,7 @@ test "Scene3DAtmosphere studio_default disables skybox and sets studio defaults"
     assert atmo_approx(s.sun_color_size[0], 1.0f32)
     assert atmo_approx(s.sun_color_size[1], 0.96f32)
     assert atmo_approx(s.sun_color_size[2], 0.88f32)
-    assert atmo_approx(s.sun_color_size[3], 0.9985f32)
+    assert atmo_approx(s.sun_color_size[3], 0.99982f32)
 
     assert atmo_approx(s.moon_dir_intensity[3], 0.0f32)
     assert atmo_approx(s.moon_color_stars[3], 0.0f32)

@@ -1,0 +1,287 @@
+namespace game_render
+
+priv fn mesh_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn mesh_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn mesh_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+/// Validates every invariant required for GPU upload and PBR shading:
+/// - non-empty vertices and triangle-aligned indices, well under 65535 vertices
+/// - all positions and UVs finite
+/// - all normals finite and unit-length
+/// - every index in bounds
+/// - every triangle has non-zero area and outward CCW winding (`dot(cross(b-a, c-a), avg_normal) > 0`)
+priv fn assert_valid_mesh(verts: view Vec<Scene3DVertex>, inds: view Vec<u16>) {
+    assert verts.len() > 0u64
+    assert verts.len() < 65535u64
+    assert inds.len() > 0u64
+    assert (inds.len() % 3u64) == 0u64
+
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        assert v.pos[0u64].is_finite() && v.pos[1u64].is_finite() && v.pos[2u64].is_finite()
+        assert v.uv[0u64].is_finite() && v.uv[1u64].is_finite()
+        assert v.normal[0u64].is_finite() && v.normal[1u64].is_finite() && v.normal[2u64].is_finite()
+        let nlen = mesh_v3_dot(v.normal, v.normal).sqrt()
+        assert (nlen - 1.0f32).abs() < 1e-3f32
+    }
+
+    let tri_count = inds.len() / 3u64
+    for t in 0u64..tri_count {
+        let i0 = inds[t * 3u64].to_u64()
+        let i1 = inds[t * 3u64 + 1u64].to_u64()
+        let i2 = inds[t * 3u64 + 2u64].to_u64()
+        assert i0 < verts.len() && i1 < verts.len() && i2 < verts.len()
+
+        let v0 = verts[i0]
+        let v1 = verts[i1]
+        let v2 = verts[i2]
+        let e1 = mesh_v3_sub(v1.pos, v0.pos)
+        let e2 = mesh_v3_sub(v2.pos, v0.pos)
+        let cross = mesh_v3_cross(e1, e2)
+        let avg_n = [
+            (v0.normal[0u64] + v1.normal[0u64] + v2.normal[0u64]) * 0.33333334f32,
+            (v0.normal[1u64] + v1.normal[1u64] + v2.normal[1u64]) * 0.33333334f32,
+            (v0.normal[2u64] + v1.normal[2u64] + v2.normal[2u64]) * 0.33333334f32,
+        ]
+        assert mesh_v3_dot(cross, avg_n) > 1e-8f32
+    }
+}
+
+priv fn mesh_bounds(verts: view Vec<Scene3DVertex>) -> ([f32; 3], [f32; 3]) {
+    let min_x = verts[0u64].pos[0u64]
+    let min_y = verts[0u64].pos[1u64]
+    let min_z = verts[0u64].pos[2u64]
+    let max_x = min_x
+    let max_y = min_y
+    let max_z = min_z
+    for i in 1u64..verts.len() {
+        let p = verts[i].pos
+        if p[0u64] < min_x { min_x = p[0u64] }
+        if p[1u64] < min_y { min_y = p[1u64] }
+        if p[2u64] < min_z { min_z = p[2u64] }
+        if p[0u64] > max_x { max_x = p[0u64] }
+        if p[1u64] > max_y { max_y = p[1u64] }
+        if p[2u64] > max_z { max_z = p[2u64] }
+    }
+    ([min_x, min_y, min_z], [max_x, max_y, max_z])
+}
+
+test "shape_with_mat packs material IDs in bits 12..15 without clobbering slot, flags, or texture" {
+    assert MAT_SHIFT == 12u32
+    assert SCENE3D_MAT_MASK == 0xFu32
+    assert MAT_DEFAULT == 0u32
+    assert MAT_TRAVERTINE == 1u32
+    assert MAT_FLAGSTONE == 2u32
+    assert MAT_WATER == 3u32
+    assert MAT_BRUSHED_GOLD == 4u32
+    assert MAT_WROUGHT_IRON == 5u32
+    assert MAT_FOLIAGE == 6u32
+    assert MAT_FROSTED_GLASS == 7u32
+    assert MAT_WOOD == 8u32
+    assert MAT_TERRACOTTA == 9u32
+
+    let base = shape_with_tex(42u32 | FLAG_FLOOR_GRID | FLAG_CAST_SHADOW | FLAG_ALPHA_BLEND | FLAG_UNLIT, 27u32)
+    let with_gold = shape_with_mat(base, MAT_BRUSHED_GOLD)
+
+    // Material extracted from bits 12..15
+    assert ((with_gold >> MAT_SHIFT) & SCENE3D_MAT_MASK) == MAT_BRUSHED_GOLD
+    // Mesh slot (bits 0..7) preserved
+    assert (with_gold & 0xFFu32) == 42u32
+    // All flags (bits 8..11) preserved
+    assert (with_gold & FLAG_FLOOR_GRID) != 0u32
+    assert (with_gold & FLAG_CAST_SHADOW) != 0u32
+    assert (with_gold & FLAG_ALPHA_BLEND) != 0u32
+    assert (with_gold & FLAG_UNLIT) != 0u32
+    // Texture slot (bits 16..20) preserved
+    assert ((with_gold >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 27u32
+
+    // Overwriting material ID replaces only bits 12..15 cleanly
+    let replaced = shape_with_mat(with_gold, MAT_TERRACOTTA)
+    assert ((replaced >> MAT_SHIFT) & SCENE3D_MAT_MASK) == MAT_TERRACOTTA
+    assert (replaced & 0xFFu32) == 42u32
+    assert ((replaced >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 27u32
+
+    // Out-of-range material ID masks to 4 bits without bleeding into texture slot
+    let masked = shape_with_mat(base, 0xFFu32)
+    assert ((masked >> MAT_SHIFT) & SCENE3D_MAT_MASK) == 0xFu32
+    assert ((masked >> TEX_SHIFT) & SCENE3D_TEX_MASK) == 27u32
+}
+
+test "build_beveled_box_mesh produces watertight chamfered unit box with 45 deg and corner normals" {
+    let (verts, inds) = build_beveled_box_mesh(0.10f32)
+    assert_valid_mesh(verts, inds)
+
+    // 6 faces (24v, 12t) + 12 bevel strips (48v, 24t) + 8 corner tris (24v, 8t) = 96v, 44t
+    assert verts.len() == 96u64
+    assert inds.len() == 132u64
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert (bmin[0u64] + 1.0f32).abs() < 1e-4f32 && (bmax[0u64] - 1.0f32).abs() < 1e-4f32
+    assert (bmin[1u64] + 1.0f32).abs() < 1e-4f32 && (bmax[1u64] - 1.0f32).abs() < 1e-4f32
+    assert (bmin[2u64] + 1.0f32).abs() < 1e-4f32 && (bmax[2u64] - 1.0f32).abs() < 1e-4f32
+
+    // Verify we have flat axis normals, 45-degree edge normals, and diagonal corner normals
+    let axis_verts = 0u32
+    let edge_verts = 0u32
+    let corner_verts = 0u32
+    for i in 0u64..verts.len() {
+        let n = verts[i].normal
+        let nz = (if n[0u64].abs() > 0.1f32 { 1u32 } else { 0u32 })
+            + (if n[1u64].abs() > 0.1f32 { 1u32 } else { 0u32 })
+            + (if n[2u64].abs() > 0.1f32 { 1u32 } else { 0u32 })
+        if nz == 1u32 { axis_verts = axis_verts + 1u32 }
+        else if nz == 2u32 { edge_verts = edge_verts + 1u32 }
+        else if nz == 3u32 { corner_verts = corner_verts + 1u32 }
+    }
+    assert axis_verts == 24u32
+    assert edge_verts == 48u32
+    assert corner_verts == 24u32
+
+    // Clamped extremes and NaN stay valid
+    let (v_lo, i_lo) = build_beveled_box_mesh(0.0f32)
+    assert_valid_mesh(v_lo, i_lo)
+    let (v_hi, i_hi) = build_beveled_box_mesh(5.0f32)
+    assert_valid_mesh(v_hi, i_hi)
+    let (v_nan, i_nan) = build_beveled_box_mesh(0.0f32 / 0.0f32)
+    assert_valid_mesh(v_nan, i_nan)
+}
+
+test "build_fluted_column_mesh builds Attic base, fluted shaft, and flared capital" {
+    let (verts, inds) = build_fluted_column_mesh(16u32)
+    assert_valid_mesh(verts, inds)
+    assert verts.len() >= 1000u64 && verts.len() <= 3500u64
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert (bmin[1u64] + 1.0f32).abs() < 1e-4f32
+    assert (bmax[1u64] - 1.0f32).abs() < 1e-4f32
+    // Capital/plinth flare exceeds 1.18 radius
+    assert bmax[0u64] > 1.18f32 && bmin[0u64] < -1.18f32
+    assert bmax[2u64] > 1.18f32 && bmin[2u64] < -1.18f32
+
+    // Mid-shaft has carved sinusoidal flute radius variation and tangential normal deflection
+    let mid_r_min = 10.0f32
+    let mid_r_max = 0.0f32
+    let max_tan_dot = 0.0f32
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        if p[1u64].abs() < 0.25f32 {
+            let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+            if r < mid_r_min { mid_r_min = r }
+            if r > mid_r_max { mid_r_max = r }
+            if r > 1e-4f32 {
+                let tx = -p[2u64] / r
+                let tz = p[0u64] / r
+                let td = (verts[i].normal[0u64] * tx + verts[i].normal[2u64] * tz).abs()
+                if td > max_tan_dot { max_tan_dot = td }
+            }
+        }
+    }
+    assert (mid_r_max - mid_r_min) > 0.045f32
+    assert max_tan_dot > 0.20f32
+
+    // Flute clamping at lower and upper bounds stays valid
+    let (v_min, i_min) = build_fluted_column_mesh(2u32)
+    assert_valid_mesh(v_min, i_min)
+    let (v_max, i_max) = build_fluted_column_mesh(40u32)
+    assert_valid_mesh(v_max, i_max)
+}
+
+test "build_arch_vault_mesh frames semicircular opening inside rectangular spandrel with keystone" {
+    let (verts, inds) = build_arch_vault_mesh(24u32)
+    assert_valid_mesh(verts, inds)
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert (bmin[0u64] + 1.0f32).abs() < 1e-4f32 && (bmax[0u64] - 1.0f32).abs() < 1e-4f32
+    assert bmin[1u64].abs() < 1e-4f32 && (bmax[1u64] - 1.0f32).abs() < 1e-4f32
+    // Keystone protrudes slightly past z = ±0.50 spandrel face
+    assert bmin[2u64] < -0.55f32 && bmax[2u64] > 0.55f32
+
+    // Center opening beneath arch crown (r < 0.62) has no geometry obstructing the doorway
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        let r = (p[0u64] * p[0u64] + p[1u64] * p[1u64]).sqrt()
+        assert r >= 0.62f32
+    }
+
+    // Segment clamping extremes stay valid
+    let (v_lo, i_lo) = build_arch_vault_mesh(4u32)
+    assert_valid_mesh(v_lo, i_lo)
+    let (v_hi, i_hi) = build_arch_vault_mesh(100u32)
+    assert_valid_mesh(v_hi, i_hi)
+}
+
+test "build_lantern_housing_mesh spans saucer to finial with open central orb cage" {
+    let (verts, inds) = build_lantern_housing_mesh()
+    assert_valid_mesh(verts, inds)
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert (bmin[1u64] + 0.65f32).abs() < 1e-3f32
+    assert (bmax[1u64] - 1.0f32).abs() < 1e-3f32
+    // Roof eaves flare out to ~0.68
+    assert bmax[0u64] > 0.65f32 && bmin[0u64] < -0.65f32
+
+    // Central lantern chamber (y in [-0.30, +0.30]) stays open for the glowing glass orb (r > 0.38)
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        if p[1u64] > -0.30f32 && p[1u64] < 0.30f32 {
+            let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+            assert r > 0.38f32
+        }
+    }
+}
+
+test "build_cypress_tree_mesh creates organic tapered foliage canopy with varied outward normals" {
+    let (verts, inds) = build_cypress_tree_mesh()
+    assert_valid_mesh(verts, inds)
+    assert verts.len() >= 800u64 && verts.len() <= 4000u64
+
+    let (bmin, bmax) = mesh_bounds(verts)
+    assert bmin[1u64] >= -1e-4f32 && bmin[1u64] < 0.05f32
+    assert (bmax[1u64] - 2.0f32).abs() < 1e-3f32
+
+    // Lower belly radius around ~0.50-0.62, upper crown much narrower
+    let belly_r = 0.0f32
+    let crown_r = 0.0f32
+    for i in 0u64..verts.len() {
+        let p = verts[i].pos
+        let r = (p[0u64] * p[0u64] + p[2u64] * p[2u64]).sqrt()
+        if p[1u64] >= 0.30f32 && p[1u64] <= 0.85f32 && r > belly_r {
+            belly_r = r
+        }
+        if p[1u64] >= 1.75f32 && r > crown_r {
+            crown_r = r
+        }
+    }
+    assert belly_r > 0.45f32 && belly_r < 0.70f32
+    assert crown_r < belly_r * 0.45f32
+
+    // Normals cover all horizontal quadrants plus upward and downward leaf facets
+    let has_pos_y = false
+    let has_neg_y = false
+    let has_pos_x = false
+    let has_neg_x = false
+    let has_pos_z = false
+    let has_neg_z = false
+    for i in 0u64..verts.len() {
+        let n = verts[i].normal
+        if n[1u64] > 0.5f32 { has_pos_y = true }
+        if n[1u64] < -0.5f32 { has_neg_y = true }
+        if n[0u64] > 0.6f32 { has_pos_x = true }
+        if n[0u64] < -0.6f32 { has_neg_x = true }
+        if n[2u64] > 0.6f32 { has_pos_z = true }
+        if n[2u64] < -0.6f32 { has_neg_z = true }
+    }
+    assert has_pos_y && has_neg_y && has_pos_x && has_neg_x && has_pos_z && has_neg_z
+}

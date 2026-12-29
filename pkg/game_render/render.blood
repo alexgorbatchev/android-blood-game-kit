@@ -14,8 +14,21 @@ pub const FLAG_FLOOR_GRID: u32 = 0x100u32
 pub const FLAG_CAST_SHADOW: u32 = 0x200u32
 pub const FLAG_ALPHA_BLEND: u32 = 0x400u32
 pub const FLAG_UNLIT: u32 = 0x800u32
+pub const MAT_SHIFT: u32 = 12u32
+pub const SCENE3D_MAT_MASK: u32 = 0xFu32
 pub const TEX_SHIFT: u32 = 16u32
 pub const SCENE3D_TEX_MASK: u32 = 0x1Fu32
+
+pub const MAT_DEFAULT: u32 = 0u32
+pub const MAT_TRAVERTINE: u32 = 1u32
+pub const MAT_FLAGSTONE: u32 = 2u32
+pub const MAT_WATER: u32 = 3u32
+pub const MAT_BRUSHED_GOLD: u32 = 4u32
+pub const MAT_WROUGHT_IRON: u32 = 5u32
+pub const MAT_FOLIAGE: u32 = 6u32
+pub const MAT_FROSTED_GLASS: u32 = 7u32
+pub const MAT_WOOD: u32 = 8u32
+pub const MAT_TERRACOTTA: u32 = 9u32
 
 @repr(C)
 @derive(Copy)
@@ -57,7 +70,7 @@ pub struct PointLight {
 @derive(Copy)
 pub struct Scene3DAtmosphere {
     pub sun_dir_intensity: [f32; 4] = [0.46f32, 0.82f32, 0.34f32, 2.8f32]
-    pub sun_color_size: [f32; 4] = [1.0f32, 0.96f32, 0.88f32, 0.9985f32]
+    pub sun_color_size: [f32; 4] = [1.0f32, 0.96f32, 0.88f32, 0.99982f32]
     pub moon_dir_intensity: [f32; 4] = [-0.46f32, -0.82f32, -0.34f32, 0.0f32]
     pub moon_color_stars: [f32; 4] = [0.68f32, 0.78f32, 1.0f32, 0.0f32]
     pub sky_zenith_fog: [f32; 4] = [0.06f32, 0.16f32, 0.42f32, 0.008f32]
@@ -143,6 +156,11 @@ pub fn shape_with_tex(shape_flags: u32, tex_slot: u32) -> u32 {
     shape_flags | ((tex_slot & SCENE3D_TEX_MASK) << TEX_SHIFT)
 }
 
+pub fn shape_with_mat(shape_flags: u32, mat_id: u32) -> u32 {
+    let clear_mask = 0xFFFFFFFFu32 ^ (SCENE3D_MAT_MASK << MAT_SHIFT)
+    (shape_flags & clear_mask) | ((mat_id & SCENE3D_MAT_MASK) << MAT_SHIFT)
+}
+
 pub fn rgba_from_rgb_alpha(rgb: u32, alpha: f32) -> u32 {
     let a = if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
     let a_u8 = (a * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
@@ -208,7 +226,7 @@ pub fn Scene3DAtmosphere.outdoor(
             clamp_f32(sun_color[0], 0.0f32, 4.0f32),
             clamp_f32(sun_color[1], 0.0f32, 4.0f32),
             clamp_f32(sun_color[2], 0.0f32, 4.0f32),
-            0.9985f32,
+            0.99982f32,
         ],
         moon_dir_intensity: [md[0], md[1], md[2], clamp_f32(moon_intensity, 0.0f32, 10.0f32)],
         moon_color_stars: [

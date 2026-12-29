@@ -4,7 +4,7 @@ layout(set = 0, binding = 0) uniform FrameUbo {
     mat4 view_proj;
     mat4 inv_view_proj;
     mat4 light_vp;
-    vec4 eye_and_flags;   // xyz = eye pos, w = uintBitsToFloat(flags: bits 0..1 rot, bit 2 encoded, bit 3 shadows, bit 4 shadow_is_moon)
+    vec4 eye_and_flags;   // xyz = eye pos, w = uintBitsToFloat(flags)
     vec4 light_dir_amb;   // xyz = normalized key light dir, w = ambient strength
     vec4 point_pos_radius[4];
     vec4 point_col_int[4];
@@ -16,6 +16,7 @@ layout(set = 0, binding = 0) uniform FrameUbo {
     vec4 atmo_sky_horiz_exp;
     vec4 atmo_gnd_amb_bloom;
     vec4 atmo_sky_params;
+    vec4 screen_params;
 } ubo;
 
 // Per-vertex (binding 0)
@@ -50,6 +51,13 @@ vec3 srgb_to_linear(vec3 c) {
 }
 
 void main() {
+    uint pc_flags = floatBitsToUint(ubo.eye_and_flags.w);
+    // During Pass 3 cubemap capture, skip orb, gold collar & central pedestal (< 1.45m from probe (0, 2.25, 0))
+    if ((pc_flags & 32u) != 0u && length(in_inst_pos_shape.xyz - ubo.eye_and_flags.xyz) < 1.45) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
     uint shape_flags = floatBitsToUint(in_inst_pos_shape.w);
     uint shape = shape_flags & 0xFFu;
     vec3 sc = in_inst_scale_col.xyz;
@@ -90,10 +98,9 @@ void main() {
     float alpha = float(rgba & 0xFFu) / 255.0;
     v_base_color = vec4(srgb_to_linear(srgb), alpha);
 
-    uint pc_flags = floatBitsToUint(ubo.eye_and_flags.w);
     v_flags = (pc_flags & 0xFFu) | (shape_flags & 0xFFFFFF00u);
 
-    v_light_clip = ubo.light_vp * vec4(world_pos + world_nrm * 0.025, 1.0);
+    v_light_clip = ubo.light_vp * vec4(world_pos + world_nrm * 0.014, 1.0);
 
     vec4 clip = ubo.view_proj * vec4(world_pos, 1.0);
     uint rot = pc_flags & 3u;

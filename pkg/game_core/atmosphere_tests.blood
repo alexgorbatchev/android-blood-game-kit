@@ -113,12 +113,13 @@ test "sun arc moves east to high south noon to west and below horizon at night" 
     // Noon is high on the southern arc (+Z) and brighter than golden hour.
     assert noon.sun_dir.y > 0.75f32
     assert noon.sun_dir.z > 0.2f32
-    assert noon.sun_intensity > 3.0f32 && noon.sun_intensity < 3.9f32
+    assert noon.sun_intensity > 6.0f32 && noon.sun_intensity < 6.8f32
 
-    // Golden Hour is low in the west (-X) with warm amber light around ~2.2 intensity.
+    // Golden Hour is low in the west (-X) with punchy HDR amber light.
     assert golden.sun_dir.x < -0.7f32
     assert golden.sun_dir.y > 0.05f32 && golden.sun_dir.y < 0.30f32
-    assert golden.sun_intensity > 1.8f32 && golden.sun_intensity < 2.7f32
+    assert golden.sun_intensity > 3.8f32 && golden.sun_intensity < 4.6f32
+    assert noon.sun_intensity > golden.sun_intensity
 
     // Dusk and Midnight are below the horizon with zero sun intensity and zero sun color.
     assert dusk.sun_dir.y < 0.0f32
@@ -143,13 +144,17 @@ test "sun warmth, sky scattering, and haze shift physically across presets" {
     assert noon.sun_color[2u64] > golden.sun_color[2u64] + 0.4f32
     assert golden.sun_color[2u64] > dawn.sun_color[2u64]
 
-    // Noon sky is cobalt/cyan blue; Golden Hour/Dawn horizon glows peach-amber; Dusk is magenta-violet; Midnight is dark navy.
+    // Noon sky is cobalt/cyan blue; Golden Hour/Dawn horizon glows peach-amber;
+    // Dusk is warm Mediterranean twilight amber-cobalt (zero magenta/purple); Midnight is deep dark navy.
     assert noon.sky_zenith[2u64] > noon.sky_zenith[0u64] * 4.0f32
     assert noon.sky_horizon[2u64] > noon.sky_horizon[0u64]
     assert golden.sky_horizon[0u64] > golden.sky_horizon[1u64] && golden.sky_horizon[1u64] > golden.sky_horizon[2u64]
+    assert golden.sky_zenith[2u64] > golden.sky_zenith[1u64] && golden.sky_zenith[1u64] > golden.sky_zenith[0u64]
+    assert golden.sky_zenith[0u64] > 0.06f32 && golden.sky_zenith[2u64] < 0.25f32
     assert dawn.sky_horizon[0u64] > dawn.sky_horizon[2u64] * 3.0f32
-    assert dusk.sky_horizon[0u64] > dusk.sky_horizon[1u64] && dusk.sky_horizon[2u64] > dusk.sky_horizon[1u64]
-    assert midnight.sky_zenith[2u64] > midnight.sky_zenith[0u64] && midnight.sky_zenith[2u64] < 0.1f32
+    assert dusk.sky_horizon[0u64] > dusk.sky_horizon[1u64] && dusk.sky_horizon[1u64] > dusk.sky_horizon[2u64]
+    assert dusk.sky_zenith[2u64] > dusk.sky_zenith[1u64] && dusk.sky_zenith[1u64] > dusk.sky_zenith[0u64]
+    assert midnight.sky_zenith[2u64] > midnight.sky_zenith[0u64] && midnight.sky_zenith[2u64] < 0.05f32
 
     // Fog haze is denser at dawn, golden hour, and night than at crisp midday.
     assert dawn.fog_density > noon.fog_density * 1.5f32
@@ -176,15 +181,20 @@ test "moon, stars, and lantern factor rise smoothly at dusk and midnight" {
     assert dusk.moon_intensity > 0.25f32
     assert dusk.star_visibility > 0.1f32 && dusk.star_visibility < 0.9f32
 
-    // Midnight puts the moon high overhead with full moonlight, full stars, and full lanterns.
-    assert midnight.moon_dir.y > 0.7f32
-    assert (midnight.moon_color[0u64] - 0.58f32).abs() < 1e-4f32
-    assert (midnight.moon_color[1u64] - 0.72f32).abs() < 1e-4f32
+    // Midnight frames the moon in the West-Northwest sky at ~12-14 deg elevation
+    // with crisp cool moonlight, full stars, and full lanterns.
+    assert midnight.moon_dir.x < -0.92f32
+    assert midnight.moon_dir.y > 0.20f32 && midnight.moon_dir.y < 0.25f32
+    assert midnight.moon_dir.z < -0.08f32
+    assert (midnight.moon_color[0u64] - 0.42f32).abs() < 1e-4f32
+    assert (midnight.moon_color[1u64] - 0.62f32).abs() < 1e-4f32
     assert (midnight.moon_color[2u64] - 1.0f32).abs() < 1e-4f32
-    assert (midnight.moon_intensity - 0.42f32).abs() < 0.03f32
+    assert (midnight.moon_intensity - 0.36f32).abs() < 0.03f32
     assert (midnight.star_visibility - 1.0f32).abs() < 1e-4f32
     assert (midnight.lantern_factor - 1.0f32).abs() < 1e-4f32
-    assert midnight.ambient_scale < noon.ambient_scale * 0.4f32
+    assert (noon.ambient_scale - 0.52f32).abs() < 1e-4f32
+    assert (midnight.ambient_scale - 0.09f32).abs() < 1e-4f32
+    assert midnight.ambient_scale < noon.ambient_scale * 0.25f32
 }
 
 test "all 24 hours produce finite normalized directions and non-degenerate active light" {
@@ -205,7 +215,7 @@ test "all 24 hours produce finite normalized directions and non-degenerate activ
         assert rgb_is_finite_nonneg(s.ground_color)
 
         assert s.sun_intensity.is_finite() && s.sun_intensity >= 0.0f32
-        assert s.moon_intensity.is_finite() && s.moon_intensity >= 0.0f32 && s.moon_intensity <= 0.45f32
+        assert s.moon_intensity.is_finite() && s.moon_intensity >= 0.0f32 && s.moon_intensity <= 0.60f32
         assert s.fog_density.is_finite() && s.fog_density > 0.0f32
         assert s.star_visibility.is_finite() && s.star_visibility >= 0.0f32 && s.star_visibility <= 1.0f32
         assert s.lantern_factor.is_finite() && s.lantern_factor >= 0.0f32 && s.lantern_factor <= 1.0f32
