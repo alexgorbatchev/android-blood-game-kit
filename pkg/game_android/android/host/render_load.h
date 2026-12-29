@@ -6,6 +6,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "render_levels.h"
+
 #define RENDER_LOAD_WINDOW     12u   // frames averaged per decision
 #define RENDER_LOAD_SETTLE     4u    // frames ignored after a change: they were drawn before it
 #define RENDER_LOAD_LATE_MS    18.0f // slower than this is not 60 fps
@@ -14,35 +16,11 @@
 #define RENDER_LOAD_SPARE_MS   10.5f // what one level up may be expected to cost
 #define RENDER_LOAD_UP_WINDOWS 8u
 
-enum {
-    RENDER_CUT_SSGI   = 1u, // no light bounced between surfaces
-    RENDER_CUT_SSR    = 2u, // no reflections of what is on screen; the reflection map stays
-    RENDER_CUT_SIMPLE = 4u, // fewer samples for shadows, clouds and textures
-};
-
-typedef struct RenderLevel {
-    float scale; // share of the screen's resolution
-    uint32_t cuts;
-} RenderLevel;
-
-// What costs least to lose goes first.
-static const RenderLevel k_render_levels[] = {
-    { 1.0f, 0u },
-    { 0.85f, 0u },
-    { 0.7f, 0u },
-    { 0.7f, RENDER_CUT_SSGI },
-    { 0.7f, RENDER_CUT_SSGI | RENDER_CUT_SIMPLE },
-    { 0.6f, RENDER_CUT_SSGI | RENDER_CUT_SIMPLE },
-    { 0.5f, RENDER_CUT_SSGI | RENDER_CUT_SIMPLE | RENDER_CUT_SSR },
-    { 0.42f, RENDER_CUT_SSGI | RENDER_CUT_SIMPLE | RENDER_CUT_SSR },
-    { 0.35f, RENDER_CUT_SSGI | RENDER_CUT_SIMPLE | RENDER_CUT_SSR },
-};
-#define RENDER_LEVELS ((uint32_t)(sizeof(k_render_levels) / sizeof(k_render_levels[0])))
-
 typedef struct RenderLoad {
     uint32_t level;
     float gpu_sum, interval_sum;
     uint32_t frames, settle, calm, since_up, up_wait;
+    bool pinned; // the player chose the level
 } RenderLoad;
 
 #define RENDER_LOAD_INIT { .since_up = 1000u, .up_wait = RENDER_LOAD_UP_WINDOWS }
@@ -61,8 +39,22 @@ static inline float render_load_cost(uint32_t level, float cap) {
     return 0.15f + pixel * scale * scale;
 }
 
+// Holds a level, whatever it costs.
+static inline void render_load_pin(RenderLoad *l, uint32_t level) {
+    l->pinned = true;
+    l->level = level < RENDER_LEVELS ? level : RENDER_LEVELS - 1u;
+}
+
+// Goes back to choosing by itself. It starts at full detail, because the way down is the quick one.
+static inline void render_load_release(RenderLoad *l) {
+    if (!l->pinned) return;
+    *l = (RenderLoad)RENDER_LOAD_INIT;
+    l->settle = RENDER_LOAD_SETTLE;
+}
+
 // `cap` is the resolution the game asked for. Returns true when the level changed.
 static inline bool render_load_frame(RenderLoad *l, float gpu_ms, float interval_ms, float cap) {
+    if (l->pinned) return false;
     // A gap that long is the app coming back, not a slow frame.
     if (!(interval_ms > 0.0f) || interval_ms > 1000.0f) {
         l->frames = 0u;

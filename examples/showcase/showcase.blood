@@ -25,6 +25,8 @@ pub enum Msg {
     // Shared settings & updater
     ToggleShadows,
     ToggleLights,
+    SetDetail(f32),
+    ToggleAutoDetail,
     ToggleSound,
     ToggleMusic,
     UpdateCheck,
@@ -149,6 +151,7 @@ pub struct Model {
 
     pub shadows: bool = true
     pub lights_enabled: bool = true
+    pub detail: game_render.DetailChoice = game_render.DetailChoice {}
     pub paused: bool = false
     pub show_stats: bool = false
     pub menu_open: bool = false
@@ -252,6 +255,9 @@ priv fn apply_store_to_model(mut m: Model, store: game_platform.SaveStore) {
         m.lights_enabled = lg
         m.lab.lights_on = lg
     }
+    if store.get_u32("detail") is .Some(dt) {
+        m.detail.restore(dt)
+    }
     if store.get_bool("muted") is .Some(mu) {
         m.mixer.muted = mu
     }
@@ -288,6 +294,7 @@ priv fn build_state_store(m: Model) -> game_platform.SaveStore {
     store.set_bool("show_stats", m.show_stats)
     store.set_bool("shadows", m.shadows)
     store.set_bool("lights", m.lights_enabled)
+    store.set_u32("detail", m.detail.saved())
     store.set_bool("muted", m.mixer.muted)
     store.set_bool("keep_screen_on", m.lab.keep_screen_on)
     store.set_bool("back_intercept", m.lab.back_intercept)
@@ -924,6 +931,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             m.tilt.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
         }
         .Ortho => {
+            m.ortho.layout(m.vp_w, m.vp_h, m.safe_area)
             lights = m.ortho.point_lights()
             m.ortho.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
         }
@@ -951,6 +959,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
         }
     }
     if !(m.scene is .Water) { m.sea.hide() }
+    m.detail.apply(if m.scene is .Water { m.sea.scene_scale() } else { 1.0f32 })
     m.last_vp = vp
 
     // Append active particles from the shared ParticlePool across all scenes.
@@ -1292,6 +1301,14 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ToggleStats => {
             m.show_stats = !m.show_stats
+            m.settings_dirty = true
+        }
+        .SetDetail(step) => {
+            m.detail.hold(step)
+            m.settings_dirty = true
+        }
+        .ToggleAutoDetail => {
+            m.detail.toggle_auto()
             m.settings_dirty = true
         }
         .ToggleMenu => {
@@ -1926,6 +1943,20 @@ priv fn scene_switcher(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     }
 }
 
+/// Width of the bars at the top and the bottom.
+priv fn panel_width(m: Model) -> f32 {
+    if !is_low_screen(m.vp_w, m.vp_h, m.safe_area) { return game_hud.hud_panel_max_width(m.vp_w, m.safe_area) }
+    let avail = m.vp_w - m.safe_area.left - m.safe_area.right
+    if avail < 780.0f32 { avail } else { 780.0f32 }
+}
+
+priv fn draw_detail_bar(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
+    game_hud.detail_bar(
+        mut v, st, m.detail.shown, game_render.DETAIL_FULL, m.detail.is_auto,
+        { step => Msg.SetDetail(step) }, .ToggleAutoDetail,
+    )
+}
+
 priv fn scene_subtitle(m: Model) -> str {
     let fps_val = if m.stats.seeded { m.stats.fps } else { m.clock.fps_smooth }
     let fps_i = fps_val.round().to_u32()
@@ -2035,6 +2066,7 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             game_hud.toggle_row(mut v, st, "row_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
             game_hud.toggle_row(mut v, st, "row_back", "Back intercept", m.lab.back_intercept, .LabToggleBackIntercept)
         }
+        game_hud.toggle_row(mut v, st, "row_detail", "Automatic detail", m.detail.is_auto, .ToggleAutoDetail)
         game_hud.toggle_row(mut v, st, "row_lights", "Point lights", m.lights_enabled, .ToggleLights)
         game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
         game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
@@ -2100,12 +2132,12 @@ priv fn paint_axis_meter<Msg>(
 }
 
 priv fn draw_sensor_instrument(m: Model, mut v: ui.View<Msg>) {
-    let panel_inner = game_hud.hud_inner_width(m.vp_w, m.safe_area, 10.0f32)
+    let panel_inner = panel_width(m) - 20.0f32
     let raw_bars_w = panel_inner - 90.0f32
     let bars_w = if raw_bars_w < 160.0f32 {
         160.0f32
-    } else if raw_bars_w > 560.0f32 {
-        560.0f32
+    } else if raw_bars_w > 690.0f32 {
+        690.0f32
     } else {
         raw_bars_w
     }
@@ -2403,7 +2435,7 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                     compact_btn(mut v, st, "wp_noon", "Noon", is_noon, .WorldSetPreset(.Noon))
                     compact_btn(mut v, st, "wp_gold", "Golden", is_gold, .WorldSetPreset(.GoldenHour))
                     compact_btn(mut v, st, "wp_night", "Night", is_night, .WorldSetPreset(.Midnight))
-                    compact_btn(mut v, st, "wp_auto", if m.world.tod.auto_cycle { "Auto*" } else { "Auto" }, m.world.tod.auto_cycle, .WorldToggleAutoCycle)
+                    compact_btn(mut v, st, "wp_auto", "24h", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
                     compact_btn(mut v, st, "wp_jmp", "Jump", false, .WorldJump)
                 }
                 game_hud.slider_row(
@@ -2457,7 +2489,8 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let title = m.scene.title()
     let subtitle = scene_subtitle(m)
     let is_wide = is_wide(m)
-    let max_panel_w = game_hud.hud_panel_max_width(m.vp_w, m.safe_area)
+    let is_low = is_low_screen(m.vp_w, m.vp_h, m.safe_area)
+    let max_panel_w = panel_width(m)
 
     v.stack("showcase_root_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // World-space floating callouts projected through the active scene's view-projection matrix.
@@ -2495,7 +2528,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
 
         // Non-blocking toast notification pills (Checkpoints, Backups, i18n, Time presets).
         if m.toasts.active_count() > 0u64 {
-            game_hud.toast_overlay(mut v, m.toasts, m.safe_area.top + 114.0f32)
+            game_hud.toast_overlay(mut v, m.toasts, m.safe_area.top + top_chrome_height(m.vp_w, m.vp_h, m.safe_area) + 18.0f32)
         }
 
         v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, align: .Center, pad: m.safe_area.to_insets() }) { mut v =>
@@ -2515,7 +2548,15 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                     .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
                 )
 
-                scene_switcher(m, mut v, st)
+                if is_low {
+                    v.row("tabs_and_detail", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                        v.col("tabs", ui.Box { w: .Fill }) { mut v => scene_switcher(m, mut v, st) }
+                        v.col("detail", ui.Box { w: .Fixed { pt: 350.0f32 } }) { mut v => draw_detail_bar(m, mut v, st) }
+                    }
+                } else {
+                    scene_switcher(m, mut v, st)
+                    draw_detail_bar(m, mut v, st)
+                }
 
                 if m.menu_open {
                     draw_tweaks_menu(m, mut v, st)

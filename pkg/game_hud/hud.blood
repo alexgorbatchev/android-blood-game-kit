@@ -228,6 +228,64 @@ pub fn slider_row<Msg: std.Clone>(
     }
 }
 
+/// "Detail Full" at the top step, "Detail 4/9" below it.
+pub fn detail_label(step: u32, steps: u32) -> str {
+    if step >= steps { "Detail Full" } else { "Detail ${step}/${steps}" }
+}
+
+/// A bar for the scene itself: how much detail the 3D scene is drawn with, and whether the renderer
+/// chooses that. `step` is `Scene3D.detail()` and `steps` is `DETAIL_FULL`. While `auto_on`, the slider
+/// follows the renderer. Turn automatic detail off when `on_change` arrives.
+pub fn detail_bar<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    step: u32,
+    steps: u32,
+    auto_on: bool,
+    on_change: |f32| -> Msg,
+    move on_auto: Msg,
+) {
+    let label = detail_label(step, steps)
+    let spec = ui.kit.SliderSpec { min: 1.0f32, max: steps.to_f32(), step: 1.0f32, width: DETAIL_SLIDER_WIDTH }
+    // The panel's own height goes to the slider, so that a finger beside the thumb still takes hold of it.
+    let bar = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141923u32, 0.88f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12f32)),
+        border_w: 1.0f32,
+        radius: 7.0f32,
+        pad: ui.Insets { left: 10.0f32, top: 1.0f32, right: 10.0f32, bottom: 1.0f32, specified: true },
+    })
+    let grip = v.style(ui.Style {
+        pad: ui.Insets { left: DETAIL_GRIP, top: 7.0f32, right: DETAIL_GRIP, bottom: 7.0f32, specified: true },
+    })
+    v.row("detail_bar", ui.Box { w: .Fill, align: .Center, style: bar }) { mut v =>
+        v.col("lbl", ui.Box { w: .Fill }) { mut v =>
+            v.text("t", label, st.label)
+        }
+        v.row("grip", ui.Box { w: .Hug, h: .Hug, style: grip }) { mut v =>
+            v.on_drag { ev =>
+                if ev.kind is .Cancel { return .None }
+                let next = detail_step_at(ev.x - ev.rect.x - DETAIL_GRIP, steps)
+                if next == step { .None } else { .Some(on_change(next.to_f32())) }
+            }
+            ui.kit.slider(mut v, "sl", label, step.to_f32(), spec, .Dark, on_change)
+        }
+        hud_button(mut v, st, "auto", "Auto", auto_on, false, move on_auto)
+    }
+}
+
+const DETAIL_SLIDER_WIDTH: f32 = 170.0f32
+/// How far beside the track a finger still takes hold of the slider.
+const DETAIL_GRIP: f32 = 12.0f32
+
+/// The step under a finger `x` points from the left end of the slider.
+fn detail_step_at(x: f32, steps: u32) -> u32 {
+    // Half a thumb at each end, as in `ui.kit.slider`.
+    let ratio = (x - 8.0f32) / (DETAIL_SLIDER_WIDTH - 16.0f32)
+    let clamped = if !(ratio > 0.0f32) { 0.0f32 } else if ratio > 1.0f32 { 1.0f32 } else { ratio }
+    1u32 + (clamped * (steps.to_f32() - 1.0f32)).round().to_u32()
+}
+
 pub fn segment_row<Msg>(
     mut v: ui.View<Msg>,
     st: Styles,

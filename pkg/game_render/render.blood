@@ -144,12 +144,21 @@ pub const STATUS_READY: u32 = 1u32
 /// The graphics driver rejected a shader. The scene will not appear.
 pub const STATUS_FAILED: u32 = 2u32
 
+/// The renderer chooses: on Android it gives up detail while the GPU cannot keep 60 frames a second.
+pub const DETAIL_AUTO: u32 = 0u32
+/// The highest step of `Scene3D.set_detail`: everything on, at the screen's own resolution.
+pub const DETAIL_FULL: u32 = 9u32
+
 extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
     fn set_lights(lights: [PointLight]) = "game_render_set_lights"
     fn set_atmosphere(atmo: Scene3DAtmosphere) = "game_render_set_atmosphere"
     /// Share of the screen's resolution at which the scene is drawn, 0.25..1. The interface stays sharp.
     fn set_scale(scale: f32) = "game_render_set_scale"
+    /// `DETAIL_AUTO`, or a step from 1 (least) to `DETAIL_FULL` that is held whatever it costs.
+    fn set_detail(step: u32) = "game_render_set_detail"
+    /// The step the scene is drawn at now, 1..`DETAIL_FULL`.
+    fn detail() -> u32 = "game_render_detail"
     /// Whether the scene can be drawn yet: `STATUS_LOADING`, `STATUS_READY` or `STATUS_FAILED`.
     fn status() -> u32 = "game_render_status"
     fn set_water(params: [f32]) = "game_render_set_water"

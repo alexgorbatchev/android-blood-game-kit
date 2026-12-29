@@ -1,0 +1,37 @@
+namespace game_render
+
+test "holding a step turns automatic detail off and stays in range" {
+    let d = DetailChoice {}
+    assert d.saved() == DETAIL_AUTO
+    d.hold(4.4f32)
+    assert !d.is_auto
+    assert d.saved() == 4u32
+    assert d.shown == 4u32
+    d.hold(40.0f32)
+    assert d.held == DETAIL_FULL
+    d.hold(-1.0f32)
+    assert d.held == 1u32
+}
+
+test "turning automatic detail off keeps the step on screen" {
+    let d = DetailChoice {}
+    d.shown = 5u32
+    d.toggle_auto()
+    assert !d.is_auto
+    assert d.held == 5u32
+    d.toggle_auto()
+    assert d.is_auto
+    assert d.saved() == DETAIL_AUTO
+}
+
+test "a saved choice comes back" {
+    let d = DetailChoice {}
+    d.hold(7.0f32)
+    let e = DetailChoice {}
+    e.restore(d.saved())
+    assert e.saved() == 7u32
+    e.restore(DETAIL_AUTO)
+    assert e.is_auto
+    e.restore(99u32)
+    assert e.held == DETAIL_FULL
+}

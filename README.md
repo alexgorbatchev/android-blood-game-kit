@@ -107,7 +107,17 @@ Optional parts:
 - Set `Water.foam` to a `FoamMap` for surf foam that drifts with the water, and `Water.trail` to a `FoamTrail` for a fast boat. Upload their texels as `WATER_TEX_FOAM` and `WATER_TEX_TRAIL`.
 - Push a `Body` for each post or block that waves should lap at.
 - For a scene that travels, call `Water.follow` and move `origin_x` / `origin_z` with the camera. Subtract that origin from everything you draw.
-- `Water.quality` sets what the renderer spends on mirror image, refraction and foam. `Scene3D.set_scale` lowers the resolution of the 3D scene and leaves the interface sharp. On Android the renderer also lowers resolution and detail by itself while the GPU cannot keep 60 fps, and raises them again when it can.
+- `Water.quality` sets what the renderer spends on mirror image, refraction and foam. `Scene3D.set_scale` lowers the resolution of the 3D scene and leaves the interface sharp.
+
+## Scene Detail
+
+On Android the renderer lowers the resolution and detail of the 3D scene by itself while the GPU cannot keep 60 fps, and raises them again when it can. The interface stays sharp. To let the player decide:
+
+- Keep a `game_render.DetailChoice` in the model and call `apply` once a frame. It passes the choice to `Scene3D.set_detail` and reads back the step in use.
+- Draw `game_hud.detail_bar` over the scene. Its slider follows the renderer while "Auto" is on, and moving it holds that step, up to full detail.
+- Store `saved()` with the settings and hand it to `restore` at the start.
+
+A Mac draws every detail unless a step is held.
 
 ## In-App Updates
 

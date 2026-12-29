@@ -67,6 +67,26 @@ int main(void) {
         }
         CHECK(changes < 14u);
     }
+    { // A level that the player holds stays, and letting go finds the right one at once.
+        RenderLoad l = RENDER_LOAD_INIT;
+        render_load_pin(&l, render_level_of_step(RENDER_LEVELS));
+        CHECK(play(&l, 300.0f, 4.0f, 1.0f, 10.0f).changes == 0u && l.level == 0u);
+        render_load_release(&l);
+        CHECK(play(&l, 300.0f, 4.0f, 1.0f, 3.0f).changes > 0u && l.level == RENDER_LEVELS - 1u);
+        render_load_pin(&l, render_level_of_step(1u));
+        CHECK(play(&l, 6.0f, 4.0f, 1.0f, 30.0f).changes == 0u && l.level == RENDER_LEVELS - 1u);
+        render_load_release(&l);
+        CHECK(play(&l, 6.0f, 4.0f, 1.0f, 1.0f).changes == 0u && l.level == 0u);
+        // Letting go twice does not restart the measurement.
+        l.calm = 3u;
+        render_load_release(&l);
+        CHECK(l.calm == 3u);
+    }
+    { // Steps count from the least detail up, and `DETAIL_FULL` in render.blood names the last one.
+        CHECK(RENDER_LEVELS == 9u);
+        for (uint32_t i = 0u; i < RENDER_LEVELS; i++) CHECK(render_level_of_step(render_step_of_level(i)) == i);
+        CHECK(render_level_of_step(99u) == 0u);
+    }
     puts("ok: render_load");
     return 0;
 }

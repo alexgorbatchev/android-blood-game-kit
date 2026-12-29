@@ -208,12 +208,21 @@ pub fn ArenaDemo.layout_controls(mut a: ArenaDemo, vp_w: f32, vp_h: f32, sa: gam
     let home_x = sa.left + 16.0f32 + r
     let home_y = h - sa.bottom - 18.0f32 - r
     let zone_max_x = w * 0.52f32
-    let zone_min_y = sa.top + 96.0f32
+    let zone_min_y = sa.top + top_chrome_height(w, h, sa) + 4.0f32
     let zone_max_y = if h - sa.bottom > zone_min_y { h - sa.bottom } else { zone_min_y }
 
     a.stick.set_zone(zone_max_x, zone_min_y, zone_max_y)
     a.stick.set_home(home_x, home_y)
     a.pad.layout_bottom_right(w, h, sa.right + 18.0f32, sa.bottom + 18.0f32)
+
+    // The arena goes above the controls, or between them where the screen is wide.
+    let top = sa.top + top_chrome_height(w, h, sa) + 6.0f32
+    let above = FreeArea { left: sa.left + 6.0f32, top, right: w - sa.right - 6.0f32, bottom: home_y - r - 12.0f32 }
+    // As wide as the two buttons, the wider of the two groups.
+    let side = 176.0f32
+    let between = FreeArea { left: sa.left + side, top, right: w - sa.right - side, bottom: h - sa.bottom - 8.0f32 }
+    let best = if between.fit_scale(4.75f32, 5.75f32) > above.fit_scale(4.75f32, 5.75f32) { between } else { above }
+    best.frame(mut a.cam, w, h, 0.0f32, 4.75f32, 5.75f32)
 }
 
 pub fn ArenaDemo.update_touches(mut a: ArenaDemo, touches: [game_core.TouchSample]) {

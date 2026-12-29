@@ -1,0 +1,50 @@
+namespace game_render
+
+/// How much detail the 3D scene gets: chosen by the renderer, or held at a step by the player.
+@derive(Copy, Eq)
+pub struct DetailChoice {
+    pub is_auto: bool = true
+    /// The step that is held while `is_auto` is off.
+    pub held: u32 = DETAIL_FULL
+    /// The step the scene was last drawn at.
+    pub shown: u32 = DETAIL_FULL
+}
+
+priv fn clamp_step(step: u32) -> u32 {
+    if step < 1u32 { 1u32 } else if step > DETAIL_FULL { DETAIL_FULL } else { step }
+}
+
+/// Holds a step. This turns automatic detail off.
+pub fn DetailChoice.hold(mut d: DetailChoice, step: f32) {
+    d.is_auto = false
+    d.held = if step.is_finite() && step > 0.0f32 { clamp_step(step.round().to_u32()) } else { 1u32 }
+    d.shown = d.held
+}
+
+/// Turned off, the scene keeps the step it has, so that nothing jumps.
+pub fn DetailChoice.toggle_auto(mut d: DetailChoice) {
+    d.is_auto = !d.is_auto
+    if !d.is_auto { d.held = clamp_step(d.shown) }
+}
+
+/// Takes back a choice that was saved as `saved()`.
+pub fn DetailChoice.restore(mut d: DetailChoice, saved: u32) {
+    if saved == DETAIL_AUTO {
+        d.is_auto = true
+    } else {
+        d.hold(clamp_step(saved).to_f32())
+    }
+}
+
+/// `DETAIL_AUTO` or the held step.
+pub fn DetailChoice.saved(d: DetailChoice) -> u32 {
+    if d.is_auto { DETAIL_AUTO } else { d.held }
+}
+
+/// Call once a frame. `auto_scale` is the resolution the game would rather have, for `Scene3D.set_scale`.
+/// It holds only while detail is automatic: a held step decides the resolution alone.
+pub fn DetailChoice.apply(mut d: DetailChoice, auto_scale: f32) needs { Scene3D } {
+    Scene3D.set_scale(if d.is_auto { auto_scale } else { 1.0f32 })
+    Scene3D.set_detail(d.saved())
+    d.shown = clamp_step(Scene3D.detail())
+}

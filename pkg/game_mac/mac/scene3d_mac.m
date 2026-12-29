@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "render_levels.h"
 #include "scene3d_water_msl.h"
 
 #define SCENE3D_SHAPE_BOX        0u
@@ -216,6 +217,8 @@ static CpuMesh g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
 static float g_render_scale = 1.0f;
+static uint32_t g_detail_level = 0u;
+static bool mac_cut(uint32_t cut) { return (k_render_levels[g_detail_level].cuts & cut) != 0u; }
 // The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
 #define WATER_PARAM_REFRACTION (13u * 4u + 2u)
 #define WATER_PARAM_MIRROR     (14u * 4u)
@@ -389,6 +392,10 @@ void game_render_set_scale(float scale) {
     if (!(scale > 0.0f)) return;
     g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
 }
+
+// A Mac keeps all detail unless a step is held.
+void game_render_set_detail(uint32_t step) { g_detail_level = render_level_of_step(step); }
+uint32_t game_render_detail(void) { return render_step_of_level(g_detail_level); }
 
 void game_render_set_water(const float *params, size_t count) {
     g_water_on = params && count == SCENE3D_WATER_PARAMS;
@@ -1280,6 +1287,18 @@ inline float sample_shadow_pcss(
     float2 texel = 1.0f / float2(shadow_map.get_width(), shadow_map.get_height());
     float angle = ign_noise(frag_xy) * (2.0f * kPi);
 
+    if ((flags & 2u) != 0u) {
+        // Four samples on a ring that turns from pixel to pixel, always equally soft.
+        float lit = 0.0f;
+        float2 arm = float2(cos(angle), sin(angle)) * 1.4f;
+        for (int i = 0; i < 4; i++) {
+            lit += (receiver_z <= shadow_map.sample(shadow_samp, uv + arm * texel)) ? 0.25f : 0.0f;
+            arm = float2(-arm.y, arm.x);
+        }
+        float2 rim = min(uv, 1.0f - uv);
+        return mix(1.0f, lit, smoothstep(0.0f, 0.03f, min(rim.x, rim.y)));
+    }
+
     // 8-tap rotated Vogel-disk blocker search
     float blocker_sum = 0.0f;
     float blocker_cnt = 0.0f;
@@ -1320,7 +1339,7 @@ inline float sample_shadow_pcss(
 // Pass 2: 4x6 Omnidirectional Point-Light Cube Shadow Atlas lookup (384x384/face, 12-tap rotated Vogel PCF)
 inline float sample_point_shadow_pcf12(
     int light_idx, float3 light_pos, float radius, float3 wp, float3 N,
-    float2 frag_xy, depth2d<float> pt_atlas, sampler shadow_samp
+    float2 frag_xy, depth2d<float> pt_atlas, sampler shadow_samp, bool simple
 ) {
     float3 d = (wp + N * 0.028f) - light_pos;
     float3 ad = abs(d);
@@ -1351,8 +1370,9 @@ inline float sample_point_shadow_pcf12(
     float hi_uv = 1.0f - lo_uv;
     float pcf_rad = tile_tex * mix(0.55f, 2.20f, clamp(sz / 7.5f, 0.0f, 1.0f));
     float vis = 0.0f;
-    for (int i = 0; i < 12; i++) {
-        float r = sqrt((float(i) + 0.5f) * (1.0f / 12.0f));
+    int taps = simple ? 4 : 12;
+    for (int i = 0; i < taps; i++) {
+        float r = sqrt((float(i) + 0.5f) / float(taps));
         float theta = float(i) * kGoldenAngle + angle;
         float2 ro = float2(cos(theta), sin(theta)) * (r * pcf_rad);
         float tu = clamp(u + ro.x, lo_uv, hi_uv);
@@ -1361,7 +1381,7 @@ inline float sample_point_shadow_pcf12(
         float sd = pt_atlas.sample(shadow_samp, auv);
         vis += (z_ref <= sd) ? 1.0f : 0.0f;
     }
-    return vis * (1.0f / 12.0f);
+    return vis / float(taps);
 }
 
 inline float3 eval_sky_reflection(
@@ -1457,11 +1477,15 @@ inline PbrTriSample sample_pbr_triplanar(
     uint layer, float scale, float3 wp, float3 geom_N,
     texture2d_array<float> pbr_albedo_arr,
     texture2d_array<float> pbr_ormh_arr,
-    sampler pbr_samp
+    sampler pbr_samp, bool simple
 ) {
     float3 an = abs(geom_N);
     float3 w = pow(max(an, float3(1e-4f)), float3(4.0f));
     w /= max(w.x + w.y + w.z, 1e-5f);
+    if (simple) {
+        // Only the texture that faces the surface most.
+        w = (w.x > w.y && w.x > w.z) ? float3(1.0f, 0.0f, 0.0f) : (w.y > w.z ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f));
+    }
 
     const float du = 1.0f / 512.0f;
     float3 alb = float3(0.0f);
@@ -1786,7 +1810,7 @@ inline void eval_pbr_material(
     uint pbr_layer_mask,
     texture2d_array<float> pbr_albedo_arr,
     texture2d_array<float> pbr_ormh_arr,
-    sampler pbr_samp,
+    sampler pbr_samp, bool simple,
     thread float3 &N, thread float3 &albedo, thread float &roughness,
     thread float &metallic, thread float3 &F0, thread float &micro_ao
 ) {
@@ -1795,7 +1819,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 1u && (pbr_layer_mask & (1u << 0u)) != 0u) {
         // MAT_TRAVERTINE -> Layer 0 (sandstone_blocks_05, scale 0.42 -> ~2.4m per tile)
-        PbrTriSample s = sample_pbr_triplanar(0u, 0.42f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(0u, 0.42f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float macro_w = fbm3_3d(wp * 0.28f + float3(5.2f, 1.7f, 8.9f));
         float macro_t = fbm3_3d(wp * 0.17f + float3(-3.4f, 2.1f, 6.3f));
         float3 warm_cool = mix(float3(0.95f, 0.98f, 1.04f), float3(1.06f, 1.00f, 0.93f), macro_t);
@@ -1847,7 +1871,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 2u && (pbr_layer_mask & (1u << 1u)) != 0u) {
         // MAT_FLAGSTONE -> Layer 1 (large_floor_tiles_02, scale 0.36 -> ~2.8m per 4x4 slab tile)
-        PbrTriSample s = sample_pbr_triplanar(1u, 0.36f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(1u, 0.36f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float macro_w = fbm3_2d(wp.xz * 0.19f + float2(-3.1f, 6.4f));
         float macro_c = fbm3_2d(wp.xz * 0.13f + float2(8.7f, -4.2f));
         float3 warm_cool = mix(float3(0.94f, 0.98f, 1.04f), float3(1.06f, 1.00f, 0.93f), macro_c);
@@ -1884,7 +1908,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 4u && (pbr_layer_mask & (1u << 2u)) != 0u) {
         // MAT_BRUSHED_GOLD -> Layer 2 (scale 0.85, warm burnished 24K gilded bronze with crevice patina)
-        PbrTriSample s = sample_pbr_triplanar(2u, 0.85f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(2u, 0.85f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float in_rough = roughness;
         float tint_luma = clamp(dot(albedo, float3(0.2126f, 0.7152f, 0.0722f)) / 0.54f, 0.42f, 1.08f);
         float3 base_tint = clamp(albedo / float3(0.913f, 0.480f, 0.054f), float3(0.45f), float3(1.12f));
@@ -1907,7 +1931,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 5u && (pbr_layer_mask & (1u << 3u)) != 0u) {
         // MAT_WROUGHT_IRON -> Layer 3 (scale 1.20, hammered forged dark iron micro-relief & patina)
-        PbrTriSample s = sample_pbr_triplanar(3u, 1.20f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(3u, 1.20f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float rust_lum = dot(s.albedo, float3(0.2126f, 0.7152f, 0.0722f));
         float patina_mask = clamp((s.albedo.r - s.albedo.b) * 2.5f, 0.0f, 1.0f);
         albedo = max(albedo, float3(0.055f, 0.060f, 0.068f)) * mix(0.80f, 1.18f, clamp(rust_lum * 1.4f, 0.0f, 1.0f));
@@ -1922,7 +1946,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 6u && (pbr_layer_mask & (1u << 4u)) != 0u) {
         // MAT_FOLIAGE -> Layer 4 (leafy_grass, scale 1.35, rich organic botanical leaf clusters)
-        PbrTriSample s = sample_pbr_triplanar(4u, 1.35f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(4u, 1.35f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float cluster = fbm3_3d(wp * 1.45f);
         float3 leaf_norm = clamp(s.albedo / 0.16f, float3(0.35f), float3(1.85f));
         albedo = albedo * mix(float3(1.0f), leaf_norm, 0.85f) * mix(0.76f, 1.26f, cluster);
@@ -1936,7 +1960,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 8u && (pbr_layer_mask & (1u << 5u)) != 0u) {
         // MAT_WOOD -> Layer 5 (weathered_brown_planks, scale 0.65, outdoor weathered cedar planks)
-        PbrTriSample s = sample_pbr_triplanar(5u, 0.65f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(5u, 0.65f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float3 wood_tint = mix(float3(1.0f), clamp(albedo * 3.8f, float3(0.48f), float3(1.35f)), 0.45f);
         albedo = s.albedo * wood_tint;
         metallic = 0.0f;
@@ -1949,7 +1973,7 @@ inline void eval_pbr_material(
 
     if (mat_id == 9u && (pbr_layer_mask & (1u << 6u)) != 0u) {
         // MAT_TERRACOTTA -> Layer 6 (painted_plaster_wall, scale 0.75, weathered mineral clay/plaster/basalt)
-        PbrTriSample s = sample_pbr_triplanar(6u, 0.75f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp);
+        PbrTriSample s = sample_pbr_triplanar(6u, 0.75f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float3 plaster_norm = clamp(s.albedo / 0.42f, float3(0.55f), float3(1.35f));
         albedo = albedo * plaster_norm;
         metallic = 0.0f;
@@ -2125,10 +2149,13 @@ fragment MainFsOut sky_fs(
 
         float t_start = ray_sphere_dist(r_cam, V.y, R_earth + h_base);
         float t_end   = min(ray_sphere_dist(r_cam, V.y, R_earth + h_top), t_start + 12000.0f);
-        int kSteps = is_cubemap_pass ? 12 : 20;
+        bool simple = (pc_flags & 2u) != 0u;
+        int kSteps = (simple || is_cubemap_pass) ? 12 : 20;
         float dt = (t_end - t_start) / float(kSteps);
         // Uncorrelated hash21 jitter eliminates IGN diagonal hatching stripes in Midnight clouds
         float jitter = hash21(in.position.xy + float2(17.3f, 31.7f));
+        // Fewer steps leave more grain, so they are jittered less.
+        if (simple) jitter = 0.25f + 0.5f * jitter;
 
         bool sun_dom = (sun_int >= moon_int);
         float3 dom_dir = sun_dom ? sun_dir : moon_dir;
@@ -2158,13 +2185,13 @@ fragment MainFsOut sky_fs(
             if (d > 0.002f) {
                 // 4-step directional light march toward sun/moon (stronger 0.0036 self-shadowing)
                 float tau = 0.0f;
-                for (int ls = 0; ls < 4; ls++) {
+                for (int ls = 0; ls < 4; ls += simple ? 2 : 1) {
                     float3 l_rel = rel_pos + dom_dir * l_dists[ls];
                     float l_r2 = dot(l_rel, l_rel);
                     float l_alt = 10.0f + l_rel.y + l_r2 * inv_2R;
                     float l_h = clamp((l_alt - h_base) * inv_h_span, 0.0f, 1.0f);
                     if (l_h < 0.995f) {
-                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * l_ws[ls] * 0.0036f;
+                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0f)) * 0.0036f;
                     }
                 }
                 // Beer-Powder multiple scattering + multi-scatter octave + dual-lobe HG + 1.45x silver lining
@@ -2639,7 +2666,7 @@ fragment MainFsOut main_fs(
         if (mat_id != 0u) {
             eval_pbr_material(
                 mat_id, in.world_pos, cam_dist, cloud_time, emissive,
-                pbr_layer_mask, pbr_albedo_arr, pbr_ormh_arr, pbr_samp,
+                pbr_layer_mask, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, (in.flags & 2u) != 0u,
                 N, albedo, roughness, metallic, F0, micro_ao
             );
         }
@@ -2792,7 +2819,7 @@ fragment MainFsOut main_fs(
                         float win = max(1.0f - r2 * r2, 0.0f);
                         atten *= win * win;
                         float pt_sh = has_pt_shadows
-                            ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, pt_floor_wp, floor_N, in.position.xy, pt_shadow_atlas, shadow_samp)
+                            ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, pt_floor_wp, floor_N, in.position.xy, pt_shadow_atlas, shadow_samp, (in.flags & 2u) != 0u)
                             : 1.0f;
                         float3 p_rad = ci.rgb * (ci.w * atten * 4.4f);
                         floor_irr += p_rad * (max(pL.y, 0.0f) * pt_sh) * (float3(1.0f) + caust_rgb * (0.18f * smoothstep(0.45f, 0.90f, pt_sh)));
@@ -2998,7 +3025,7 @@ fragment MainFsOut main_fs(
                         float win = max(1.0f - r2 * r2, 0.0f);
                         atten *= win * win;
                         float pt_sh = has_pt_shadows
-                            ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, in.world_pos, N, in.position.xy, pt_shadow_atlas, shadow_samp)
+                            ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, in.world_pos, N, in.position.xy, pt_shadow_atlas, shadow_samp, (in.flags & 2u) != 0u)
                             : 1.0f;
                         float up_cos = -pL.y;
                         float cap_mask = 1.0f - smoothstep(0.01f, 0.15f, up_cos);
@@ -3124,8 +3151,9 @@ fragment float2 gtao_fs(
     float inv_r2 = 1.0f / (world_rad * world_rad);
 
     float occ = 0.0f;
-    for (int dir = 0; dir < 8; dir++) {
-        float phi = (float(dir) + ign1) * (kPi * 0.25f);
+    int dirs = (as_type<uint>(ubo.eye_and_flags.w) & 2u) != 0u ? 4 : 8;
+    for (int dir = 0; dir < dirs; dir++) {
+        float phi = (float(dir) + ign1) * (2.0f * kPi / float(dirs));
         float2 d2d = float2(cos(phi), sin(phi)) * rad_uv;
         float max_h = 0.0f;
         for (int s = 1; s <= 3; s++) {
@@ -3144,7 +3172,7 @@ fragment float2 gtao_fs(
         }
         occ += max_h;
     }
-    float ao = pow(clamp(1.0f - (occ * (1.0f / 8.0f)) * 1.18f, 0.0f, 1.0f), 1.35f);
+    float ao = pow(clamp(1.0f - (occ / float(dirs)) * 1.18f, 0.0f, 1.0f), 1.35f);
     // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
     ao = mix(ao, 1.0f, smoothstep(60.0f, 140.0f, length(P - eye)));
 
@@ -5127,8 +5155,9 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         if (!out_rgba || width == 0u || height == 0u || (size_t)width * (size_t)height * 4u > cap) return false;
         if (!ensure_metal()) return false;
         sync_metal_resources();
-        const uint32_t scene_w = (uint32_t)fmaxf(roundf((float)width * g_render_scale), 1.0f);
-        const uint32_t scene_h = (uint32_t)fmaxf(roundf((float)height * g_render_scale), 1.0f);
+        const float scene_scale = fminf(k_render_levels[g_detail_level].scale, g_render_scale);
+        const uint32_t scene_w = (uint32_t)fmaxf(roundf((float)width * scene_scale), 1.0f);
+        const uint32_t scene_h = (uint32_t)fmaxf(roundf((float)height * scene_scale), 1.0f);
         ensure_render_targets(scene_w, scene_h, width, height);
 
         MacFrustum frustum;
@@ -5247,7 +5276,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         ubo.eye_and_flags[0] = g_cam.eye[0];
         ubo.eye_and_flags[1] = g_cam.eye[1];
         ubo.eye_and_flags[2] = g_cam.eye[2];
-        uint32_t flags = (want_shadows ? 8u : 0u) | (shadow_is_moon ? 16u : 0u) | (any_active_pt_light ? 64u : 0u);
+        uint32_t flags = (want_shadows ? 8u : 0u) | (shadow_is_moon ? 16u : 0u) | (any_active_pt_light ? 64u : 0u)
+            | (mac_cut(RENDER_CUT_SIMPLE) ? 2u : 0u);
         memcpy(&ubo.eye_and_flags[3], &flags, sizeof(uint32_t));
         memcpy(ubo.light_dir_amb, g_cam.light_dir, sizeof(ubo.light_dir_amb));
         for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
@@ -5585,24 +5615,27 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 5B: Half-Res SSR + SSGI + Cross-Bilateral Spatial Denoise ---
         {
-            MTLRenderPassDescriptor *ssrrp = [MTLRenderPassDescriptor renderPassDescriptor];
-            ssrrp.colorAttachments[0].texture = g_ssr_tex;
-            ssrrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            ssrrp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ssrenc = [cb renderCommandEncoderWithDescriptor:ssrrp];
-            [ssrenc setRenderPipelineState:g_ssr_pipe];
-            [ssrenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
-            [ssrenc setFragmentTexture:g_depth_tex atIndex:0];
-            [ssrenc setFragmentTexture:g_gbuf_nr_tex atIndex:1];
-            [ssrenc setFragmentTexture:g_hdr_tex atIndex:2];
-            [ssrenc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            [ssrenc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
-            [ssrenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ssrenc endEncoding];
+            if (!mac_cut(RENDER_CUT_SSR)) {
+                MTLRenderPassDescriptor *ssrrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                ssrrp.colorAttachments[0].texture = g_ssr_tex;
+                ssrrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                ssrrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> ssrenc = [cb renderCommandEncoderWithDescriptor:ssrrp];
+                [ssrenc setRenderPipelineState:g_ssr_pipe];
+                [ssrenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [ssrenc setFragmentTexture:g_depth_tex atIndex:0];
+                [ssrenc setFragmentTexture:g_gbuf_nr_tex atIndex:1];
+                [ssrenc setFragmentTexture:g_hdr_tex atIndex:2];
+                [ssrenc setFragmentSamplerState:g_shadow_samp atIndex:0];
+                [ssrenc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
+                [ssrenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ssrenc endEncoding];
+            }
 
             MTLRenderPassDescriptor *ssrbrp = [MTLRenderPassDescriptor renderPassDescriptor];
             ssrbrp.colorAttachments[0].texture = g_ssr_blur_tex;
-            ssrbrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            ssrbrp.colorAttachments[0].loadAction = mac_cut(RENDER_CUT_SSR) ? MTLLoadActionClear : MTLLoadActionDontCare;
+            ssrbrp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             ssrbrp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> ssrbenc = [cb renderCommandEncoderWithDescriptor:ssrbrp];
             [ssrbenc setRenderPipelineState:g_ssr_blur_pipe];
@@ -5611,27 +5644,30 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             [ssrbenc setFragmentTexture:g_depth_tex atIndex:1];
             [ssrbenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
             [ssrbenc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            [ssrbenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            if (!mac_cut(RENDER_CUT_SSR)) [ssrbenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [ssrbenc endEncoding];
 
-            MTLRenderPassDescriptor *ssgirp = [MTLRenderPassDescriptor renderPassDescriptor];
-            ssgirp.colorAttachments[0].texture = g_ssgi_tex;
-            ssgirp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            ssgirp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ssgienc = [cb renderCommandEncoderWithDescriptor:ssgirp];
-            [ssgienc setRenderPipelineState:g_ssgi_pipe];
-            [ssgienc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
-            [ssgienc setFragmentTexture:g_depth_tex atIndex:0];
-            [ssgienc setFragmentTexture:g_gbuf_nr_tex atIndex:1];
-            [ssgienc setFragmentTexture:g_hdr_tex atIndex:2];
-            [ssgienc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            [ssgienc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
-            [ssgienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ssgienc endEncoding];
+            if (!mac_cut(RENDER_CUT_SSGI)) {
+                MTLRenderPassDescriptor *ssgirp = [MTLRenderPassDescriptor renderPassDescriptor];
+                ssgirp.colorAttachments[0].texture = g_ssgi_tex;
+                ssgirp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                ssgirp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> ssgienc = [cb renderCommandEncoderWithDescriptor:ssgirp];
+                [ssgienc setRenderPipelineState:g_ssgi_pipe];
+                [ssgienc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [ssgienc setFragmentTexture:g_depth_tex atIndex:0];
+                [ssgienc setFragmentTexture:g_gbuf_nr_tex atIndex:1];
+                [ssgienc setFragmentTexture:g_hdr_tex atIndex:2];
+                [ssgienc setFragmentSamplerState:g_shadow_samp atIndex:0];
+                [ssgienc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
+                [ssgienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ssgienc endEncoding];
+            }
 
             MTLRenderPassDescriptor *ssgibrp = [MTLRenderPassDescriptor renderPassDescriptor];
             ssgibrp.colorAttachments[0].texture = g_ssgi_blur_tex;
-            ssgibrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            ssgibrp.colorAttachments[0].loadAction = mac_cut(RENDER_CUT_SSGI) ? MTLLoadActionClear : MTLLoadActionDontCare;
+            ssgibrp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             ssgibrp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> ssgibenc = [cb renderCommandEncoderWithDescriptor:ssgibrp];
             [ssgibenc setRenderPipelineState:g_ssgi_blur_pipe];
@@ -5640,7 +5676,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             [ssgibenc setFragmentTexture:g_depth_tex atIndex:1];
             [ssgibenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
             [ssgibenc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            [ssgibenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            if (!mac_cut(RENDER_CUT_SSGI)) [ssgibenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [ssgibenc endEncoding];
         }
 

@@ -159,6 +159,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
         let m = showcase.Model.new(game_hud.SafeArea.desktop())
         let t_ns: u64 = 1_000_000_000u64
         let args = std.os.args()
+        // "detail=4" in front of the other arguments draws every picture at that step.
+        if args.len() > 0u64 && args[0].starts_with("detail=") {
+            let step = std.num.parse_u64(args[0][7u64..]) catch { _ => 0u64 }
+            m.detail.restore(step.to_u32())
+            args = args.slice(1u64, args.len())
+        }
         let water_only = args.len() > 0u64 && args[0] == "water"
 
         let shots: Vec<str> = []

@@ -26,6 +26,8 @@ pub enum Msg {
     SetZoom(f32),
     ToggleSleep,
     ToggleShadows,
+    SetDetail(f32),
+    ToggleAutoDetail,
     ToggleSound,
     ResumeFromPause,
     RestartFromPause,
@@ -72,6 +74,7 @@ pub struct Model {
     pub bounce: f32 = 0.25f32
     pub sleeping: bool = true
     pub shadows: bool = true
+    pub detail: game_render.DetailChoice = game_render.DetailChoice {}
     pub mesh_uploaded: bool = false
     pub paused: bool = false
     pub show_stats: bool = true
@@ -298,6 +301,9 @@ pub fn init_platform(mut m: Model) needs { game_platform.PlatformHost } {
     if store.get_bool("shadows") is .Some(sh) {
         m.shadows = sh
     }
+    if store.get_u32("detail") is .Some(dt) {
+        m.detail.restore(dt)
+    }
     if store.get_bool("muted") is .Some(mu) {
         m.mixer.muted = mu
     }
@@ -324,6 +330,7 @@ fn save_settings(m: Model) needs { game_platform.PlatformHost } {
     store.set_u32("paint", m.paint.to_index().to_u32())
     store.set_bool("sleeping", m.sleeping)
     store.set_bool("shadows", m.shadows)
+    store.set_u32("detail", m.detail.saved())
     store.set_bool("muted", m.mixer.muted)
     store.set_bool("show_stats", m.show_stats)
     let _ = store.save("pile3d_settings")
@@ -567,6 +574,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D } {
     }
 
     let cam = game_render.build_camera_with_shake(m.orbit, m.shake, m.zoom, m.vp_w, m.vp_h, m.shadows)
+    m.detail.apply(1.0f32)
     game_render.Scene3D.set(cam, m.insts.view_of())
 }
 
@@ -612,6 +620,14 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ToggleStats => {
             m.show_stats = !m.show_stats
+            m.settings_dirty = true
+        }
+        .SetDetail(step) => {
+            m.detail.hold(step)
+            m.settings_dirty = true
+        }
+        .ToggleAutoDetail => {
+            m.detail.toggle_auto()
             m.settings_dirty = true
         }
         .ToggleMenu => { m.menu_open = !m.menu_open }
@@ -783,6 +799,10 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             mut v, st, "3D Pile", subtitle, m.paused, m.show_stats, m.menu_open,
             .TogglePause, .Reset, .ToggleStats, .ToggleMenu,
         )
+        game_hud.detail_bar(
+            mut v, st, m.detail.shown, game_render.DETAIL_FULL, m.detail.is_auto,
+            { step => Msg.SetDetail(step) }, .ToggleAutoDetail,
+        )
 
         if m.menu_open {
             v.col("tweaks", ui.Box { w: .Fill, gap: 10.0f32, style: st.panel }) { mut v =>
@@ -802,6 +822,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                     Msg.SetPaint(game_core.PaintMode.from_index(i))
                 }
                 game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.sleeping, .ToggleSleep)
+                game_hud.toggle_row(mut v, st, "row_detail", "Automatic detail", m.detail.is_auto, .ToggleAutoDetail)
                 game_hud.toggle_row(mut v, st, "row_shadows", "Shadows", m.shadows, .ToggleShadows)
                 game_hud.toggle_row(mut v, st, "row_sound", "Sound", !m.mixer.muted, .ToggleSound)
                 game_hud.update_about_row(mut v, st, m.app_version, m.updates, .UpdateCheck)

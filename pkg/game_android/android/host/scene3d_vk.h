@@ -206,6 +206,8 @@ void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, siz
 void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
 void game_render_set_atmosphere(const Scene3DAtmosphere *atmo);
 void game_render_set_scale(float scale);
+void game_render_set_detail(uint32_t step);
+uint32_t game_render_detail(void);
 void game_render_clear(void);
 uint32_t game_render_status(void);
 uint32_t game_render_upload_mesh(

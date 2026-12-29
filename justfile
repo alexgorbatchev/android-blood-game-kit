@@ -14,6 +14,7 @@ test: test-host
 
 test-host:
     mkdir -p .tmp
+    cmp pkg/game_android/android/host/render_levels.h pkg/game_mac/mac/render_levels.h
     cc -std=c11 -Wall -Wextra -Werror -o .tmp/render_load_test scripts/tests/render_load_test.c -lm
     .tmp/render_load_test
     cc -std=c11 -Wall -Wextra -Werror -o .tmp/pbr_mips_test scripts/tests/pbr_mips_test.c -lm

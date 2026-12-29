@@ -538,6 +538,14 @@ void game_render_set_scale(float scale) {
     g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
 }
 
+// 0 lets the measured frame times choose; 1..RENDER_LEVELS holds a step, the last one being all detail.
+void game_render_set_detail(uint32_t step) {
+    if (step == 0u) render_load_release(&g_load);
+    else render_load_pin(&g_load, render_level_of_step(step));
+}
+
+uint32_t game_render_detail(void) { return render_step_of_level(g_load.level); }
+
 void game_render_set_water(const float *params, size_t count) {
     g_water_on = params && count == SCENE3D_WATER_PARAMS;
     if (!g_water_on) return;
