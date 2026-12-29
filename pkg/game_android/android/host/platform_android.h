@@ -79,6 +79,7 @@ void    game_host_poll_sensors(GameSensorState *out);
 void    game_host_set_back_intercept(bool enabled);
 bool    game_host_poll_back_pressed(void);
 bool    game_host_has_audio_focus(void);
+float   game_host_audio_focus_level(void);
 
 uint32_t game_host_poll_touches(GameTouchPoint *out, size_t cap);
 uint32_t game_host_poll_lifecycle(void);

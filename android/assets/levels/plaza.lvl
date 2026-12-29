@@ -1,0 +1,61 @@
+# Sunlit Plaza — Showcase v3 Data-Driven 3D Courtyard
+# Coordinates: Y-up, floor at y=0, courtyard bounds [-12, 12] in X and Z.
+# Format: entity=kind|name|x,y,z|sx,sy,sz|yaw|tag
+
+name=Sunlit Plaza
+hour=17.85
+grid=12,12,2.0
+
+# 12x12 centered perimeter grid (1=courtyard wall, 2=corner bastion, 0=open plaza)
+row=2,1,1,1,1,1,1,1,1,1,1,2
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=1,0,0,0,0,0,0,0,0,0,0,1
+row=2,1,1,1,1,1,1,1,1,1,1,2
+
+# Player spawn point on the south promenade facing north toward the fountain
+entity=spawn|South Promenade|0,0,8.2|1,1,1|3.14159|player
+
+# Central Chrome Fountain monument (stepped stone plinth + reflective chrome orb)
+entity=pillar|Fountain Plinth|0,0.45,0|1.75,0.45,1.75|0|fountain
+entity=chrome_orb|Chrome Fountain Orb|0,2.15,0|1.1,1.1,1.1|0|reflective
+
+# North Archway (twin stone columns + crowning lintel)
+entity=pillar|North Arch West Column|-2.4,2.2,-7.6|0.55,2.2,0.55|0|arch
+entity=pillar|North Arch East Column|2.4,2.2,-7.6|0.55,2.2,0.55|0|arch
+entity=pillar|North Arch Lintel|0,4.8,-7.6|3.05,0.42,0.65|0|arch
+
+# Colonnade stone pillars framing the west and east walkways
+entity=pillar|West Colonnade North|-7.6,2.1,-4.2|0.52,2.1,0.52|0|colonnade
+entity=pillar|West Colonnade South|-7.6,2.1,3.4|0.52,2.1,0.52|0|colonnade
+entity=pillar|East Colonnade North|7.6,2.1,-4.2|0.52,2.1,0.52|0|colonnade
+entity=pillar|East Colonnade South|7.6,2.1,3.4|0.52,2.1,0.52|0|colonnade
+
+# Reflective gold monuments flanking the courtyard
+entity=gold_pillar|West Sun Obelisk|-5.4,1.85,-0.4|0.48,1.85,0.48|0.3927|monument
+entity=gold_pillar|East Sun Obelisk|5.4,1.85,-0.4|0.48,1.85,0.48|-0.3927|monument
+entity=chrome_orb|North Pedestal Sphere|-5.4,4.25,-0.4|0.55,0.55,0.55|0|reflective
+
+# Textured supply crates clustered along the west and southeast alcoves
+entity=crate|Supply Crate A|-4.6,0.55,5.6|0.55,0.55,0.55|0.22|cargo
+entity=crate|Supply Crate B|-3.35,0.55,6.1|0.55,0.55,0.55|-0.18|cargo
+entity=crate|Supply Crate Top|-4.0,1.65,5.85|0.52,0.52,0.52|0.48|cargo
+entity=crate|Terrace Crate East|6.4,0.55,5.8|0.55,0.55,0.55|-0.32|cargo
+
+# Four courtyard street lanterns (auto-light at dusk)
+entity=lantern|NW Courtyard Lantern|-5.8,0,-5.8|0.16,3.4,0.16|0.7854|dusk_light
+entity=lantern|NE Courtyard Lantern|5.8,0,-5.8|0.16,3.4,0.16|-0.7854|dusk_light
+entity=lantern|SW Courtyard Lantern|-5.8,0,5.8|0.16,3.4,0.16|2.3562|dusk_light
+entity=lantern|SE Courtyard Lantern|5.8,0,5.8|0.16,3.4,0.16|-2.3562|dusk_light
+
+# Three named checkpoint trigger pads
+entity=checkpoint|North Arch|0,0,-7.6|1.9,1.6,1.9|0|cp_1
+entity=checkpoint|Chrome Fountain|0,0,2.8|2.1,1.6,2.1|0|cp_2
+entity=checkpoint|East Terrace|7.4,0,-0.4|1.8,1.6,2.2|0|cp_3

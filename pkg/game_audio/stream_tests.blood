@@ -1,0 +1,489 @@
+namespace game_audio
+
+test "ImaAdpcmStream multi-block mono matches decode_wav_ima_adpcm bit-for-bit with tiny cache" {
+    // 5000 frames at 48 kHz with block_align=256 (505 samples/block -> 10 blocks).
+    let n: u64 = 5000u64
+    let pcm: Vec<i32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let phase = pi2 * 392.0f32 * i.to_f32() / 48000.0f32
+        pcm.push((phase.sin() * 19000.0f32).round().to_i32())
+    }
+
+    let wav_ref = build_wav_ima_mono(48000u32, 256u16, pcm.view_of(), true)
+    let wav_stream = build_wav_ima_mono(48000u32, 256u16, pcm.view_of(), true)
+    let wav_len = wav_ref.len()
+
+    let clip_opt = decode_wav_ima_adpcm(wav_ref.view_of())
+    assert clip_opt.is_some()
+
+    let st_opt = ImaAdpcmStream.open(move wav_stream)
+    assert st_opt.is_some()
+
+    if clip_opt is .Some(clip) {
+        if st_opt is .Some(st) {
+            assert st.channels == 1u16
+            assert st.sample_rate == 48000u32
+            assert st.total_frames == n
+            assert st.compressed_bytes() == wav_len
+            // Single block cache: 505 floats * 4 B = 2020 bytes (vs 5000 * 4 = 20000 B full PCM).
+            assert st.cache_bytes() == 505u64 * 4u64
+            assert st.cache_bytes() < 2500u64
+            assert st.cache_bytes() < n * 4u64 / 5u64
+
+            // Read in uneven chunks (317 frames) to cross every block boundary mid-chunk.
+            let chunk: Vec<f32> = Vec.filled(317u64 * 2u64, 0.0f32)
+            let total_read: u64 = 0u64
+            while true {
+                let got = st.read_stereo(mut chunk.view_of_mut(), 317u64, false)
+                if got == 0u64 { break }
+                for k in 0u64..got {
+                    let idx = total_read + k
+                    let want = clip.samples[idx]
+                    assert chunk[k * 2u64] == want
+                    assert chunk[k * 2u64 + 1u64] == want
+                }
+                total_read += got
+                // Cache never grows beyond one block.
+                assert st.block_cache.len() <= 505u64
+            }
+            assert total_read == n
+            assert st.eof
+
+            // Subsequent non-looping reads return 0 until reset.
+            assert st.read_stereo(mut chunk.view_of_mut(), 64u64, false) == 0u64
+
+            // Reset replays from frame 0 identically.
+            st.reset()
+            assert !st.eof
+            assert st.pos == 0.0
+            let got_after_reset = st.read_stereo(mut chunk.view_of_mut(), 128u64, false)
+            assert got_after_reset == 128u64
+            for k in 0u64..128u64 {
+                assert chunk[k * 2u64] == clip.samples[k]
+                assert chunk[k * 2u64 + 1u64] == clip.samples[k]
+            }
+        }
+    }
+}
+
+test "ImaAdpcmStream stereo matches decode_wav_ima_adpcm and loops seamlessly with resampling" {
+    // 1200 stereo frames at 24 kHz (resamples 2x to 2400 output frames at 48 kHz), 3+ blocks.
+    let frames: u64 = 1200u64
+    let pcm_lr: Vec<i32> = Vec.with_capacity(frames * 2u64)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..frames {
+        let fl = (pi2 * 300.0f32 * i.to_f32() / 24000.0f32).sin() * 16000.0f32
+        let fr = (pi2 * 600.0f32 * i.to_f32() / 24000.0f32).cos() * 14000.0f32
+        pcm_lr.push(fl.round().to_i32())
+        pcm_lr.push(fr.round().to_i32())
+    }
+
+    // block_align = 264 -> 1 + ((264 - 8) / 8) * 8 = 257 stereo frames per block (~2056 bytes).
+    let wav_ref = build_wav_ima_stereo(24000u32, 264u16, pcm_lr.view_of())
+    let wav_st = build_wav_ima_stereo(24000u32, 264u16, pcm_lr.view_of())
+    let clip_opt = decode_wav_ima_adpcm(wav_ref.view_of())
+    let st_opt = ImaAdpcmStream.open(move wav_st)
+    assert clip_opt.is_some()
+    assert st_opt.is_some()
+
+    if clip_opt is .Some(clip) {
+        if st_opt is .Some(st) {
+            assert st.channels == 2u16
+            assert st.sample_rate == 24000u32
+            assert st.total_frames == frames
+            assert st.cache_bytes() == 257u64 * 2u64 * 4u64
+
+            // Non-looping 24 kHz -> 48 kHz should produce exact 2 * frames = 2400 output frames.
+            let out: Vec<f32> = Vec.filled(2500u64 * 2u64, 0.0f32)
+            let got = st.read_stereo(mut out.view_of_mut(), 2500u64, false)
+            assert got == frames * 2u64
+            for f in 0u64..got {
+                let (wl, wr) = clip.sample_stereo(f.to_f64() * 0.5)
+                assert (out[f * 2u64] - wl).abs() < 1e-5f32
+                assert (out[f * 2u64 + 1u64] - wr).abs() < 1e-5f32
+            }
+
+            // Looping: read 2.5 full loops (6000 output frames) in 257-frame chunks.
+            st.reset()
+            let loop_buf: Vec<f32> = Vec.filled(257u64 * 2u64, 0.0f32)
+            let played: u64 = 0u64
+            while played < 6000u64 {
+                let want = if 6000u64 - played < 257u64 { 6000u64 - played } else { 257u64 }
+                let n_out = st.read_stereo(mut loop_buf.view_of_mut(), want, true)
+                assert n_out == want
+                for k in 0u64..n_out {
+                    let g_idx = played + k
+                    let loop_pos = (g_idx % (frames * 2u64)).to_f64() * 0.5
+                    // At exact integer source frames, output must match clip bit-for-bit across loops.
+                    if g_idx % 2u64 == 0u64 {
+                        let src_i = (g_idx / 2u64) % frames
+                        let el = clip.samples[src_i * 2u64]
+                        let er = clip.samples[src_i * 2u64 + 1u64]
+                        assert (loop_buf[k * 2u64] - el).abs() < 1e-5f32
+                        assert (loop_buf[k * 2u64 + 1u64] - er).abs() < 1e-5f32
+                    } else if loop_pos < (frames - 1u64).to_f64() {
+                        let (wl, wr) = clip.sample_stereo(loop_pos)
+                        assert (loop_buf[k * 2u64] - wl).abs() < 1e-5f32
+                        assert (loop_buf[k * 2u64 + 1u64] - wr).abs() < 1e-5f32
+                    } else {
+                        // Loop seam interpolation between frame (frames-1) and frame 0.
+                        let l_last = clip.samples[(frames - 1u64) * 2u64]
+                        let r_last = clip.samples[(frames - 1u64) * 2u64 + 1u64]
+                        let l_first = clip.samples[0u64]
+                        let r_first = clip.samples[1u64]
+                        assert (loop_buf[k * 2u64] - (l_last + l_first) * 0.5f32).abs() < 1e-5f32
+                        assert (loop_buf[k * 2u64 + 1u64] - (r_last + r_first) * 0.5f32).abs() < 1e-5f32
+                    }
+                }
+                played += n_out
+            }
+        }
+    }
+}
+
+test "QoaStream multi-frame streaming matches decode_qoa with bounded single-frame cache" {
+    // 11500 samples spans 3 QOA frames (5120 + 5120 + 1260).
+    let n: u64 = 11500u64
+    let orig: Vec<f32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let t = i.to_f32() / 48000.0f32
+        orig.push(0.5f32 * (pi2 * 440.0f32 * t).sin() + 0.2f32 * (pi2 * 660.0f32 * t).cos())
+    }
+
+    let qoa_ref = encode_qoa_mono(orig.view_of(), 48000u32)
+    let qoa_st = encode_qoa_mono(orig.view_of(), 48000u32)
+    let qoa_len = qoa_ref.len()
+
+    let clip_opt = decode_qoa(qoa_ref.view_of())
+    let st_opt = QoaStream.open(move qoa_st)
+    assert clip_opt.is_some()
+    assert st_opt.is_some()
+
+    if clip_opt is .Some(clip) {
+        if st_opt is .Some(st) {
+            assert st.channels == 1u16
+            assert st.sample_rate == 48000u32
+            assert st.total_frames == n
+            assert st.compressed_bytes() == qoa_len
+            // Single-frame cache: 5120 floats * 4 B = 20480 bytes (less than half of full 46000 B PCM).
+            assert st.cache_bytes() == 5120u64 * 4u64
+            assert st.cache_bytes() < n * 4u64 / 2u64
+
+            let chunk: Vec<f32> = Vec.filled(701u64 * 2u64, 0.0f32)
+            let total_read: u64 = 0u64
+            while true {
+                let got = st.read_stereo(mut chunk.view_of_mut(), 701u64, false)
+                if got == 0u64 { break }
+                for k in 0u64..got {
+                    let want = clip.samples[total_read + k]
+                    assert chunk[k * 2u64] == want
+                    assert chunk[k * 2u64 + 1u64] == want
+                }
+                total_read += got
+                assert st.frame_cache.len() <= 5120u64
+            }
+            assert total_read == n
+            assert st.eof
+
+            // Loop across all 3 QOA frames and wrap back into frame 0 seamlessly.
+            st.reset()
+            let loop_chunk: Vec<f32> = Vec.filled(1000u64 * 2u64, 0.0f32)
+            let streamed: u64 = 0u64
+            while streamed < n + 1500u64 {
+                let req = if n + 1500u64 - streamed < 1000u64 { n + 1500u64 - streamed } else { 1000u64 }
+                let got = st.read_stereo(mut loop_chunk.view_of_mut(), req, true)
+                assert got == req
+                for k in 0u64..got {
+                    let src_idx = (streamed + k) % n
+                    assert loop_chunk[k * 2u64] == clip.samples[src_idx]
+                    assert loop_chunk[k * 2u64 + 1u64] == clip.samples[src_idx]
+                }
+                streamed += got
+            }
+        }
+    }
+}
+
+test "QoaStream resamples 44.1 kHz across QOA frame boundaries without clicks or drift" {
+    // 5200 samples at 44100 Hz spans 2 QOA frames (5120 + 80).
+    let n: u64 = 5200u64
+    let orig: Vec<f32> = Vec.with_capacity(n)
+    let pi2 = 6.283185307179586f32
+    for i in 0u64..n {
+        let t = i.to_f32() / 44100.0f32
+        orig.push(0.6f32 * (pi2 * 220.0f32 * t).sin())
+    }
+    let qoa_ref = encode_qoa_mono(orig.view_of(), 44100u32)
+    let qoa_st = encode_qoa_mono(orig.view_of(), 44100u32)
+    let clip_opt = decode_qoa(qoa_ref.view_of())
+    let st_opt = QoaStream.open(move qoa_st)
+    assert clip_opt.is_some()
+    assert st_opt.is_some()
+
+    if clip_opt is .Some(clip) {
+        if st_opt is .Some(st) {
+            let step = 44100.0 / 48000.0
+            let out: Vec<f32> = Vec.filled(6000u64 * 2u64, 0.0f32)
+            let got = st.read_stereo(mut out.view_of_mut(), 6000u64, false)
+            // Expected output frames: ceil(5200 / (44100/48000)) = 5660
+            assert got > 5600u64 && got < 5700u64
+            for f in 0u64..got {
+                let (wl, wr) = clip.sample_stereo(f.to_f64() * step)
+                assert (out[f * 2u64] - wl).abs() < 1e-4f32
+                assert (out[f * 2u64 + 1u64] - wr).abs() < 1e-4f32
+            }
+        }
+    }
+}
+
+test "QoaStream stereo multi-frame streaming preserves independent channels and loops cleanly" {
+    // Build a 2-frame stereo QOA file (4 frames + 4 frames = 8 stereo frames total).
+    let buf: Vec<u8> = Vec.with_capacity(128u64)
+    buf.push(0x71u8)
+    buf.push(0x6Fu8)
+    buf.push(0x61u8)
+    buf.push(0x66u8)
+    c_push_u32_be(mut buf, 8u32)
+
+    // Frame 0: 4 stereo frames, L positive (+14336), R negative (-14336)
+    let fh = (2u64 << 56u64) | (48000u64 << 32u64) | (4u64 << 16u64) | 56u64
+    c_push_u64_be(mut buf, fh)
+    for _ in 0u32..16u32 { c_push_i16_be(mut buf, 0i64) }
+    let wl0: u64 = (15u64 << 60u64) | (6u64 << 57u64) | (6u64 << 54u64) | (6u64 << 51u64) | (6u64 << 48u64)
+    let wr0: u64 = (15u64 << 60u64) | (7u64 << 57u64) | (7u64 << 54u64) | (7u64 << 51u64) | (7u64 << 48u64)
+    c_push_u64_be(mut buf, wl0)
+    c_push_u64_be(mut buf, wr0)
+
+    // Frame 1: 4 stereo frames, L negative (-5120), R positive (+5120)
+    c_push_u64_be(mut buf, fh)
+    for _ in 0u32..16u32 { c_push_i16_be(mut buf, 0i64) }
+    let wl1: u64 = (15u64 << 60u64) | (3u64 << 57u64) | (3u64 << 54u64) | (3u64 << 51u64) | (3u64 << 48u64)
+    let wr1: u64 = (15u64 << 60u64) | (2u64 << 57u64) | (2u64 << 54u64) | (2u64 << 51u64) | (2u64 << 48u64)
+    c_push_u64_be(mut buf, wl1)
+    c_push_u64_be(mut buf, wr1)
+
+    let ref_copy: Vec<u8> = Vec.with_capacity(buf.len())
+    for i in 0u64..buf.len() { ref_copy.push(buf[i]) }
+
+    let clip_opt = decode_qoa(ref_copy.view_of())
+    let st_opt = QoaStream.open(move buf)
+    assert clip_opt.is_some()
+    assert st_opt.is_some()
+
+    if clip_opt is .Some(clip) {
+        if st_opt is .Some(st) {
+            assert st.channels == 2u16
+            assert st.total_frames == 8u64
+            // Max frame size is 4 stereo frames = 8 floats = 32 bytes.
+            assert st.cache_bytes() == 32u64
+
+            let out: Vec<f32> = Vec.filled(20u64 * 2u64, 0.0f32)
+            let got = st.read_stereo(mut out.view_of_mut(), 20u64, true)
+            assert got == 20u64
+            for f in 0u64..20u64 {
+                let idx = f % 8u64
+                assert out[f * 2u64] == clip.samples[idx * 2u64]
+                assert out[f * 2u64 + 1u64] == clip.samples[idx * 2u64 + 1u64]
+            }
+            // Frame 0 starts L>0, R<0; frame 1 starts L<0, R>0.
+            assert out[0u64] > 0.4f32 && out[1u64] < -0.4f32
+            assert out[8u64] < -0.1f32 && out[9u64] > 0.1f32
+        }
+    }
+}
+
+test "ImaAdpcmStream handles 4x upsampling (12 kHz) and 2x downsampling (96 kHz) across block boundaries" {
+    // 12 kHz mono, block_align = 32 -> 57 samples/block, 150 samples (3 blocks).
+    let n: u64 = 150u64
+    let pcm: Vec<i32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let v = ((i.to_f32() * 0.15f32).sin() * 18000.0f32).round().to_i32()
+        pcm.push(v)
+    }
+
+    let wav_12_ref = build_wav_ima_mono(12000u32, 32u16, pcm.view_of(), true)
+    let wav_12_st = build_wav_ima_mono(12000u32, 32u16, pcm.view_of(), true)
+    let c12 = decode_wav_ima_adpcm(wav_12_ref.view_of())
+    let s12 = ImaAdpcmStream.open(move wav_12_st)
+    assert c12.is_some() && s12.is_some()
+    if c12 is .Some(clip) {
+        if s12 is .Some(st) {
+            // 150 frames at 12 kHz -> 600 frames at 48 kHz; exercises prev_tail across 3 consecutive
+            // fractional samples (0.25, 0.50, 0.75) on every block boundary!
+            let out: Vec<f32> = Vec.filled(640u64 * 2u64, 0.0f32)
+            let got = st.read_stereo(mut out.view_of_mut(), 640u64, false)
+            assert got == n * 4u64
+            for f in 0u64..got {
+                let (wl, wr) = clip.sample_stereo(f.to_f64() * 0.25)
+                assert (out[f * 2u64] - wl).abs() < 1e-5f32
+                assert (out[f * 2u64 + 1u64] - wr).abs() < 1e-5f32
+            }
+        }
+    }
+
+    // 96 kHz mono -> 48 kHz (step = 2.0, exact 75 output frames).
+    let wav_96_ref = build_wav_ima_mono(96000u32, 32u16, pcm.view_of(), true)
+    let wav_96_st = build_wav_ima_mono(96000u32, 32u16, pcm.view_of(), true)
+    let c96 = decode_wav_ima_adpcm(wav_96_ref.view_of())
+    let s96 = ImaAdpcmStream.open(move wav_96_st)
+    assert c96.is_some() && s96.is_some()
+    if c96 is .Some(clip) {
+        if s96 is .Some(st) {
+            let out: Vec<f32> = Vec.filled(100u64 * 2u64, 0.0f32)
+            let got = st.read_stereo(mut out.view_of_mut(), 100u64, false)
+            assert got == n / 2u64
+            for f in 0u64..got {
+                assert out[f * 2u64] == clip.samples[f * 2u64]
+                assert out[f * 2u64 + 1u64] == clip.samples[f * 2u64]
+            }
+        }
+    }
+}
+
+test "ImaAdpcmStream and QoaStream reject malformed and truncated buffers cleanly" {
+    let empty1: Vec<u8> = Vec.with_capacity(0u64)
+    let empty2: Vec<u8> = Vec.with_capacity(0u64)
+    assert ImaAdpcmStream.open(move empty1).is_none()
+    assert QoaStream.open(move empty2).is_none()
+
+    let junk1: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let junk2: Vec<u8> = [0x71u8, 0x6Fu8, 0x61u8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8]
+    assert ImaAdpcmStream.open(move junk1).is_none()
+    assert QoaStream.open(move junk2).is_none()
+
+    // Reject PCM WAV (0x0001) in ImaAdpcmStream.open.
+    let pcm16: Vec<i16> = [0i16, 1000i16, 2000i16, 1000i16]
+    let pcm_wav = build_wav_pcm16(48000u32, 1u16, pcm16.view_of())
+    assert ImaAdpcmStream.open(move pcm_wav).is_none()
+
+    // Every truncated prefix of a valid QOA stream must return None cleanly.
+    let tone: Vec<f32> = [0.0f32, 0.25f32, 0.5f32, 0.25f32, 0.0f32, -0.25f32, -0.5f32, -0.25f32]
+    let valid_qoa = encode_qoa_mono(tone.view_of(), 48000u32)
+    let cut: u64 = 0u64
+    while cut < valid_qoa.len() {
+        let prefix: Vec<u8> = Vec.with_capacity(cut)
+        for i in 0u64..cut { prefix.push(valid_qoa[i]) }
+        assert QoaStream.open(move prefix).is_none()
+        cut += 1u64
+    }
+}
+
+test "spatial_gain_pan computes smooth rolloff and accurate stereo pan across 3D positions" {
+    let l_pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let l_right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let ref_d = 2.0f32
+    let max_d = 20.0f32
+
+    // Coincident with listener: full gain, center pan.
+    let at_origin = spatial_gain_pan(l_pos, l_right, [0.0f32, 0.0f32, 0.0f32], ref_d, max_d)
+    assert (at_origin.gain - 1.0f32).abs() < 1e-5f32
+    assert at_origin.pan.abs() < 1e-5f32
+
+    // Inside ref_dist on the right: full gain (1.0), hard right pan (+1.0).
+    let near_right = spatial_gain_pan(l_pos, l_right, [1.0f32, 0.0f32, 0.0f32], ref_d, max_d)
+    assert (near_right.gain - 1.0f32).abs() < 1e-5f32
+    assert (near_right.pan - 1.0f32).abs() < 1e-5f32
+
+    // Hard left at ref_dist: full gain, pan = -1.0.
+    let at_ref_left = spatial_gain_pan(l_pos, l_right, [-2.0f32, 0.0f32, 0.0f32], ref_d, max_d)
+    assert (at_ref_left.gain - 1.0f32).abs() < 1e-5f32
+    assert (at_ref_left.pan - -1.0f32).abs() < 1e-5f32
+
+    // Directly ahead (center): pan = 0.0, gain smoothly attenuated between ref_dist and max_dist.
+    let mid_front = spatial_gain_pan(l_pos, l_right, [0.0f32, 0.0f32, -6.0f32], ref_d, max_d)
+    let far_front = spatial_gain_pan(l_pos, l_right, [0.0f32, 0.0f32, -14.0f32], ref_d, max_d)
+    assert mid_front.pan.abs() < 1e-5f32
+    assert far_front.pan.abs() < 1e-5f32
+    assert mid_front.gain < 1.0f32 && mid_front.gain > far_front.gain
+    assert far_front.gain > 0.0f32
+
+    // 45 degrees front-right: pan = ~+0.7071, non-unit listener_right normalized cleanly.
+    let diag = spatial_gain_pan(l_pos, [3.0f32, 0.0f32, 0.0f32], [4.0f32, 0.0f32, -4.0f32], ref_d, max_d)
+    assert (diag.pan - 0.70710678f32).abs() < 1e-4f32
+    assert diag.gain > 0.0f32 && diag.gain < 1.0f32
+
+    // At and beyond max_dist: gain == 0.0.
+    let at_max = spatial_gain_pan(l_pos, l_right, [20.0f32, 0.0f32, 0.0f32], ref_d, max_d)
+    let beyond = spatial_gain_pan(l_pos, l_right, [35.0f32, 10.0f32, -5.0f32], ref_d, max_d)
+    assert at_max.gain == 0.0f32
+    assert beyond.gain == 0.0f32
+    assert beyond.pan >= -1.0f32 && beyond.pan <= 1.0f32
+
+    // Degenerate zero listener_right never produces NaN.
+    let zero_r = spatial_gain_pan(l_pos, [0.0f32, 0.0f32, 0.0f32], [5.0f32, 0.0f32, 0.0f32], ref_d, max_d)
+    assert zero_r.pan == 0.0f32
+    assert zero_r.gain > 0.0f32 && zero_r.gain < 1.0f32
+}
+
+test "MusicPlayer.set_focus_level ramps smoothly to 0.25 ducking and preserves set_audio_focus" {
+    let bank = ClipBank.new()
+    let pcm: Vec<i16> = Vec.with_capacity(32u64)
+    for _ in 0u32..32u32 {
+        pcm.push(16384i16)
+    }
+    let wav = build_wav_pcm16(48000u32, 2u16, pcm.view_of())
+    let tid = bank.load_wav(wav.view_of()) ?? 0u32
+
+    let m = SfxMixer.new()
+    m.master_gain = 1.0f32
+    m.music.set_track(tid, true)
+    m.music.set_volume(1.0f32)
+    m.music.play()
+
+    // Initial full focus.
+    assert m.music.focus_target == 1.0f32
+    assert m.music.focus_gain == 1.0f32
+    assert m.music.audio_focus
+
+    // Transient duck to 0.25: ramps smoothly without jumping or clicking.
+    m.music.set_focus_level(0.25f32)
+    assert (m.music.focus_target - 0.25f32).abs() < 1e-6f32
+    assert m.music.audio_focus
+
+    let buf: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    // After 128 frames, focus_gain is mid-ramp between 0.25 and 1.0.
+    m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 128u64)
+    assert m.music.focus_gain < 1.0f32 && m.music.focus_gain > 0.25f32
+    // Adjacent samples never jump abruptly (click-free ramp).
+    for i in 1u64..128u64 {
+        let delta = (buf[i * 2u64] - buf[(i - 1u64) * 2u64]).abs()
+        assert delta < 0.01f32
+    }
+
+    // After ~1200 frames total, settles cleanly at exact 0.25.
+    for _ in 0u32..10u32 {
+        m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 128u64)
+    }
+    assert (m.music.focus_gain - 0.25f32).abs() < 1e-5f32
+    assert buf[254u64] > 0.05f32
+
+    // Further duck to 0.0 (transient loss): audio_focus becomes false and ramps cleanly to silence.
+    m.music.set_focus_level(0.0f32)
+    assert !m.music.audio_focus
+    assert m.music.focus_target == 0.0f32
+    for _ in 0u32..4u32 {
+        m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 128u64)
+    }
+    assert m.music.focus_gain == 0.0f32
+    assert buf[254u64] == 0.0f32
+
+    // Out-of-range clamping and set_audio_focus(true) restores full 1.0.
+    m.music.set_focus_level(-0.5f32)
+    assert m.music.focus_target == 0.0f32
+    assert !m.music.audio_focus
+    m.music.set_focus_level(2.0f32)
+    assert m.music.focus_target == 1.0f32
+    assert m.music.audio_focus
+    m.music.set_audio_focus(false)
+    assert m.music.focus_target == 0.0f32
+    assert !m.music.audio_focus
+    m.music.set_audio_focus(true)
+    assert m.music.focus_target == 1.0f32
+    assert m.music.audio_focus
+    for _ in 0u32..12u32 {
+        m.render_stereo_with_clips(mut bank, mut buf.view_of_mut(), 128u64)
+    }
+    assert m.music.focus_gain == 1.0f32
+}

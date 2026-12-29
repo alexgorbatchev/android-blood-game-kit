@@ -19,14 +19,23 @@
 
 typedef struct FrameUbo {
     float view_proj[16];
+    float inv_view_proj[16];
     float light_vp[16];
     float eye_and_flags[4];
     float light_dir_amb[4];
     float point_pos_radius[SCENE3D_MAX_POINT_LIGHTS][4];
     float point_col_int[SCENE3D_MAX_POINT_LIGHTS][4];
+    float atmo_sun_dir_int[4];
+    float atmo_sun_col_size[4];
+    float atmo_moon_dir_int[4];
+    float atmo_moon_col_stars[4];
+    float atmo_sky_zenith_fog[4];
+    float atmo_sky_horiz_exp[4];
+    float atmo_gnd_amb_bloom[4];
+    float atmo_sky_params[4];
 } FrameUbo;
 
-_Static_assert(sizeof(FrameUbo) == 288u, "FrameUbo must be 288 bytes");
+_Static_assert(sizeof(FrameUbo) == 480u, "FrameUbo must be 480 bytes");
 
 typedef struct GpuMesh {
     VkBuffer vb;
@@ -53,6 +62,7 @@ typedef struct CpuMeshSlot {
     uint32_t vcount;
     uint16_t *indices;
     uint32_t icount;
+    float max_radius;
     uint64_t generation;
 } CpuMeshSlot;
 
@@ -117,6 +127,7 @@ struct Scene3DVk {
     // Main 3D pass
     VkPipelineLayout pipeline_layout;
     VkRenderPass render_pass;
+    VkPipeline sky_pipeline;
     VkPipeline pipeline;
     VkPipeline pipeline_alpha;
     VkFormat color_format;
@@ -141,6 +152,26 @@ static Scene3DInstance g_insts[SCENE3D_MAX_INSTANCES];
 static uint32_t g_inst_count = 0u;
 static Scene3DPointLight g_point_lights[SCENE3D_MAX_POINT_LIGHTS];
 static uint32_t g_point_light_count = 0u;
+static const Scene3DAtmosphere k_default_atmo = {
+    .sun_dir_intensity = { 0.46f, 0.82f, 0.34f, 2.8f },
+    .sun_color_size = { 1.0f, 0.96f, 0.88f, 0.9985f },
+    .moon_dir_intensity = { -0.46f, -0.82f, -0.34f, 0.0f },
+    .moon_color_stars = { 0.68f, 0.78f, 1.0f, 0.0f },
+    .sky_zenith_fog = { 0.06f, 0.16f, 0.42f, 0.008f },
+    .sky_horizon_exp = { 0.42f, 0.58f, 0.78f, 1.05f },
+    .ground_ambient_bloom = { 0.06f, 0.07f, 0.08f, 0.35f },
+    .sky_params = { 0.0f, 0.45f, 0.0f, 1.0f },
+};
+static Scene3DAtmosphere g_atmo = {
+    .sun_dir_intensity = { 0.46f, 0.82f, 0.34f, 2.8f },
+    .sun_color_size = { 1.0f, 0.96f, 0.88f, 0.9985f },
+    .moon_dir_intensity = { -0.46f, -0.82f, -0.34f, 0.0f },
+    .moon_color_stars = { 0.68f, 0.78f, 1.0f, 0.0f },
+    .sky_zenith_fog = { 0.06f, 0.16f, 0.42f, 0.008f },
+    .sky_horizon_exp = { 0.42f, 0.58f, 0.78f, 1.05f },
+    .ground_ambient_bloom = { 0.06f, 0.07f, 0.08f, 0.35f },
+    .sky_params = { 0.0f, 0.45f, 0.0f, 1.0f },
+};
 static CpuMeshSlot g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen_counter = 1u;
@@ -167,10 +198,19 @@ void game_render_set_lights(const Scene3DPointLight *lights, size_t count) {
     g_point_light_count = (uint32_t)count;
 }
 
+void game_render_set_atmosphere(const Scene3DAtmosphere *atmo) {
+    if (atmo == NULL) {
+        g_atmo = k_default_atmo;
+        return;
+    }
+    g_atmo = *atmo;
+}
+
 void game_render_clear(void) {
     g_inst_count = 0u;
     g_point_light_count = 0u;
     memset(g_point_lights, 0, sizeof(g_point_lights));
+    g_atmo = k_default_atmo;
 }
 
 uint32_t game_render_upload_mesh(
@@ -184,12 +224,19 @@ uint32_t game_render_upload_mesh(
     if (!vc || !ic) { free(vc); free(ic); return 0u; }
     memcpy(vc, verts, vcount * sizeof(Scene3DVertex));
     memcpy(ic, indices, icount * sizeof(uint16_t));
+    float max_r2 = 1.85f * 1.85f;
+    for (size_t i = 0u; i < vcount; i++) {
+        float x = vc[i].pos[0], y = vc[i].pos[1], z = vc[i].pos[2];
+        float r2 = x * x + y * y + z * z;
+        if (r2 > max_r2) max_r2 = r2;
+    }
     free(g_cpu_meshes[slot].verts);
     free(g_cpu_meshes[slot].indices);
     g_cpu_meshes[slot].verts = vc;
     g_cpu_meshes[slot].vcount = (uint32_t)vcount;
     g_cpu_meshes[slot].indices = ic;
     g_cpu_meshes[slot].icount = (uint32_t)icount;
+    g_cpu_meshes[slot].max_radius = sqrtf(max_r2) * 1.05f;
     g_cpu_meshes[slot].generation = ++g_gen_counter;
     return slot;
 }
@@ -639,8 +686,10 @@ static bool s3d_init_shadow(Scene3DVk *s) {
 }
 
 static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
-    if (s->render_pass != VK_NULL_HANDLE && s->pipeline != VK_NULL_HANDLE &&
-        s->pipeline_alpha != VK_NULL_HANDLE && s->color_format == color_fmt) return true;
+    if (s->render_pass != VK_NULL_HANDLE && s->sky_pipeline != VK_NULL_HANDLE &&
+        s->pipeline != VK_NULL_HANDLE && s->pipeline_alpha != VK_NULL_HANDLE &&
+        s->color_format == color_fmt) return true;
+    if (s->sky_pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->sky_pipeline, NULL); s->sky_pipeline = VK_NULL_HANDLE; }
     if (s->pipeline_alpha != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL); s->pipeline_alpha = VK_NULL_HANDLE; }
     if (s->pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline, NULL); s->pipeline = VK_NULL_HANDLE; }
     if (s->render_pass != VK_NULL_HANDLE) { s->vk.DestroyRenderPass(s->device, s->render_pass, NULL); s->render_pass = VK_NULL_HANDLE; }
@@ -806,10 +855,58 @@ static bool s3d_ensure_pipeline(Scene3DVk *s, VkFormat color_fmt) {
         : rc;
     s->vk.DestroyShaderModule(s->device, frag, NULL);
     s->vk.DestroyShaderModule(s->device, vert, NULL);
-    if (rc != VK_SUCCESS || rc_alpha != VK_SUCCESS) {
+
+    VkResult rc_sky = VK_ERROR_INITIALIZATION_FAILED;
+    if (rc == VK_SUCCESS && rc_alpha == VK_SUCCESS) {
+        const VkShaderModuleCreateInfo svci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(k_scene3d_sky_vert_spv), .pCode = k_scene3d_sky_vert_spv,
+        };
+        const VkShaderModuleCreateInfo sfci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(k_scene3d_sky_frag_spv), .pCode = k_scene3d_sky_frag_spv,
+        };
+        VkShaderModule svert = VK_NULL_HANDLE, sfrag = VK_NULL_HANDLE;
+        if (s->vk.CreateShaderModule(s->device, &svci, NULL, &svert) == VK_SUCCESS &&
+            s->vk.CreateShaderModule(s->device, &sfci, NULL, &sfrag) == VK_SUCCESS) {
+            const VkPipelineShaderStageCreateInfo sstages[2] = {
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = svert, .pName = "main" },
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = sfrag, .pName = "main" },
+            };
+            const VkPipelineVertexInputStateCreateInfo svi = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            };
+            const VkPipelineRasterizationStateCreateInfo srast = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .polygonMode = VK_POLYGON_MODE_FILL,
+                .cullMode = VK_CULL_MODE_NONE,
+                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                .lineWidth = 1.0f,
+            };
+            const VkPipelineDepthStencilStateCreateInfo sds = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                .depthTestEnable = VK_FALSE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+            };
+            const VkGraphicsPipelineCreateInfo spci = {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                .stageCount = 2u, .pStages = sstages,
+                .pVertexInputState = &svi, .pInputAssemblyState = &ia,
+                .pViewportState = &vp, .pRasterizationState = &srast,
+                .pMultisampleState = &ms, .pDepthStencilState = &sds,
+                .pColorBlendState = &blend, .pDynamicState = &dyn,
+                .layout = s->pipeline_layout, .renderPass = s->render_pass,
+            };
+            rc_sky = s->vk.CreateGraphicsPipelines(s->device, VK_NULL_HANDLE, 1u, &spci, NULL, &s->sky_pipeline);
+        }
+        if (sfrag != VK_NULL_HANDLE) s->vk.DestroyShaderModule(s->device, sfrag, NULL);
+        if (svert != VK_NULL_HANDLE) s->vk.DestroyShaderModule(s->device, svert, NULL);
+    }
+
+    if (rc != VK_SUCCESS || rc_alpha != VK_SUCCESS || rc_sky != VK_SUCCESS) {
+        if (s->sky_pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->sky_pipeline, NULL); s->sky_pipeline = VK_NULL_HANDLE; }
         if (s->pipeline != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline, NULL); s->pipeline = VK_NULL_HANDLE; }
         if (s->pipeline_alpha != VK_NULL_HANDLE) { s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL); s->pipeline_alpha = VK_NULL_HANDLE; }
-        S3D_LOGW("scene3d pipeline failed: %d / %d", (int)rc, (int)rc_alpha);
+        S3D_LOGW("scene3d pipeline failed: %d / %d / %d", (int)rc, (int)rc_alpha, (int)rc_sky);
         return false;
     }
     s->color_format = color_fmt;
@@ -1189,6 +1286,7 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->shadow_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->shadow_view, NULL);
     if (s->shadow_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->shadow_image, NULL);
     if (s->shadow_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->shadow_mem, NULL);
+    if (s->sky_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->sky_pipeline, NULL);
     if (s->pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL);
     if (s->pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline, NULL);
     if (s->render_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->render_pass, NULL);
@@ -1308,44 +1406,161 @@ static void s3d_sort_alpha_desc(S3DAlphaSortItem *items, uint32_t n) {
     }
 }
 
+static bool s3d_invert_mat4(const float m[16], float out[16]) {
+    double inv[16];
+    double d[16];
+    for (int i = 0; i < 16; i++) d[i] = (double)m[i];
+
+    inv[0] =  d[5]*d[10]*d[15] - d[5]*d[11]*d[14] - d[9]*d[6]*d[15] + d[9]*d[7]*d[14] + d[13]*d[6]*d[11] - d[13]*d[7]*d[10];
+    inv[4] = -d[4]*d[10]*d[15] + d[4]*d[11]*d[14] + d[8]*d[6]*d[15] - d[8]*d[7]*d[14] - d[12]*d[6]*d[11] + d[12]*d[7]*d[10];
+    inv[8] =  d[4]*d[9]*d[15]  - d[4]*d[11]*d[13] - d[8]*d[5]*d[15] + d[8]*d[7]*d[13] + d[12]*d[5]*d[11] - d[12]*d[7]*d[9];
+    inv[12] = -d[4]*d[9]*d[14] + d[4]*d[10]*d[13] + d[8]*d[5]*d[14] - d[8]*d[6]*d[13] - d[12]*d[5]*d[10] + d[12]*d[6]*d[9];
+
+    inv[1] = -d[1]*d[10]*d[15] + d[1]*d[11]*d[14] + d[9]*d[2]*d[15] - d[9]*d[3]*d[14] - d[13]*d[2]*d[11] + d[13]*d[3]*d[10];
+    inv[5] =  d[0]*d[10]*d[15] - d[0]*d[11]*d[14] - d[8]*d[2]*d[15] + d[8]*d[3]*d[14] + d[12]*d[2]*d[11] - d[12]*d[3]*d[10];
+    inv[9] = -d[0]*d[9]*d[15]  + d[0]*d[11]*d[13] + d[8]*d[1]*d[15] - d[8]*d[3]*d[13] - d[12]*d[1]*d[11] + d[12]*d[3]*d[9];
+    inv[13] = d[0]*d[9]*d[14]  - d[0]*d[10]*d[13] - d[8]*d[1]*d[14] + d[8]*d[2]*d[13] + d[12]*d[1]*d[10] - d[12]*d[2]*d[9];
+
+    inv[2] =  d[1]*d[6]*d[15]  - d[1]*d[7]*d[14]  - d[5]*d[2]*d[15] + d[5]*d[3]*d[14] + d[13]*d[2]*d[7]  - d[13]*d[3]*d[6];
+    inv[6] = -d[0]*d[6]*d[15]  + d[0]*d[7]*d[14]  + d[4]*d[2]*d[15] - d[4]*d[3]*d[14] - d[12]*d[2]*d[7]  + d[12]*d[3]*d[6];
+    inv[10] = d[0]*d[5]*d[15]  - d[0]*d[7]*d[13]  - d[4]*d[1]*d[15] + d[4]*d[3]*d[13] + d[12]*d[1]*d[7]  - d[12]*d[3]*d[5];
+    inv[14] = -d[0]*d[5]*d[14] + d[0]*d[6]*d[13]  + d[4]*d[1]*d[14] - d[4]*d[2]*d[13] - d[12]*d[1]*d[6]  + d[12]*d[2]*d[5];
+
+    inv[3] = -d[1]*d[6]*d[11]  + d[1]*d[7]*d[10]  + d[5]*d[2]*d[11] - d[5]*d[3]*d[10] - d[9]*d[2]*d[7]   + d[9]*d[3]*d[6];
+    inv[7] =  d[0]*d[6]*d[11]  - d[0]*d[7]*d[10]  - d[4]*d[2]*d[11] + d[4]*d[3]*d[10] + d[8]*d[2]*d[7]   - d[8]*d[3]*d[6];
+    inv[11] = -d[0]*d[5]*d[11] + d[0]*d[7]*d[9]   + d[4]*d[1]*d[11] - d[4]*d[3]*d[9]  - d[8]*d[1]*d[7]   + d[8]*d[3]*d[5];
+    inv[15] = d[0]*d[5]*d[10]  - d[0]*d[6]*d[9]   - d[4]*d[1]*d[10] + d[4]*d[2]*d[9]  + d[8]*d[1]*d[6]   - d[8]*d[2]*d[5];
+
+    double det = d[0]*inv[0] + d[1]*inv[4] + d[2]*inv[8] + d[3]*inv[12];
+    if (fabs(det) < 1e-12 || !isfinite(det)) {
+        memset(out, 0, sizeof(float) * 16u);
+        out[0] = out[5] = out[10] = out[15] = 1.0f;
+        return false;
+    }
+    double idet = 1.0 / det;
+    for (int i = 0; i < 16; i++) out[i] = (float)(inv[i] * idet);
+    return true;
+}
+
+typedef struct S3DFrustum {
+    float planes[6][4];
+    bool active[6];
+} S3DFrustum;
+
+static void s3d_extract_frustum(const float m[16], S3DFrustum *f) {
+    float r0[4] = { m[0], m[4], m[8],  m[12] };
+    float r1[4] = { m[1], m[5], m[9],  m[13] };
+    float r2[4] = { m[2], m[6], m[10], m[14] };
+    float r3[4] = { m[3], m[7], m[11], m[15] };
+
+    float raw[6][4] = {
+        { r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3] },
+        { r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3] },
+        { r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3] },
+        { r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3] },
+        { r2[0],         r2[1],         r2[2],         r2[3]         },
+        { r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3] },
+    };
+    for (int p = 0; p < 6; p++) {
+        float len = sqrtf(raw[p][0]*raw[p][0] + raw[p][1]*raw[p][1] + raw[p][2]*raw[p][2]);
+        if (len > 1e-7f && isfinite(len)) {
+            float inv = 1.0f / len;
+            f->planes[p][0] = raw[p][0] * inv;
+            f->planes[p][1] = raw[p][1] * inv;
+            f->planes[p][2] = raw[p][2] * inv;
+            f->planes[p][3] = raw[p][3] * inv;
+            f->active[p] = true;
+        } else {
+            f->active[p] = false;
+        }
+    }
+}
+
+static bool s3d_instance_visible(const S3DFrustum *f, const Scene3DInstance *inst) {
+    if ((inst->shape & SCENE3D_FLAG_FLOOR_GRID) != 0u) return true;
+    uint32_t m = inst->shape & 0xFFu;
+    float sx = fabsf(inst->scale[0]);
+    float sy = fabsf(inst->scale[1]);
+    float sz = fabsf(inst->scale[2]);
+    float max_sc = fmaxf(sx, fmaxf(sy, sz));
+    float r = max_sc * 1.85f;
+    if (m == SCENE3D_SHAPE_CAPSULE) {
+        float cap_r = sx + sy + 0.1f;
+        if (cap_r > r) r = cap_r;
+    } else if (m >= SCENE3D_FIRST_CUSTOM && m < SCENE3D_MAX_MESHES && g_cpu_meshes[m].max_radius > 1.85f) {
+        r = max_sc * g_cpu_meshes[m].max_radius;
+    }
+    float px = inst->pos[0], py = inst->pos[1], pz = inst->pos[2];
+    for (int p = 0; p < 6; p++) {
+        if (!f->active[p]) continue;
+        float dist = f->planes[p][0]*px + f->planes[p][1]*py + f->planes[p][2]*pz + f->planes[p][3];
+        if (dist < -r) return false;
+    }
+    return true;
+}
+
 void scene3d_vk_record(
     Scene3DVk *s, VkCommandBuffer cmd, uint32_t frame_idx, uint32_t img_idx, uint32_t rot_bits) {
     if (!s || img_idx >= s->fb_count || s->render_pass == VK_NULL_HANDLE ||
-        s->pipeline == VK_NULL_HANDLE || s->pipeline_alpha == VK_NULL_HANDLE) return;
+        s->sky_pipeline == VK_NULL_HANDLE || s->pipeline == VK_NULL_HANDLE ||
+        s->pipeline_alpha == VK_NULL_HANDLE) return;
     uint32_t fi = frame_idx % SCENE3D_FRAMES;
 
     s3d_sync_resources(s, cmd);
 
-    // Partition instances: opaque sorted by mesh slot first, then alpha-blended sorted back-to-front.
-    uint32_t opaque_counts[SCENE3D_MAX_MESHES] = {0};
+    S3DFrustum frustum;
+    s3d_extract_frustum(g_cam.view_proj, &frustum);
+
+    // Partition instances with CPU view-frustum culling:
+    // Each opaque mesh bucket stores visible instances first (drawn in main + shadow passes),
+    // followed by off-frustum shadow casters (drawn ONLY in shadow pass so shadows never pop).
+    // Alpha-blended instances are frustum-culled and sorted back-to-front.
+    uint32_t vis_opaque_counts[SCENE3D_MAX_MESHES] = {0};
+    uint32_t culled_shadow_counts[SCENE3D_MAX_MESHES] = {0};
+    static uint8_t inst_vis[SCENE3D_MAX_INSTANCES];
     static S3DAlphaSortItem alpha_items[SCENE3D_MAX_INSTANCES];
     uint32_t alpha_count = 0u;
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
-        if (m >= SCENE3D_MAX_MESHES) continue;
+        if (m >= SCENE3D_MAX_MESHES) { inst_vis[i] = 0u; continue; }
+        bool vis = s3d_instance_visible(&frustum, &g_insts[i]);
+        inst_vis[i] = vis ? 1u : 0u;
         if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+            if (!vis) continue;
             float dx = g_insts[i].pos[0] - g_cam.eye[0];
             float dy = g_insts[i].pos[1] - g_cam.eye[1];
             float dz = g_insts[i].pos[2] - g_cam.eye[2];
             alpha_items[alpha_count++] = (S3DAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
-        } else {
-            opaque_counts[m]++;
+        } else if (vis) {
+            vis_opaque_counts[m]++;
+        } else if ((g_insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u) {
+            culled_shadow_counts[m]++;
         }
     }
     uint32_t opaque_offsets[SCENE3D_MAX_MESHES];
-    uint32_t cursor[SCENE3D_MAX_MESHES];
+    uint32_t vis_cursor[SCENE3D_MAX_MESHES];
+    uint32_t culled_cursor[SCENE3D_MAX_MESHES];
+    uint32_t total_opaque_counts[SCENE3D_MAX_MESHES];
     uint32_t opaque_total = 0u;
+    uint32_t vis_opaque_total = 0u;
     for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
         opaque_offsets[m] = opaque_total;
-        cursor[m] = opaque_total;
-        opaque_total += opaque_counts[m];
+        vis_cursor[m] = opaque_total;
+        culled_cursor[m] = opaque_total + vis_opaque_counts[m];
+        total_opaque_counts[m] = vis_opaque_counts[m] + culled_shadow_counts[m];
+        opaque_total += total_opaque_counts[m];
+        vis_opaque_total += vis_opaque_counts[m];
     }
     Scene3DInstance *dst = s->inst_mapped[fi];
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
         if (m >= SCENE3D_MAX_MESHES) continue;
         if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) == 0u) {
-            dst[cursor[m]++] = g_insts[i];
+            if (inst_vis[i] != 0u) {
+                dst[vis_cursor[m]++] = g_insts[i];
+            } else if ((g_insts[i].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u) {
+                dst[culled_cursor[m]++] = g_insts[i];
+            }
         }
     }
     if (alpha_count > 1u) {
@@ -1354,15 +1569,29 @@ void scene3d_vk_record(
     for (uint32_t i = 0u; i < alpha_count; i++) {
         dst[opaque_total + i] = g_insts[alpha_items[i].src_idx];
     }
-    uint32_t total = opaque_total + alpha_count;
 
+    bool draw_sky = g_atmo.sky_params[0] > 0.5f;
     bool want_shadows = s->shadow_ready && g_cam.eye[3] > 0.5f;
+    bool shadow_is_moon = false;
+    float shadow_light_dir[4] = { g_cam.light_dir[0], g_cam.light_dir[1], g_cam.light_dir[2], g_cam.light_dir[3] };
+    if (draw_sky) {
+        if (g_atmo.sun_dir_intensity[3] > 0.05f && g_atmo.sun_dir_intensity[1] > 0.02f) {
+            shadow_light_dir[0] = g_atmo.sun_dir_intensity[0];
+            shadow_light_dir[1] = fmaxf(g_atmo.sun_dir_intensity[1], 0.14f);
+            shadow_light_dir[2] = g_atmo.sun_dir_intensity[2];
+        } else if (g_atmo.moon_dir_intensity[3] > 0.02f && g_atmo.moon_dir_intensity[1] > 0.02f) {
+            shadow_light_dir[0] = g_atmo.moon_dir_intensity[0];
+            shadow_light_dir[1] = fmaxf(g_atmo.moon_dir_intensity[1], 0.14f);
+            shadow_light_dir[2] = g_atmo.moon_dir_intensity[2];
+            shadow_is_moon = true;
+        }
+    }
     float light_vp[16];
-    s3d_build_light_vp(g_cam.light_dir, g_insts, g_inst_count, light_vp);
+    s3d_build_light_vp(shadow_light_dir, g_insts, g_inst_count, light_vp);
 
     // 1. Directional Shadow Map Pass (opaque casters only; skip when unchanged)
     if (s->shadow_ready) {
-        uint64_t shash = s3d_shadow_scene_hash(want_shadows, g_cam.light_dir, g_insts, g_inst_count, s);
+        uint64_t shash = s3d_shadow_scene_hash(want_shadows, shadow_light_dir, g_insts, g_inst_count, s);
         if (!s->shadow_valid || s->shadow_hash != shash) {
             const VkClearValue sclear = { .depthStencil = { 1.0f, 0u } };
             const VkRenderPassBeginInfo srp = {
@@ -1380,10 +1609,9 @@ void scene3d_vk_record(
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->shadow_pipeline);
                 s->vk.CmdPushConstants(cmd, s->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, light_vp);
                 for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                    if (opaque_counts[m] == 0u) continue;
-                    // Draw contiguous shadow-casting runs inside each opaque mesh bucket
+                    if (total_opaque_counts[m] == 0u) continue;
                     uint32_t run_start = 0u, run_len = 0u;
-                    for (uint32_t k = 0u; k < opaque_counts[m]; k++) {
+                    for (uint32_t k = 0u; k < total_opaque_counts[m]; k++) {
                         bool casts = (dst[opaque_offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
                         if (casts) {
                             if (run_len == 0u) run_start = opaque_offsets[m] + k;
@@ -1406,20 +1634,32 @@ void scene3d_vk_record(
     FrameUbo ubo;
     memset(&ubo, 0, sizeof(ubo));
     memcpy(ubo.view_proj, g_cam.view_proj, sizeof(ubo.view_proj));
+    (void)s3d_invert_mat4(g_cam.view_proj, ubo.inv_view_proj);
     memcpy(ubo.light_vp, light_vp, sizeof(ubo.light_vp));
     ubo.eye_and_flags[0] = g_cam.eye[0];
     ubo.eye_and_flags[1] = g_cam.eye[1];
     ubo.eye_and_flags[2] = g_cam.eye[2];
-    uint32_t flags = (rot_bits & 3u) | (s->encoded ? 4u : 0u) | (want_shadows ? 8u : 0u);
+    uint32_t flags = (rot_bits & 3u)
+        | (s->encoded ? 4u : 0u)
+        | (want_shadows ? 8u : 0u)
+        | (shadow_is_moon ? 16u : 0u);
     memcpy(&ubo.eye_and_flags[3], &flags, sizeof(uint32_t));
     memcpy(ubo.light_dir_amb, g_cam.light_dir, sizeof(ubo.light_dir_amb));
     for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
         memcpy(ubo.point_pos_radius[li], g_point_lights[li].pos_radius, sizeof(float) * 4u);
         memcpy(ubo.point_col_int[li], g_point_lights[li].color_intensity, sizeof(float) * 4u);
     }
+    memcpy(ubo.atmo_sun_dir_int, g_atmo.sun_dir_intensity, sizeof(float) * 4u);
+    memcpy(ubo.atmo_sun_col_size, g_atmo.sun_color_size, sizeof(float) * 4u);
+    memcpy(ubo.atmo_moon_dir_int, g_atmo.moon_dir_intensity, sizeof(float) * 4u);
+    memcpy(ubo.atmo_moon_col_stars, g_atmo.moon_color_stars, sizeof(float) * 4u);
+    memcpy(ubo.atmo_sky_zenith_fog, g_atmo.sky_zenith_fog, sizeof(float) * 4u);
+    memcpy(ubo.atmo_sky_horiz_exp, g_atmo.sky_horizon_exp, sizeof(float) * 4u);
+    memcpy(ubo.atmo_gnd_amb_bloom, g_atmo.ground_ambient_bloom, sizeof(float) * 4u);
+    memcpy(ubo.atmo_sky_params, g_atmo.sky_params, sizeof(float) * 4u);
     *s->ubo_mapped[fi] = ubo;
 
-    // 2. Main Color + Depth 3D Pass (Pass 1: opaque, Pass 2: alpha-blended back-to-front)
+    // 2. Main Color + Depth 3D Pass (Sky -> Opaque -> Alpha-Blended)
     float bg[4] = { g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f };
     if (s->encoded) {
         bg[0] = s3d_lin_to_srgb(bg[0]);
@@ -1438,7 +1678,7 @@ void scene3d_vk_record(
     };
     s->vk.CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    if (total > 0u) {
+    if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u) {
         const VkViewport vp = { 0.0f, 0.0f, (float)s->extent.width, (float)s->extent.height, 0.0f, 1.0f };
         const VkRect2D sc = { .extent = s->extent };
         s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
@@ -1446,17 +1686,24 @@ void scene3d_vk_record(
         s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
             0u, 1u, &s->frame_sets[fi], 0u, NULL);
 
+        if (draw_sky) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->sky_pipeline);
+            // builtin_ib starts with indices {0, 1, 2} from box face 0, driving gl_VertexIndex 0..2
+            s->vk.CmdBindIndexBuffer(cmd, s->builtin_ib, 0u, VK_INDEX_TYPE_UINT16);
+            s->vk.CmdDrawIndexed(cmd, 3u, 1u, 0u, 0, 0u);
+        }
+
         uint32_t bound_tex = UINT32_MAX;
-        if (opaque_total > 0u) {
+        if (vis_opaque_total > 0u) {
             s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline);
             for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                if (opaque_counts[m] == 0u) continue;
+                if (vis_opaque_counts[m] == 0u) continue;
                 uint32_t k = 0u;
-                while (k < opaque_counts[m]) {
+                while (k < vis_opaque_counts[m]) {
                     uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                     if (tex >= SCENE3D_MAX_TEXTURES || s->textures[tex].image == VK_NULL_HANDLE) tex = 0u;
                     uint32_t run = 1u;
-                    while (k + run < opaque_counts[m]) {
+                    while (k + run < vis_opaque_counts[m]) {
                         uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                         if (nt >= SCENE3D_MAX_TEXTURES || s->textures[nt].image == VK_NULL_HANDLE) nt = 0u;
                         if (nt != tex) break;

@@ -1,0 +1,448 @@
+namespace game_core
+
+/// Sentinel parent index for a root-level joint with no parent.
+pub const JOINT_NONE: i32 = -1i32
+
+/// Local or world-space TRS transform for a single skeletal joint.
+@derive(Copy)
+pub struct JointPose {
+    pub pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+}
+
+pub fn JointPose.identity() -> JointPose {
+    JointPose {}
+}
+
+priv fn skel_clamp01(t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0f32 {
+        0.0f32
+    } else if t >= 1.0f32 {
+        1.0f32
+    } else {
+        t
+    }
+}
+
+/// Blends two joint poses with linear translation/scale and shortest-path normalized SLERP rotation.
+pub fn JointPose.blend(a: JointPose, b: JointPose, t: f32) -> JointPose {
+    let k = skel_clamp01(t)
+    JointPose {
+        pos: a.pos.lerp(b.pos, k),
+        rot: math.Quat.slerp(a.rot, b.rot, k).normalize_or_identity(),
+        scale: a.scale.lerp(b.scale, k),
+    }
+}
+
+/// Composes a parent world transform with a child local transform.
+pub fn JointPose.combine(parent: JointPose, child: JointPose) -> JointPose {
+    let p_rot = parent.rot.normalize_or_identity()
+    let c_rot = child.rot.normalize_or_identity()
+    let scaled_offset = math.Vec3.mul(child.pos, parent.scale)
+    let pos = parent.pos.add(p_rot.mul_vec3(scaled_offset))
+    let rot = math.Quat.mul(p_rot, c_rot).normalize_or_identity()
+    let scale = math.Vec3.mul(parent.scale, child.scale)
+    JointPose { pos, rot, scale }
+}
+
+/// Joint definition within a hierarchical skeleton.
+pub struct JointDef {
+    pub name: str
+    pub parent: i32 = -1i32
+    pub bind: JointPose = JointPose {
+        pos: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 },
+    }
+}
+
+/// Hierarchical skeleton storing joint names, parent indices, and bind poses.
+pub struct Skeleton {
+    pub joints: Vec<JointDef>
+}
+
+pub fn Skeleton.new() -> Skeleton {
+    Skeleton { joints: Vec.new() }
+}
+
+/// Appends a joint to the skeleton and returns its index.
+pub fn Skeleton.add_joint(mut s: Skeleton, name: str, parent: i32, bind: JointPose) -> i32 {
+    let idx = s.joints.len().to_i32()
+    s.joints.push(JointDef {
+        name: name.clone(),
+        parent,
+        bind,
+    })
+    idx
+}
+
+pub fn Skeleton.len(s: Skeleton) -> u64 {
+    s.joints.len()
+}
+
+/// Evaluates world-space poses for every joint in topological parent-before-child order.
+/// Safely handles out-of-order parent links, out-of-range parent indices, and cycles.
+pub fn Skeleton.compute_world(
+    s: Skeleton,
+    root: JointPose,
+    local: [JointPose],
+) -> Vec<JointPose> {
+    let n = s.joints.len()
+    let world: Vec<JointPose> = Vec.with_capacity(n)
+    if n == 0u64 { return world }
+
+    let state: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        world.push(JointPose.identity())
+        state.push(0u8)
+    }
+
+    let chain: Vec<u64> = Vec.new()
+
+    for i in 0u64..n {
+        if state[i] == 2u8 { continue }
+
+        let p0 = s.joints[i].parent
+        let local_i = if i < local.len() { local[i] } else { s.joints[i].bind }
+
+        // Fast path: root-attached or invalid parent index.
+        if p0 < 0i32 || p0.to_u64() >= n || p0.to_u64() == i {
+            world[i] = JointPose.combine(root, local_i)
+            state[i] = 2u8
+            continue
+        }
+
+        // Fast path: parent already evaluated (standard topological order).
+        let p0u = p0.to_u64()
+        if state[p0u] == 2u8 {
+            world[i] = JointPose.combine(world[p0u], local_i)
+            state[i] = 2u8
+            continue
+        }
+
+        // General path: walk ancestor chain until reaching a root, computed node, or cycle.
+        chain.clear()
+        let cur = i
+        while true {
+            if state[cur] == 2u8 || state[cur] == 1u8 { break }
+            state[cur] = 1u8
+            chain.push(cur)
+            let p = s.joints[cur].parent
+            if p < 0i32 || p.to_u64() >= n { break }
+            let pu = p.to_u64()
+            if pu == cur { break }
+            cur = pu
+        }
+
+        // Unwind chain parent-before-child.
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            let j = chain[k]
+            let local_j = if j < local.len() { local[j] } else { s.joints[j].bind }
+            let p = s.joints[j].parent
+            let parent_world = if p >= 0i32 && p.to_u64() < n && p.to_u64() != j && state[p.to_u64()] == 2u8 {
+                world[p.to_u64()]
+            } else {
+                root
+            }
+            world[j] = JointPose.combine(parent_world, local_j)
+            state[j] = 2u8
+        }
+    }
+
+    world
+}
+
+/// Single timed joint pose sample inside an `AnimClip`.
+@derive(Copy)
+pub struct Keyframe {
+    pub time: f32 = 0.0f32
+    pub joint: u32 = 0u32
+    pub pose: JointPose = JointPose {
+        pos: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 },
+    }
+}
+
+/// Keyframed skeletal animation clip over one or more joints.
+pub struct AnimClip {
+    pub name: str
+    pub duration: f32 = 1.0f32
+    pub looping: bool = true
+    pub keys: Vec<Keyframe>
+}
+
+pub fn AnimClip.new(name: str, duration: f32, looping: bool) -> AnimClip {
+    let dur = if duration.is_nan() || duration < 0.0f32 { 0.0f32 } else { duration }
+    AnimClip {
+        name: name.clone(),
+        duration: dur,
+        looping,
+        keys: Vec.new(),
+    }
+}
+
+pub fn AnimClip.add_key(mut c: AnimClip, time: f32, joint: u32, pose: JointPose) {
+    if time.is_nan() { return }
+    let t = if time < 0.0f32 { 0.0f32 } else { time }
+    c.keys.push(Keyframe {
+        time: t,
+        joint,
+        pose,
+    })
+}
+
+priv fn skel_sample_time(clip: AnimClip, time: f32) -> f32 {
+    if time.is_nan() || clip.duration <= 0.0f32 {
+        return 0.0f32
+    }
+    if clip.looping {
+        time.rem_euclid(clip.duration)
+    } else if time <= 0.0f32 {
+        0.0f32
+    } else if time >= clip.duration {
+        clip.duration
+    } else {
+        time
+    }
+}
+
+/// Samples all skeleton joints at `time` into `out` (local poses).
+/// Unkeyed joints preserve their skeleton bind pose; looping clips wrap seamlessly across duration.
+pub fn AnimClip.sample_into(c: AnimClip, skel: Skeleton, time: f32, mut out: Vec<JointPose>) {
+    let n = skel.joints.len()
+    out.clear()
+    for j in 0u64..n {
+        out.push(skel.joints[j].bind)
+    }
+    let key_count = c.keys.len()
+    if n == 0u64 || key_count == 0u64 { return }
+
+    let t = skel_sample_time(c, time)
+
+    for j in 0u64..n {
+        let has_any = false
+        let first_idx: u64 = 0u64
+        let first_time = 0.0f32
+        let last_idx: u64 = 0u64
+        let last_time = 0.0f32
+
+        let has_prev = false
+        let prev_idx: u64 = 0u64
+        let prev_time = 0.0f32
+
+        let has_next = false
+        let next_idx: u64 = 0u64
+        let next_time = 0.0f32
+
+        for k in 0u64..key_count {
+            let kf = c.keys[k]
+            if kf.joint.to_u64() != j { continue }
+            let kt = kf.time
+            if !has_any {
+                has_any = true
+                first_idx = k
+                first_time = kt
+                last_idx = k
+                last_time = kt
+            } else {
+                if kt < first_time {
+                    first_idx = k
+                    first_time = kt
+                }
+                if kt >= last_time {
+                    last_idx = k
+                    last_time = kt
+                }
+            }
+            if kt <= t {
+                if !has_prev || kt >= prev_time {
+                    has_prev = true
+                    prev_idx = k
+                    prev_time = kt
+                }
+            }
+            if kt >= t {
+                if !has_next || kt < next_time {
+                    has_next = true
+                    next_idx = k
+                    next_time = kt
+                }
+            }
+        }
+
+        if !has_any { continue }
+
+        if first_idx == last_idx {
+            out[j] = c.keys[first_idx].pose
+            continue
+        }
+
+        if has_prev && has_next {
+            let span = next_time - prev_time
+            if prev_idx == next_idx || span <= 1e-6f32 {
+                out[j] = c.keys[prev_idx].pose
+            } else {
+                let alpha = (t - prev_time) / span
+                out[j] = JointPose.blend(c.keys[prev_idx].pose, c.keys[next_idx].pose, alpha)
+            }
+        } else if has_prev {
+            // t > last_time
+            if c.looping && c.duration > 0.0f32 {
+                let tail = if c.duration > last_time { c.duration - last_time } else { 0.0f32 }
+                let head = if first_time > 0.0f32 { first_time } else { 0.0f32 }
+                let span = tail + head
+                if span <= 1e-6f32 {
+                    out[j] = c.keys[last_idx].pose
+                } else {
+                    let alpha = (t - last_time) / span
+                    out[j] = JointPose.blend(c.keys[last_idx].pose, c.keys[first_idx].pose, alpha)
+                }
+            } else {
+                out[j] = c.keys[last_idx].pose
+            }
+        } else {
+            // has_next && !has_prev: t < first_time
+            if c.looping && c.duration > 0.0f32 {
+                let tail = if c.duration > last_time { c.duration - last_time } else { 0.0f32 }
+                let head = if first_time > 0.0f32 { first_time } else { 0.0f32 }
+                let span = tail + head
+                if span <= 1e-6f32 {
+                    out[j] = c.keys[first_idx].pose
+                } else {
+                    let alpha = (tail + t) / span
+                    out[j] = JointPose.blend(c.keys[last_idx].pose, c.keys[first_idx].pose, alpha)
+                }
+            } else {
+                out[j] = c.keys[first_idx].pose
+            }
+        }
+    }
+}
+
+/// Stateful skeletal animation player supporting clip playback, speed scaling, and smooth crossfades.
+pub struct AnimPlayer {
+    pub clips: Vec<AnimClip>
+    pub current: u32 = 0u32
+    pub time: f32 = 0.0f32
+    pub prev: u32 = 0u32
+    pub prev_time: f32 = 0.0f32
+    pub blend_elapsed: f32 = 0.0f32
+    pub blend_duration: f32 = 0.0f32
+    pub blending: bool = false
+    pub speed: f32 = 1.0f32
+}
+
+pub fn AnimPlayer.new() -> AnimPlayer {
+    AnimPlayer {
+        clips: Vec.new(),
+        current: 0u32,
+        time: 0.0f32,
+        prev: 0u32,
+        prev_time: 0.0f32,
+        blend_elapsed: 0.0f32,
+        blend_duration: 0.0f32,
+        blending: false,
+        speed: 1.0f32,
+    }
+}
+
+pub fn AnimPlayer.add_clip(mut p: AnimPlayer, move clip: AnimClip) -> u32 {
+    let idx = p.clips.len().to_u32()
+    p.clips.push(move clip)
+    idx
+}
+
+/// Switches to `clip_idx`, starting a smooth crossfade over `fade_secs` when switching clips.
+pub fn AnimPlayer.play(mut p: AnimPlayer, clip_idx: u32, fade_secs: f32) {
+    if clip_idx.to_u64() >= p.clips.len() { return }
+    if clip_idx == p.current { return }
+
+    p.prev = p.current
+    p.prev_time = p.time
+    p.current = clip_idx
+    p.time = 0.0f32
+    p.blend_elapsed = 0.0f32
+    if !fade_secs.is_nan() && fade_secs > 0.0f32 {
+        p.blend_duration = fade_secs
+        p.blending = true
+    } else {
+        p.blend_duration = 0.0f32
+        p.blending = false
+    }
+}
+
+priv fn skel_advance_clip_time(clip: AnimClip, time: f32, dt: f32) -> f32 {
+    if clip.duration <= 0.0f32 { return 0.0f32 }
+    let next = time + dt
+    if clip.looping {
+        next.rem_euclid(clip.duration)
+    } else if next <= 0.0f32 {
+        0.0f32
+    } else if next >= clip.duration {
+        clip.duration
+    } else {
+        next
+    }
+}
+
+/// Advances clip playback and active crossfade timing by `dt` seconds.
+pub fn AnimPlayer.step(mut p: AnimPlayer, dt: f32) {
+    if dt.is_nan() || dt <= 0.0f32 { return }
+    let spd = if p.speed.is_nan() { 1.0f32 } else { p.speed }
+    let scaled_dt = dt * spd
+
+    let cur_u = p.current.to_u64()
+    if cur_u < p.clips.len() {
+        p.time = skel_advance_clip_time(p.clips[cur_u], p.time, scaled_dt)
+    }
+
+    if p.blending {
+        let prev_u = p.prev.to_u64()
+        if prev_u < p.clips.len() {
+            p.prev_time = skel_advance_clip_time(p.clips[prev_u], p.prev_time, scaled_dt)
+        }
+        p.blend_elapsed = p.blend_elapsed + dt
+        if p.blend_duration <= 0.0f32 || p.blend_elapsed >= p.blend_duration {
+            p.blend_elapsed = p.blend_duration
+            p.blending = false
+        }
+    }
+}
+
+/// Evaluates the active animation (crossfaded with the previous clip if blending) into world-space poses.
+pub fn AnimPlayer.evaluate_world(
+    p: AnimPlayer,
+    skel: Skeleton,
+    root: JointPose,
+) -> Vec<JointPose> {
+    let n = skel.joints.len()
+    if n == 0u64 { return Vec.new() }
+
+    let cur_local: Vec<JointPose> = Vec.with_capacity(n)
+    let cur_u = p.current.to_u64()
+    if cur_u < p.clips.len() {
+        p.clips[cur_u].sample_into(skel, p.time, mut cur_local)
+    } else {
+        for j in 0u64..n {
+            cur_local.push(skel.joints[j].bind)
+        }
+    }
+
+    if p.blending && p.blend_duration > 0.0f32 {
+        let prev_u = p.prev.to_u64()
+        if prev_u < p.clips.len() {
+            let w = skel_clamp01(p.blend_elapsed / p.blend_duration)
+            let prev_local: Vec<JointPose> = Vec.with_capacity(n)
+            p.clips[prev_u].sample_into(skel, p.prev_time, mut prev_local)
+            for j in 0u64..n {
+                cur_local[j] = JointPose.blend(prev_local[j], cur_local[j], w)
+            }
+        }
+    }
+
+    skel.compute_world(root, cur_local.view_of())
+}

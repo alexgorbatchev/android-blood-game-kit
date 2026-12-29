@@ -1,0 +1,303 @@
+namespace game_platform
+
+pub const BACKUP_BUNDLE_VERSION: u32 = 1u32
+
+const BACKUP_HEADER_LEN: u64 = 16u64
+const MAX_BACKUP_PAYLOAD_BYTES: u64 = 67_108_864u64
+const CRC32_IEEE_POLY: u32 = 0xEDB88320u32
+
+pub struct BackupSlot {
+    pub name: str
+    pub store: SaveStore
+}
+
+pub struct BackupBundle {
+    pub version: u32 = 1u32
+    pub app_id: str = ""
+    pub slots: Vec<BackupSlot>
+}
+
+priv fn clone_save_store(s: SaveStore) -> SaveStore {
+    let entries: Vec<SaveEntry> = Vec.with_capacity(s.entries.len())
+    for i in 0u64..s.entries.len() {
+        entries.push(SaveEntry {
+            key: s.entries[i].key.clone(),
+            value: s.entries[i].value.clone(),
+        })
+    }
+    SaveStore { entries: move entries }
+}
+
+pub fn BackupBundle.new(app_id: str) -> BackupBundle {
+    let slots: Vec<BackupSlot> = []
+    BackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        app_id: app_id.clone(),
+        slots: move slots,
+    }
+}
+
+pub fn BackupBundle.add_slot(mut b: BackupBundle, name: str, move store: SaveStore) {
+    for i in 0u64..b.slots.len() {
+        if b.slots[i].name == name {
+            b.slots[i].store = move store
+            return
+        }
+    }
+    b.slots.push(BackupSlot {
+        name: name.clone(),
+        store: move store,
+    })
+}
+
+pub fn BackupBundle.get_slot(b: BackupBundle, name: str) -> Option<SaveStore> {
+    for i in 0u64..b.slots.len() {
+        if b.slots[i].name == name {
+            return .Some(clone_save_store(b.slots[i].store))
+        }
+    }
+    .None
+}
+
+pub fn BackupBundle.slot_count(b: BackupBundle) -> u64 {
+    b.slots.len()
+}
+
+priv fn crc32_update_range(crc_in: u32, bytes: [u8], start: u64, end: u64) -> u32 {
+    let crc = crc_in
+    for i in start..end {
+        crc = crc ^ bytes[i].to_u32()
+        for _bit in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32_IEEE_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc
+}
+
+/// Computes the standard IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`)
+/// using pure bitwise `u32` operations without overflow.
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    crc32_update_range(0xFFFFFFFFu32, bytes, 0u64, bytes.len()) ^ 0xFFFFFFFFu32
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn write_u32_le(mut out: Vec<u8>, offset: u64, v: u32) {
+    out[offset] = (v & 0xFFu32).to_u8()
+    out[offset + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[offset + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[offset + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1u64].to_u32() << 8u32)
+        | (bytes[offset + 2u64].to_u32() << 16u32)
+        | (bytes[offset + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_slice(mut out: Vec<u8>, bytes: [u8]) {
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+priv fn decode_utf8_range(bytes: [u8], start: u64, len: u64) -> Option<str> {
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        buf.push(bytes[start + i])
+    }
+    try {
+        .Some(std.text.from_utf8(buf)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+/// Serializes the bundle into the portable BGKB binary wire format:
+/// - `[0..4]`: magic `"BGKB"`
+/// - `[4..8]`: version (`u32` LE)
+/// - `[8..12]`: payload length (`u32` LE)
+/// - `[12..16]`: IEEE CRC-32 (`u32` LE) over `[0..12] || payload`
+/// - `[16..]`: `u32` LE `app_id` length + UTF-8 `app_id` + `u32` LE slot count
+///   + repeated (`u32` LE slot name length + UTF-8 name + `u32` LE encoded `SaveStore` length + bytes)
+pub fn BackupBundle.export_bytes(b: BackupBundle) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(64u64)
+
+    let app_bytes = std.bytes.of_str(b.app_id)
+    push_u32_le(mut payload, app_bytes.len().to_u32())
+    push_slice(mut payload, app_bytes.view_of())
+
+    push_u32_le(mut payload, b.slots.len().to_u32())
+    for i in 0u64..b.slots.len() {
+        let name_bytes = std.bytes.of_str(b.slots[i].name)
+        push_u32_le(mut payload, name_bytes.len().to_u32())
+        push_slice(mut payload, name_bytes.view_of())
+
+        let store_bytes = b.slots[i].store.encode_bytes()
+        push_u32_le(mut payload, store_bytes.len().to_u32())
+        push_slice(mut payload, store_bytes.view_of())
+    }
+
+    let payload_len = payload.len()
+    let out: Vec<u8> = Vec.with_capacity(BACKUP_HEADER_LEN + payload_len)
+
+    // Magic "BGKB"
+    out.push('B')
+    out.push('G')
+    out.push('K')
+    out.push('B')
+    // Version
+    push_u32_le(mut out, b.version)
+    // Payload length
+    push_u32_le(mut out, payload_len.to_u32())
+    // CRC32 placeholder (patched after payload is appended)
+    push_u32_le(mut out, 0u32)
+    // Payload
+    push_slice(mut out, payload.view_of())
+
+    let h_crc = crc32_update_range(0xFFFFFFFFu32, out.view_of(), 0u64, 12u64)
+    let crc = crc32_update_range(h_crc, out.view_of(), BACKUP_HEADER_LEN, out.len()) ^ 0xFFFFFFFFu32
+    write_u32_le(mut out, 12u64, crc)
+
+    out
+}
+
+/// Deserializes and validates a BGKB backup bundle.
+/// Returns `.None` on wrong magic, unsupported version, truncation, trailing bytes,
+/// invalid UTF-8, or any CRC-32 mismatch.
+pub fn BackupBundle.import_bytes(bytes: [u8]) -> Option<BackupBundle> {
+    let total_len = bytes.len()
+    if total_len < BACKUP_HEADER_LEN {
+        return .None
+    }
+    if bytes[0] != 'B' || bytes[1] != 'G' || bytes[2] != 'K' || bytes[3] != 'B' {
+        return .None
+    }
+
+    let version = read_u32_le(bytes, 4u64)
+    if version != BACKUP_BUNDLE_VERSION {
+        return .None
+    }
+
+    let payload_len = read_u32_le(bytes, 8u64).to_u64()
+    if payload_len > MAX_BACKUP_PAYLOAD_BYTES {
+        return .None
+    }
+    if total_len != BACKUP_HEADER_LEN + payload_len {
+        return .None
+    }
+
+    let stored_crc = read_u32_le(bytes, 12u64)
+    let h_crc = crc32_update_range(0xFFFFFFFFu32, bytes, 0u64, 12u64)
+    let computed_crc = crc32_update_range(h_crc, bytes, BACKUP_HEADER_LEN, total_len) ^ 0xFFFFFFFFu32
+    if computed_crc != stored_crc {
+        return .None
+    }
+
+    let pos: u64 = BACKUP_HEADER_LEN
+    if total_len - pos < 4u64 { return .None }
+    let app_len = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if total_len - pos < app_len { return .None }
+    let .Some(app_id) = decode_utf8_range(bytes, pos, app_len) else { return .None }
+    pos += app_len
+
+    if total_len - pos < 4u64 { return .None }
+    let slot_count = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if slot_count > (total_len - pos) / 8u64 { return .None }
+
+    let bundle = BackupBundle.new(app_id)
+    bundle.version = version
+
+    for _s in 0u64..slot_count {
+        if total_len - pos < 4u64 { return .None }
+        let name_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if total_len - pos < name_len { return .None }
+        let .Some(slot_name) = decode_utf8_range(bytes, pos, name_len) else { return .None }
+        pos += name_len
+
+        if total_len - pos < 4u64 { return .None }
+        let data_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if total_len - pos < data_len { return .None }
+
+        let slot_buf: Vec<u8> = Vec.with_capacity(data_len)
+        for j in 0u64..data_len {
+            slot_buf.push(bytes[pos + j])
+        }
+        pos += data_len
+
+        let store = SaveStore.decode_bytes(slot_buf.view_of())
+        bundle.add_slot(slot_name, move store)
+    }
+
+    if pos != total_len {
+        return .None
+    }
+
+    .Some(move bundle)
+}
+
+priv fn hex_nibble_to_ascii(n: u8) -> u8 {
+    if n < 10u8 {
+        '0' + n
+    } else {
+        'a' + (n - 10u8)
+    }
+}
+
+priv fn ascii_to_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+/// Exports the bundle as a compact lowercase hexadecimal string suitable for
+/// clipboard copy, QR codes, or plain-text cloud sync.
+pub fn BackupBundle.export_hex(b: BackupBundle) -> str {
+    let bytes = b.export_bytes()
+    let n = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(n * 2u64)
+    for i in 0u64..n {
+        let byte = bytes[i]
+        out.push(hex_nibble_to_ascii((byte >> 4u8) & 0x0Fu8))
+        out.push(hex_nibble_to_ascii(byte & 0x0Fu8))
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Decodes a hexadecimal bundle string (lowercase or uppercase) and validates its
+/// BGKB wire header and CRC-32 checksum.
+pub fn BackupBundle.import_hex(hex: str) -> Option<BackupBundle> {
+    let n = hex.len()
+    if n == 0u64 || (n & 1u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hi) = ascii_to_hex_nibble(std.text.byte(hex, i)) else { return .None }
+        let .Some(lo) = ascii_to_hex_nibble(std.text.byte(hex, i + 1u64)) else { return .None }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    BackupBundle.import_bytes(out.view_of())
+}

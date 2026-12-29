@@ -222,6 +222,7 @@ pub struct MusicPlayer {
     pub pos: f64 = 0.0
     pub volume: f32 = 0.6f32
     pub audio_focus: bool = true
+    pub focus_target: f32 = 1.0f32
     pub focus_gain: f32 = 1.0f32
 }
 
@@ -255,13 +256,37 @@ pub fn MusicPlayer.set_volume(mut mp: MusicPlayer, v: f32) {
     mp.volume = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
 }
 
+/// Sets a smooth fractional audio-focus gain target in `[0.0, 1.0]` (e.g. `0.25` for transient ducking).
+pub fn MusicPlayer.set_focus_level(mut mp: MusicPlayer, level: f32) {
+    let clamped = if level < 0.0f32 {
+        0.0f32
+    } else if level > 1.0f32 {
+        1.0f32
+    } else if level == level {
+        level
+    } else {
+        0.0f32
+    }
+    mp.focus_target = clamped
+    mp.audio_focus = clamped > 0.01f32
+}
+
 pub fn MusicPlayer.set_audio_focus(mut mp: MusicPlayer, focused: bool) {
-    mp.audio_focus = focused
+    mp.set_focus_level(if focused { 1.0f32 } else { 0.0f32 })
 }
 
 priv fn step_music_frame(mut mp: MusicPlayer, bank: ClipBank) -> (f32, f32) {
-    // Smoothly ramp focus gain so focus loss/gain never clicks.
-    let target = if mp.audio_focus { 1.0f32 } else { 0.0f32 }
+    // Smoothly ramp focus gain toward focus_target so focus ducking/loss/gain never clicks.
+    let raw_target = mp.focus_target
+    let target = if raw_target < 0.0f32 {
+        0.0f32
+    } else if raw_target > 1.0f32 {
+        1.0f32
+    } else if raw_target == raw_target {
+        raw_target
+    } else {
+        0.0f32
+    }
     if mp.focus_gain < target {
         let next = mp.focus_gain + FOCUS_RAMP_PER_SAMPLE
         mp.focus_gain = if next > target { target } else { next }

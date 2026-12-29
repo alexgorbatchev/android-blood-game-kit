@@ -37,6 +37,9 @@
 #define ANDROID_STREAM_MUSIC 3
 #define ANDROID_AUDIOFOCUS_GAIN 1
 #define ANDROID_AUDIOFOCUS_REQUEST_GRANTED 1
+#define PLATFORM_AUDIO_FOCUS_FULL   1.0f
+#define PLATFORM_AUDIO_FOCUS_DUCKED 0.25f
+#define PLATFORM_AUDIO_FOCUS_NONE   0.0f
 
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -67,6 +70,7 @@ static _Atomic bool g_back_pressed = false;
 static _Atomic bool g_back_intercepted_press = false;
 static _Atomic bool g_window_audio_focus = false;
 static _Atomic bool g_os_audio_focus = false;
+static _Atomic float g_audio_focus_level = PLATFORM_AUDIO_FOCUS_NONE;
 static _Atomic bool g_keep_screen_on = false;
 static _Atomic bool g_keep_screen_on_dirty = false;
 
@@ -280,8 +284,41 @@ bool game_host_save_delete(const uint8_t *key, size_t key_len) {
 
 // --- Back interception & audio focus state ---
 
+#if defined(__ANDROID__)
+static bool request_audio_focus_jni(ANativeActivity *activity);
+#endif
+
+static void update_audio_focus_level(void) {
+    bool win = atomic_load_explicit(&g_window_audio_focus, memory_order_acquire);
+#if defined(__ANDROID__)
+    bool os = atomic_load_explicit(&g_os_audio_focus, memory_order_acquire);
+    float level = PLATFORM_AUDIO_FOCUS_NONE;
+    if (os) {
+        level = win ? PLATFORM_AUDIO_FOCUS_FULL : PLATFORM_AUDIO_FOCUS_DUCKED;
+    }
+    atomic_store_explicit(&g_audio_focus_level, level, memory_order_release);
+#else
+    float level = win ? PLATFORM_AUDIO_FOCUS_FULL : PLATFORM_AUDIO_FOCUS_NONE;
+    atomic_store_explicit(&g_audio_focus_level, level, memory_order_release);
+#endif
+}
+
 void platform_android_set_audio_focus(bool focused) {
-    atomic_store_explicit(&g_window_audio_focus, focused, memory_order_release);
+    bool prev = atomic_exchange_explicit(&g_window_audio_focus, focused, memory_order_acq_rel);
+#if defined(__ANDROID__)
+    if (focused && !prev) {
+        pthread_mutex_lock(&g_state_mu);
+        ANativeActivity *activity = g_activity;
+        if (activity && !atomic_load_explicit(&g_os_audio_focus, memory_order_acquire)) {
+            bool granted = request_audio_focus_jni(activity);
+            atomic_store_explicit(&g_os_audio_focus, granted, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_state_mu);
+    }
+#else
+    (void)prev;
+#endif
+    update_audio_focus_level();
 }
 
 bool game_host_has_audio_focus(void) {
@@ -292,6 +329,10 @@ bool game_host_has_audio_focus(void) {
 #else
     return win;
 #endif
+}
+
+float game_host_audio_focus_level(void) {
+    return atomic_load_explicit(&g_audio_focus_level, memory_order_acquire);
 }
 
 // --- Multi-touch pointer snapshot ---
@@ -929,6 +970,7 @@ void platform_android_init(ANativeActivity *activity, ALooper *looper) {
     atomic_store_explicit(&g_back_intercepted_press, false, memory_order_release);
     atomic_store_explicit(&g_window_audio_focus, false, memory_order_release);
     atomic_store_explicit(&g_os_audio_focus, false, memory_order_release);
+    atomic_store_explicit(&g_audio_focus_level, PLATFORM_AUDIO_FOCUS_NONE, memory_order_release);
     atomic_store_explicit(&g_keep_screen_on, false, memory_order_release);
     atomic_store_explicit(&g_keep_screen_on_dirty, false, memory_order_release);
     platform_android_clear_touches();
@@ -982,6 +1024,7 @@ void platform_android_init(ANativeActivity *activity, ALooper *looper) {
 void platform_android_on_resume(ANativeActivity *activity) {
     bool granted = request_audio_focus_jni(activity);
     atomic_store_explicit(&g_os_audio_focus, granted, memory_order_release);
+    update_audio_focus_level();
 
     pthread_mutex_lock(&g_sensor_mu);
     g_sensors_paused = false;
@@ -1001,6 +1044,7 @@ void platform_android_on_pause(void) {
     }
     pthread_mutex_unlock(&g_state_mu);
     atomic_store_explicit(&g_os_audio_focus, false, memory_order_release);
+    update_audio_focus_level();
 
     pthread_mutex_lock(&g_sensor_mu);
     g_sensors_paused = true;
@@ -1010,6 +1054,7 @@ void platform_android_on_pause(void) {
 
 void platform_android_destroy(void) {
     atomic_store_explicit(&g_window_audio_focus, false, memory_order_release);
+    atomic_store_explicit(&g_audio_focus_level, PLATFORM_AUDIO_FOCUS_NONE, memory_order_release);
     atomic_store_explicit(&g_back_pressed, false, memory_order_release);
     atomic_store_explicit(&g_back_intercepted_press, false, memory_order_release);
     platform_android_clear_touches();

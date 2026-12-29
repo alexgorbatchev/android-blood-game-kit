@@ -1,0 +1,377 @@
+namespace game_core
+
+const SKEL_HALF_PI: f32 = 1.5707963267948966f32
+const SKEL_PI: f32 = 3.141592653589793f32
+
+priv fn vec3_near(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    (a.x - b.x).abs() < eps && (a.y - b.y).abs() < eps && (a.z - b.z).abs() < eps
+}
+
+priv fn quat_same_rot(a: math.Quat, b: math.Quat, eps: f32) -> bool {
+    a.normalize_or_identity().dot(b.normalize_or_identity()).abs() > 1.0f32 - eps
+}
+
+test "joint pose blend interpolates translation, scale, and shortest-path rotation" {
+    let id = JointPose.identity()
+    assert vec3_near(id.pos, math.Vec3.ZERO, 1e-6f32)
+    assert vec3_near(id.scale, math.Vec3.ONE, 1e-6f32)
+    assert quat_same_rot(id.rot, math.Quat.IDENTITY, 1e-6f32)
+
+    let a = JointPose {
+        pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+    }
+    let rot_90 = math.Quat.from_rotation_y(SKEL_HALF_PI)
+    // Negate target quaternion so dot(a.rot, b.rot) < 0; shortest-path SLERP must still take +45 deg.
+    let b = JointPose {
+        pos: math.Vec3.new(4.0f32, 6.0f32, -2.0f32),
+        rot: rot_90.neg(),
+        scale: math.Vec3.new(3.0f32, 1.0f32, 5.0f32),
+    }
+
+    let mid = JointPose.blend(a, b, 0.5f32)
+    assert vec3_near(mid.pos, math.Vec3.new(2.0f32, 4.0f32, -1.0f32), 1e-4f32)
+    assert vec3_near(mid.scale, math.Vec3.new(2.0f32, 1.0f32, 3.0f32), 1e-4f32)
+    let expected_rot = math.Quat.from_rotation_y(SKEL_HALF_PI * 0.5f32)
+    assert quat_same_rot(mid.rot, expected_rot, 1e-4f32)
+    assert (mid.rot.length() - 1.0f32).abs() < 1e-4f32
+
+    // Clamping outside [0, 1] preserves exact endpoints.
+    let under = JointPose.blend(a, b, -2.0f32)
+    assert vec3_near(under.pos, a.pos, 1e-5f32)
+    assert quat_same_rot(under.rot, a.rot, 1e-5f32)
+
+    let over = JointPose.blend(a, b, 3.0f32)
+    assert vec3_near(over.pos, b.pos, 1e-5f32)
+    assert quat_same_rot(over.rot, rot_90, 1e-5f32)
+}
+
+test "multi-level hierarchy composition propagates pelvis -> torso -> arm -> hand" {
+    let skel = Skeleton.new()
+    let pelvis = skel.add_joint("pelvis", JOINT_NONE, JointPose.identity())
+    let torso = skel.add_joint("torso", pelvis, JointPose.identity())
+    let arm = skel.add_joint("arm", torso, JointPose.identity())
+    let hand = skel.add_joint("hand", arm, JointPose.identity())
+    assert skel.len() == 4u64
+    assert pelvis == 0i32 && torso == 1i32 && arm == 2i32 && hand == 3i32
+
+    // Root positioned at (10, 0, 0) with identity rotation.
+    let root = JointPose {
+        pos: math.Vec3.new(10.0f32, 0.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3.ONE,
+    }
+
+    // pelvis: at (0, 1, 0), rotated +90 deg around Y (local +X -> world -Z), scale (1, 1, 1)
+    let p_pelvis = JointPose {
+        pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        rot: math.Quat.from_rotation_y(SKEL_HALF_PI),
+        scale: math.Vec3.ONE,
+    }
+    // torso: offset (0, 1, 0) in pelvis space -> world (10, 2, 0); rotated another +90 deg Y -> cumulative 180 deg Y (local +X -> world -X)
+    let p_torso = JointPose {
+        pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        rot: math.Quat.from_rotation_y(SKEL_HALF_PI),
+        scale: math.Vec3.new(2.0f32, 1.0f32, 1.0f32),
+    }
+    // arm: offset (1, 0, 0) in torso space -> scaled by torso.scale.x=2 -> (2, 0, 0) rotated 180 deg Y -> (-2, 0, 0) -> world (8, 2, 0)
+    // arm also rotates +90 deg around Z in torso space (so arm's local +X maps to torso +Y -> world +Y).
+    let p_arm = JointPose {
+        pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        rot: math.Quat.from_rotation_z(SKEL_HALF_PI),
+        scale: math.Vec3.ONE,
+    }
+    // hand: offset (1, 0, 0) in arm space -> scaled by arm.world.scale (2, 1, 1) -> (2, 0, 0), rotated by arm.world.rot -> (0, 2, 0) -> world (8, 4, 0).
+    let p_hand = JointPose {
+        pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3.new(0.5f32, 0.5f32, 0.5f32),
+    }
+
+    let local = [p_pelvis, p_torso, p_arm, p_hand]
+    let world = skel.compute_world(root, local)
+    assert world.len() == 4u64
+
+    assert vec3_near(world[0u64].pos, math.Vec3.new(10.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(world[1u64].pos, math.Vec3.new(10.0f32, 2.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(world[2u64].pos, math.Vec3.new(8.0f32, 2.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(world[3u64].pos, math.Vec3.new(8.0f32, 4.0f32, 0.0f32), 1e-4f32)
+
+    // Verify accumulated rotations via forward basis vectors.
+    let torso_x = world[1u64].rot.mul_vec3(math.Vec3.X)
+    assert vec3_near(torso_x, math.Vec3.NEG_X, 1e-4f32)
+    let hand_x = world[3u64].rot.mul_vec3(math.Vec3.X)
+    assert vec3_near(hand_x, math.Vec3.Y, 1e-4f32)
+
+    // Verify propagated scale: (1,1,1) * (2,1,1) * (1,1,1) * (0.5,0.5,0.5) = (1, 0.5, 0.5).
+    assert vec3_near(world[3u64].scale, math.Vec3.new(1.0f32, 0.5f32, 0.5f32), 1e-4f32)
+}
+
+test "skeleton compute_world handles out-of-order parents and guards invalid parent indices" {
+    // Out-of-order DAG: child added before parent (hand=0 -> arm=1 -> pelvis=2 -> NONE).
+    let skel = Skeleton.new()
+    let _hand = skel.add_joint("hand", 1i32, JointPose { pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) })
+    let _arm = skel.add_joint(
+        "arm",
+        2i32,
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+            rot: math.Quat.from_rotation_y(SKEL_HALF_PI),
+        },
+    )
+    let _pelvis = skel.add_joint("pelvis", JOINT_NONE, JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) })
+
+    // Passing empty local slice falls back cleanly to bind poses.
+    let empty_local: Vec<JointPose> = Vec.new()
+    let world = skel.compute_world(JointPose.identity(), empty_local.view_of())
+    assert world.len() == 3u64
+    assert vec3_near(world[2u64].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(world[1u64].pos, math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 1e-4f32)
+    // hand local (1,0,0) rotated +90 deg Y -> (0,0,-1), added to arm (0,3,0) -> (0,3,-1).
+    assert vec3_near(world[0u64].pos, math.Vec3.new(0.0f32, 3.0f32, -1.0f32), 1e-4f32)
+
+    // Invalid parent indices: negative, out-of-range, self-parent, and 2-node cycle.
+    let bad = Skeleton.new()
+    let _neg = bad.add_joint("neg", -99i32, JointPose { pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) })
+    let _oob = bad.add_joint("oob", 42i32, JointPose { pos: math.Vec3.new(2.0f32, 0.0f32, 0.0f32) })
+    let _self_p = bad.add_joint("self", 2i32, JointPose { pos: math.Vec3.new(3.0f32, 0.0f32, 0.0f32) })
+    let _cyc_a = bad.add_joint("cyc_a", 4i32, JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) })
+    let _cyc_b = bad.add_joint("cyc_b", 3i32, JointPose { pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32) })
+
+    let bad_world = bad.compute_world(JointPose.identity(), empty_local.view_of())
+    assert bad_world.len() == 5u64
+    assert vec3_near(bad_world[0u64].pos, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(bad_world[1u64].pos, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(bad_world[2u64].pos, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    assert bad_world[3u64].pos.is_finite()
+    assert bad_world[4u64].pos.is_finite()
+}
+
+test "keyframe interpolation and looping wrap-around sample smoothly across boundaries" {
+    let skel = Skeleton.new()
+    let _root_j = skel.add_joint("root", JOINT_NONE, JointPose.identity())
+
+    // Looping clip of duration 1.0s with keys at t=0.5 and t=0.0 (intentionally added unsorted).
+    let clip = AnimClip.new("bob", 1.0f32, true)
+    clip.add_key(
+        0.5f32,
+        0u32,
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+            rot: math.Quat.from_rotation_y(SKEL_HALF_PI),
+            scale: math.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+        },
+    )
+    clip.add_key(
+        0.0f32,
+        0u32,
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            rot: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+        },
+    )
+
+    let out: Vec<JointPose> = Vec.new()
+
+    // Forward half: t=0.25 is halfway from 0.0 -> 0.5.
+    clip.sample_into(skel, 0.25f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(out[0u64].scale, math.Vec3.new(1.5f32, 1.5f32, 1.5f32), 1e-4f32)
+    assert quat_same_rot(out[0u64].rot, math.Quat.from_rotation_y(SKEL_HALF_PI * 0.5f32), 1e-4f32)
+
+    // Looping wrap-around half: t=0.75 is halfway from key@0.5 back to key@0.0 across duration=1.0.
+    clip.sample_into(skel, 0.75f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert quat_same_rot(out[0u64].rot, math.Quat.from_rotation_y(SKEL_HALF_PI * 0.5f32), 1e-4f32)
+
+    // Time beyond duration and negative time wrap cleanly.
+    clip.sample_into(skel, 2.25f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    clip.sample_into(skel, -0.25f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+
+    // Offset looping keys (t=0.2 -> x=0, t=0.8 -> x=4, duration=1.0): wrap span is 0.4s across t=0.0.
+    let offset_clip = AnimClip.new("offset_loop", 1.0f32, true)
+    offset_clip.add_key(0.2f32, 0u32, JointPose { pos: math.Vec3.new(0.0f32, 0.0f32, 0.0f32) })
+    offset_clip.add_key(0.8f32, 0u32, JointPose { pos: math.Vec3.new(4.0f32, 0.0f32, 0.0f32) })
+    // t=0.9 is 0.1/0.4 = 25% from 4.0 -> 0.0 => x = 3.0.
+    offset_clip.sample_into(skel, 0.9f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    // t=0.0 is 0.2/0.4 = 50% from 4.0 -> 0.0 => x = 2.0.
+    offset_clip.sample_into(skel, 0.0f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    // t=0.1 is 0.3/0.4 = 75% from 4.0 -> 0.0 => x = 1.0.
+    offset_clip.sample_into(skel, 0.1f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+
+    // Non-looping clip clamps cleanly at endpoints instead of wrapping.
+    let once = AnimClip.new("once", 1.0f32, false)
+    once.add_key(0.2f32, 0u32, JointPose { pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) })
+    once.add_key(0.8f32, 0u32, JointPose { pos: math.Vec3.new(5.0f32, 0.0f32, 0.0f32) })
+    once.sample_into(skel, 0.0f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    once.sample_into(skel, 0.95f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    once.sample_into(skel, 3.0f32, mut out)
+    assert vec3_near(out[0u64].pos, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), 1e-4f32)
+}
+
+test "unkeyed joints preserve skeleton bind pose during sampling and world evaluation" {
+    let skel = Skeleton.new()
+    let pelvis = skel.add_joint(
+        "pelvis",
+        JOINT_NONE,
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            rot: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+        },
+    )
+    let torso = skel.add_joint(
+        "torso",
+        pelvis,
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 1.5f32, 0.0f32),
+            rot: math.Quat.from_rotation_y(SKEL_HALF_PI),
+            scale: math.Vec3.ONE,
+        },
+    )
+    let left_arm = skel.add_joint(
+        "left_arm",
+        torso,
+        JointPose {
+            pos: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+            rot: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+        },
+    )
+    let right_arm = skel.add_joint(
+        "right_arm",
+        torso,
+        JointPose {
+            pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            rot: math.Quat.from_rotation_x(0.5f32),
+            scale: math.Vec3.new(1.2f32, 1.0f32, 1.0f32),
+        },
+    )
+
+    // Clip only animates left_arm; pelvis, torso, and right_arm have no keyframes.
+    let wave = AnimClip.new("wave", 1.0f32, true)
+    wave.add_key(0.0f32, left_arm.to_u32(), JointPose { pos: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32) })
+    wave.add_key(0.5f32, left_arm.to_u32(), JointPose { pos: math.Vec3.new(-1.0f32, 2.0f32, 0.0f32) })
+
+    let sampled: Vec<JointPose> = Vec.new()
+    wave.sample_into(skel, 0.25f32, mut sampled)
+    assert sampled.len() == 4u64
+    // Unkeyed joints retain exact bind poses.
+    assert vec3_near(sampled[pelvis.to_u64()].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-5f32)
+    assert quat_same_rot(sampled[torso.to_u64()].rot, math.Quat.from_rotation_y(SKEL_HALF_PI), 1e-5f32)
+    assert vec3_near(sampled[right_arm.to_u64()].pos, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert quat_same_rot(sampled[right_arm.to_u64()].rot, math.Quat.from_rotation_x(0.5f32), 1e-5f32)
+    assert vec3_near(sampled[right_arm.to_u64()].scale, math.Vec3.new(1.2f32, 1.0f32, 1.0f32), 1e-5f32)
+    // Keyed joint interpolated cleanly.
+    assert vec3_near(sampled[left_arm.to_u64()].pos, math.Vec3.new(-1.0f32, 1.0f32, 0.0f32), 1e-4f32)
+
+    // World evaluation applies torso's +90 deg Y bind rotation to both arms.
+    let player = AnimPlayer.new()
+    let _idx = player.add_clip(move wave)
+    player.step(0.25f32)
+    let world = player.evaluate_world(skel, JointPose.identity())
+    // torso at (0, 2.5, 0) rot +90 deg Y: local (-1, 1, 0) -> (0, 1, 1) -> world (0, 3.5, 1)
+    assert vec3_near(world[left_arm.to_u64()].pos, math.Vec3.new(0.0f32, 3.5f32, 1.0f32), 1e-4f32)
+    // right_arm bind (1, 0, 0) rotated +90 deg Y -> (0, 0, -1) -> world (0, 2.5, -1)
+    assert vec3_near(world[right_arm.to_u64()].pos, math.Vec3.new(0.0f32, 2.5f32, -1.0f32), 1e-4f32)
+}
+
+test "anim player performs smooth crossfade blending with play(walk, 0.25)" {
+    let skel = Skeleton.new()
+    let pelvis = skel.add_joint("pelvis", JOINT_NONE, JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) })
+    let arm = skel.add_joint("arm", pelvis, JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) })
+    let hand = skel.add_joint("hand", arm, JointPose { pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) })
+
+    // Clip 0 (idle): arm held at identity rotation, pelvis at y=1.0.
+    let idle = AnimClip.new("idle", 1.0f32, true)
+    idle.add_key(0.0f32, pelvis.to_u32(), JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) })
+    idle.add_key(0.0f32, arm.to_u32(), JointPose { pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rot: math.Quat.IDENTITY })
+
+    // Clip 1 (walk): pelvis raised to y=3.0, arm rotated +90 deg around Z.
+    let walk = AnimClip.new("walk", 1.0f32, true)
+    walk.add_key(0.0f32, pelvis.to_u32(), JointPose { pos: math.Vec3.new(0.0f32, 3.0f32, 0.0f32) })
+    walk.add_key(
+        0.0f32,
+        arm.to_u32(),
+        JointPose {
+            pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            rot: math.Quat.from_rotation_z(SKEL_HALF_PI),
+        },
+    )
+
+    let player = AnimPlayer.new()
+    let idle_idx = player.add_clip(move idle)
+    let walk_idx = player.add_clip(move walk)
+    assert idle_idx == 0u32 && walk_idx == 1u32
+
+    player.step(0.1f32)
+    assert !player.blending
+    let w_idle = player.evaluate_world(skel, JointPose.identity())
+    // Idle: pelvis=(0,1,0), arm=(0,2,0) rot=0, hand=(1,2,0).
+    assert vec3_near(w_idle[pelvis.to_u64()].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert vec3_near(w_idle[hand.to_u64()].pos, math.Vec3.new(1.0f32, 2.0f32, 0.0f32), 1e-4f32)
+
+    // Trigger 0.25s crossfade to walk.
+    player.play(walk_idx, 0.25f32)
+    assert player.blending
+    assert player.current == walk_idx
+    assert player.prev == idle_idx
+    assert (player.blend_duration - 0.25f32).abs() < 1e-6f32
+
+    // Immediately at blend_elapsed=0, pose matches idle seamlessly (no pop).
+    let w_start = player.evaluate_world(skel, JointPose.identity())
+    assert vec3_near(w_start[pelvis.to_u64()].pos, w_idle[pelvis.to_u64()].pos, 1e-4f32)
+    assert vec3_near(w_start[hand.to_u64()].pos, w_idle[hand.to_u64()].pos, 1e-4f32)
+
+    // Re-invoking play with current clip while blending does not restart the fade.
+    player.play(walk_idx, 0.25f32)
+    assert player.blending
+
+    // Halfway through 0.25s crossfade (dt=0.125s): pelvis y=2.0, arm rot=+45 deg Z.
+    player.step(0.125f32)
+    assert player.blending
+    let w_mid = player.evaluate_world(skel, JointPose.identity())
+    assert vec3_near(w_mid[pelvis.to_u64()].pos, math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 1e-4f32)
+    assert quat_same_rot(w_mid[arm.to_u64()].rot, math.Quat.from_rotation_z(SKEL_HALF_PI * 0.5f32), 1e-4f32)
+    // Hand offset (1,0,0) rotated +45 deg Z -> (cos45, sin45, 0) from arm (0, 3, 0).
+    let c45 = (SKEL_HALF_PI * 0.5f32).cos()
+    let s45 = (SKEL_HALF_PI * 0.5f32).sin()
+    assert vec3_near(w_mid[hand.to_u64()].pos, math.Vec3.new(c45, 3.0f32 + s45, 0.0f32), 1e-4f32)
+
+    // Complete crossfade (another 0.125s): blending finishes, exact walk pose reached.
+    player.step(0.125f32)
+    assert !player.blending
+    let w_end = player.evaluate_world(skel, JointPose.identity())
+    assert vec3_near(w_end[pelvis.to_u64()].pos, math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 1e-4f32)
+    assert quat_same_rot(w_end[arm.to_u64()].rot, math.Quat.from_rotation_z(SKEL_HALF_PI), 1e-4f32)
+    // Arm at (0, 4, 0) rotated +90 deg Z -> hand at (0, 5, 0).
+    assert vec3_near(w_end[hand.to_u64()].pos, math.Vec3.new(0.0f32, 5.0f32, 0.0f32), 1e-4f32)
+
+    // Instant switch (fade_secs = 0) snaps without blending; out-of-range clip index is ignored.
+    player.play(idle_idx, 0.0f32)
+    assert !player.blending
+    assert player.current == idle_idx
+    let w_snap = player.evaluate_world(skel, JointPose.identity())
+    assert vec3_near(w_snap[pelvis.to_u64()].pos, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+
+    player.play(99u32, 0.5f32)
+    assert player.current == idle_idx
+    assert !player.blending
+
+    // Speed scaling advances clip time proportionally, and non-positive dt is ignored.
+    player.speed = 2.0f32
+    player.step(0.15f32)
+    assert (player.time - 0.3f32).abs() < 1e-5f32
+    player.step(0.0f32)
+    player.step(-0.5f32)
+    assert (player.time - 0.3f32).abs() < 1e-5f32
+}

@@ -314,7 +314,10 @@ pub fn world_callouts<Msg>(mut v: ui.View<Msg>, callouts: [ScreenCallout]) {
             let pad_y = 3.0f32
             let box_w = text_w + pad_x * 2.0f32
             let box_h = 18.0f32
-            let bx = c.x - box_w * 0.5f32
+            let vw = v.width()
+            let raw_bx = c.x - box_w * 0.5f32
+            let max_bx = if vw > box_w + 16.0f32 { vw - box_w - 8.0f32 } else { 8.0f32 }
+            let bx = if raw_bx < 8.0f32 { 8.0f32 } else if raw_bx > max_bx { max_bx } else { raw_bx }
             let by = c.y - box_h * 0.5f32
 
             let _ = v.paint_rect(ui.PaintRect {

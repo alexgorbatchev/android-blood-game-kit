@@ -1,0 +1,258 @@
+namespace game_core
+
+priv fn vec3_is_unit_and_finite(v: math.Vec3) -> bool {
+    if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+        return false
+    }
+    let len = v.length()
+    len.is_finite() && (len - 1.0f32).abs() < 1e-4f32
+}
+
+priv fn rgb_is_finite_nonneg(c: [f32; 3]) -> bool {
+    c[0u64].is_finite() && c[1u64].is_finite() && c[2u64].is_finite()
+        && c[0u64] >= 0.0f32 && c[1u64] >= 0.0f32 && c[2u64] >= 0.0f32
+}
+
+test "time presets report expected hours, labels, and phase names" {
+    assert (TimePreset.Dawn.hour() - 6.15f32).abs() < 1e-5f32
+    assert (TimePreset.Morning.hour() - 9.0f32).abs() < 1e-5f32
+    assert (TimePreset.Noon.hour() - 13.0f32).abs() < 1e-5f32
+    assert (TimePreset.GoldenHour.hour() - 17.85f32).abs() < 1e-5f32
+    assert (TimePreset.Dusk.hour() - 19.35f32).abs() < 1e-5f32
+    assert (TimePreset.Midnight.hour() - 0.5f32).abs() < 1e-5f32
+
+    assert TimePreset.Dawn.label() == "Dawn"
+    assert TimePreset.Morning.label() == "Morning"
+    assert TimePreset.Noon.label() == "Noon"
+    assert TimePreset.GoldenHour.label() == "Golden Hour"
+    assert TimePreset.Dusk.label() == "Dusk"
+    assert TimePreset.Midnight.label() == "Midnight"
+
+    let t = TimeOfDay {}
+    assert (t.hour - 17.85f32).abs() < 1e-5f32
+    assert t.formatted_clock() == "17:51"
+    assert t.phase_label() == "Golden Hour"
+
+    t.set_preset(.Dawn)
+    assert t.formatted_clock() == "06:09"
+    assert t.phase_label() == "Dawn"
+
+    t.set_preset(.Morning)
+    assert t.formatted_clock() == "09:00"
+    assert t.phase_label() == "Morning"
+
+    t.set_preset(.Noon)
+    assert t.formatted_clock() == "13:00"
+    assert t.phase_label() == "Midday"
+
+    t.set_preset(.Dusk)
+    assert t.formatted_clock() == "19:21"
+    assert t.phase_label() == "Dusk"
+
+    t.set_preset(.Midnight)
+    assert t.formatted_clock() == "00:30"
+    assert t.phase_label() == "Night"
+}
+
+test "time of day wraps hours cleanly and advances clouds and auto cycle" {
+    let t = TimeOfDay.new(25.5f32)
+    assert (t.hour - 1.5f32).abs() < 1e-4f32
+    assert t.formatted_clock() == "01:30"
+
+    t.set_hour(-1.5f32)
+    assert (t.hour - 22.5f32).abs() < 1e-4f32
+    assert t.formatted_clock() == "22:30"
+
+    t.set_hour(24.0f32)
+    assert t.hour >= 0.0f32 && t.hour < 24.0f32
+    assert t.formatted_clock() == "00:00"
+
+    // Non-finite set_hour leaves existing valid hour untouched.
+    t.set_hour(9.0f32)
+    t.set_hour(0.0f32 / 0.0f32)
+    assert (t.hour - 9.0f32).abs() < 1e-5f32
+
+    // With auto_cycle disabled, step advances cloud_time but keeps hour fixed.
+    t.auto_cycle = false
+    t.step(1.25f32)
+    assert (t.cloud_time - 1.25f32).abs() < 1e-5f32
+    assert (t.hour - 9.0f32).abs() < 1e-5f32
+
+    // Non-positive or NaN dt is ignored.
+    t.step(-2.0f32)
+    t.step(0.0f32)
+    t.step(0.0f32 / 0.0f32)
+    assert (t.cloud_time - 1.25f32).abs() < 1e-5f32
+
+    // With auto_cycle enabled, hour wraps smoothly across midnight.
+    t.set_hour(23.5f32)
+    t.auto_cycle = true
+    t.cycle_speed = 1.0f32
+    t.step(1.0f32)
+    assert (t.hour - 0.5f32).abs() < 1e-4f32
+    assert (t.cloud_time - 2.25f32).abs() < 1e-5f32
+    assert t.formatted_clock() == "00:30"
+}
+
+test "sun arc moves east to high south noon to west and below horizon at night" {
+    let dawn = TimeOfDay.new(TimePreset.Dawn.hour()).sample()
+    let morning = TimeOfDay.new(TimePreset.Morning.hour()).sample()
+    let noon = TimeOfDay.new(TimePreset.Noon.hour()).sample()
+    let golden = TimeOfDay.new(TimePreset.GoldenHour.hour()).sample()
+    let dusk = TimeOfDay.new(TimePreset.Dusk.hour()).sample()
+    let midnight = TimeOfDay.new(TimePreset.Midnight.hour()).sample()
+
+    // Dawn rises in the east (+X) just above the horizon.
+    assert dawn.sun_dir.x > 0.7f32
+    assert dawn.sun_dir.y > 0.02f32 && dawn.sun_dir.y < 0.25f32
+
+    // Morning climbs higher in the east.
+    assert morning.sun_dir.x > 0.4f32
+    assert morning.sun_dir.y > dawn.sun_dir.y + 0.35f32
+
+    // Noon is high on the southern arc (+Z) and brighter than golden hour.
+    assert noon.sun_dir.y > 0.75f32
+    assert noon.sun_dir.z > 0.2f32
+    assert noon.sun_intensity > 3.0f32 && noon.sun_intensity < 3.9f32
+
+    // Golden Hour is low in the west (-X) with warm amber light around ~2.2 intensity.
+    assert golden.sun_dir.x < -0.7f32
+    assert golden.sun_dir.y > 0.05f32 && golden.sun_dir.y < 0.30f32
+    assert golden.sun_intensity > 1.8f32 && golden.sun_intensity < 2.7f32
+
+    // Dusk and Midnight are below the horizon with zero sun intensity and zero sun color.
+    assert dusk.sun_dir.y < 0.0f32
+    assert dusk.sun_intensity == 0.0f32
+    assert dusk.sun_color[0u64] == 0.0f32 && dusk.sun_color[1u64] == 0.0f32 && dusk.sun_color[2u64] == 0.0f32
+
+    assert midnight.sun_dir.y < -0.4f32
+    assert midnight.sun_intensity == 0.0f32
+    assert midnight.sun_color[0u64] == 0.0f32 && midnight.sun_color[1u64] == 0.0f32 && midnight.sun_color[2u64] == 0.0f32
+}
+
+test "sun warmth, sky scattering, and haze shift physically across presets" {
+    let dawn = TimeOfDay.new(TimePreset.Dawn.hour()).sample()
+    let noon = TimeOfDay.new(TimePreset.Noon.hour()).sample()
+    let golden = TimeOfDay.new(TimePreset.GoldenHour.hour()).sample()
+    let dusk = TimeOfDay.new(TimePreset.Dusk.hour()).sample()
+    let midnight = TimeOfDay.new(TimePreset.Midnight.hour()).sample()
+
+    // Dawn and Golden Hour sun colors are strongly red/amber-shifted vs crisp warm-white noon.
+    assert dawn.sun_color[0u64] > dawn.sun_color[1u64] && dawn.sun_color[1u64] > dawn.sun_color[2u64]
+    assert golden.sun_color[0u64] > golden.sun_color[1u64] && golden.sun_color[1u64] > golden.sun_color[2u64]
+    assert noon.sun_color[2u64] > golden.sun_color[2u64] + 0.4f32
+    assert golden.sun_color[2u64] > dawn.sun_color[2u64]
+
+    // Noon sky is cobalt/cyan blue; Golden Hour/Dawn horizon glows peach-amber; Dusk is magenta-violet; Midnight is dark navy.
+    assert noon.sky_zenith[2u64] > noon.sky_zenith[0u64] * 4.0f32
+    assert noon.sky_horizon[2u64] > noon.sky_horizon[0u64]
+    assert golden.sky_horizon[0u64] > golden.sky_horizon[1u64] && golden.sky_horizon[1u64] > golden.sky_horizon[2u64]
+    assert dawn.sky_horizon[0u64] > dawn.sky_horizon[2u64] * 3.0f32
+    assert dusk.sky_horizon[0u64] > dusk.sky_horizon[1u64] && dusk.sky_horizon[2u64] > dusk.sky_horizon[1u64]
+    assert midnight.sky_zenith[2u64] > midnight.sky_zenith[0u64] && midnight.sky_zenith[2u64] < 0.1f32
+
+    // Fog haze is denser at dawn, golden hour, and night than at crisp midday.
+    assert dawn.fog_density > noon.fog_density * 1.5f32
+    assert golden.fog_density > noon.fog_density * 1.4f32
+    assert midnight.fog_density > noon.fog_density * 1.3f32
+}
+
+test "moon, stars, and lantern factor rise smoothly at dusk and midnight" {
+    let noon = TimeOfDay.new(TimePreset.Noon.hour()).sample()
+    let golden = TimeOfDay.new(TimePreset.GoldenHour.hour()).sample()
+    let dusk = TimeOfDay.new(TimePreset.Dusk.hour()).sample()
+    let midnight = TimeOfDay.new(TimePreset.Midnight.hour()).sample()
+
+    // Daytime has no moon light, no stars, and lanterns off.
+    assert noon.moon_intensity == 0.0f32
+    assert noon.star_visibility == 0.0f32
+    assert noon.lantern_factor == 0.0f32
+    assert golden.star_visibility == 0.0f32
+    assert golden.lantern_factor == 0.0f32
+
+    // Dusk activates lanterns, brings up moonlight, and begins revealing stars.
+    assert dusk.lantern_factor > 0.85f32
+    assert dusk.moon_dir.y > 0.15f32
+    assert dusk.moon_intensity > 0.25f32
+    assert dusk.star_visibility > 0.1f32 && dusk.star_visibility < 0.9f32
+
+    // Midnight puts the moon high overhead with full moonlight, full stars, and full lanterns.
+    assert midnight.moon_dir.y > 0.7f32
+    assert (midnight.moon_color[0u64] - 0.58f32).abs() < 1e-4f32
+    assert (midnight.moon_color[1u64] - 0.72f32).abs() < 1e-4f32
+    assert (midnight.moon_color[2u64] - 1.0f32).abs() < 1e-4f32
+    assert (midnight.moon_intensity - 0.42f32).abs() < 0.03f32
+    assert (midnight.star_visibility - 1.0f32).abs() < 1e-4f32
+    assert (midnight.lantern_factor - 1.0f32).abs() < 1e-4f32
+    assert midnight.ambient_scale < noon.ambient_scale * 0.4f32
+}
+
+test "all 24 hours produce finite normalized directions and non-degenerate active light" {
+    // Sweep 240 steps (every 6 minutes) across the full 24-hour cycle.
+    for i in 0u32..240u32 {
+        let hour = i.to_f32() * 0.1f32
+        let s = TimeOfDay.new(hour).sample()
+
+        assert vec3_is_unit_and_finite(s.sun_dir)
+        assert vec3_is_unit_and_finite(s.moon_dir)
+        assert vec3_is_unit_and_finite(s.active_light_dir)
+        assert s.active_light_dir.y >= 0.14f32
+
+        assert rgb_is_finite_nonneg(s.sun_color)
+        assert rgb_is_finite_nonneg(s.moon_color)
+        assert rgb_is_finite_nonneg(s.sky_zenith)
+        assert rgb_is_finite_nonneg(s.sky_horizon)
+        assert rgb_is_finite_nonneg(s.ground_color)
+
+        assert s.sun_intensity.is_finite() && s.sun_intensity >= 0.0f32
+        assert s.moon_intensity.is_finite() && s.moon_intensity >= 0.0f32 && s.moon_intensity <= 0.45f32
+        assert s.fog_density.is_finite() && s.fog_density > 0.0f32
+        assert s.star_visibility.is_finite() && s.star_visibility >= 0.0f32 && s.star_visibility <= 1.0f32
+        assert s.lantern_factor.is_finite() && s.lantern_factor >= 0.0f32 && s.lantern_factor <= 1.0f32
+        assert s.ambient_scale.is_finite() && s.ambient_scale > 0.0f32 && s.ambient_scale <= 1.0f32
+    }
+}
+
+test "horizon crossings, cloud coverage, and non-finite inputs stay safe and smooth" {
+    // High-resolution sweep across sunrise (5.5..6.0) and sunset (18.5..19.0) horizon crossings.
+    for i in 0u32..51u32 {
+        let rise_h = 5.5f32 + i.to_f32() * 0.01f32
+        let set_h = 18.5f32 + i.to_f32() * 0.01f32
+        let sr = TimeOfDay.new(rise_h).sample()
+        let ss = TimeOfDay.new(set_h).sample()
+        assert vec3_is_unit_and_finite(sr.active_light_dir) && sr.active_light_dir.y >= 0.14f32
+        assert vec3_is_unit_and_finite(ss.active_light_dir) && ss.active_light_dir.y >= 0.14f32
+        assert vec3_is_unit_and_finite(sr.sun_dir) && vec3_is_unit_and_finite(ss.sun_dir)
+        assert vec3_is_unit_and_finite(sr.moon_dir) && vec3_is_unit_and_finite(ss.moon_dir)
+    }
+
+    // Midnight seam (23.99 -> 0.01) is continuous in sun/moon direction.
+    let before_mid = TimeOfDay.new(23.99f32).sample()
+    let after_mid = TimeOfDay.new(0.01f32).sample()
+    assert before_mid.sun_dir.distance(after_mid.sun_dir) < 0.01f32
+    assert before_mid.moon_dir.distance(after_mid.moon_dir) < 0.01f32
+
+    // Negative cycle_speed wraps cleanly backward across midnight.
+    let rev = TimeOfDay { hour: 0.25f32, cycle_speed: -1.0f32, auto_cycle: true }
+    rev.step(0.5f32)
+    assert (rev.hour - 23.75f32).abs() < 1e-4f32
+    assert rev.formatted_clock() == "23:45"
+
+    // Cloud coverage gently raises fog haze and softens direct sun.
+    let clear = TimeOfDay { hour: TimePreset.Noon.hour(), cloud_coverage: 0.0f32 }.sample()
+    let overcast = TimeOfDay { hour: TimePreset.Noon.hour(), cloud_coverage: 1.0f32 }.sample()
+    assert overcast.fog_density > clear.fog_density
+    assert overcast.sun_intensity < clear.sun_intensity
+
+    // Non-finite TimeOfDay fields degrade safely to finite outputs.
+    let nan = 0.0f32 / 0.0f32
+    let hostile = TimeOfDay { hour: nan, cloud_coverage: nan }
+    let hs = hostile.sample()
+    assert vec3_is_unit_and_finite(hs.sun_dir)
+    assert vec3_is_unit_and_finite(hs.moon_dir)
+    assert vec3_is_unit_and_finite(hs.active_light_dir) && hs.active_light_dir.y >= 0.14f32
+    assert rgb_is_finite_nonneg(hs.sky_zenith)
+    assert rgb_is_finite_nonneg(hs.sky_horizon)
+    assert rgb_is_finite_nonneg(hs.ground_color)
+    assert hostile.formatted_clock() == "00:00"
+}

@@ -1,0 +1,85 @@
+namespace game_render
+
+priv fn atmo_approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-4f32
+}
+
+test "Scene3DAtmosphere studio_default disables skybox and sets studio defaults" {
+    let s = Scene3DAtmosphere.studio_default()
+    assert atmo_approx(s.sky_params[0], 0.0f32)
+    assert atmo_approx(s.sky_params[1], 0.45f32)
+    assert atmo_approx(s.sky_params[2], 0.0f32)
+    assert atmo_approx(s.sky_params[3], 1.0f32)
+
+    assert atmo_approx(s.sun_dir_intensity[0], 0.46f32)
+    assert atmo_approx(s.sun_dir_intensity[1], 0.82f32)
+    assert atmo_approx(s.sun_dir_intensity[2], 0.34f32)
+    assert atmo_approx(s.sun_dir_intensity[3], 2.8f32)
+
+    assert atmo_approx(s.sun_color_size[0], 1.0f32)
+    assert atmo_approx(s.sun_color_size[1], 0.96f32)
+    assert atmo_approx(s.sun_color_size[2], 0.88f32)
+    assert atmo_approx(s.sun_color_size[3], 0.9985f32)
+
+    assert atmo_approx(s.moon_dir_intensity[3], 0.0f32)
+    assert atmo_approx(s.moon_color_stars[3], 0.0f32)
+    assert atmo_approx(s.sky_zenith_fog[3], 0.008f32)
+    assert atmo_approx(s.sky_horizon_exp[3], 1.05f32)
+    assert atmo_approx(s.ground_ambient_bloom[3], 0.35f32)
+}
+
+test "Scene3DAtmosphere outdoor normalizes sun and moon directions and clamps parameters" {
+    let a = Scene3DAtmosphere.outdoor(
+        [3.0f32, 4.0f32, 0.0f32],
+        3.5f32,
+        [1.0f32, 0.8f32, 0.6f32],
+        [0.0f32, 0.0f32, 0.0f32], // zero moon dir falls back to -sun_dir
+        0.5f32,
+        [0.6f32, 0.75f32, 1.0f32],
+        1.5f32, // clamps to 1.0
+        [0.05f32, 0.14f32, 0.38f32],
+        [0.48f32, 0.62f32, 0.82f32],
+        [0.08f32, 0.07f32, 0.06f32],
+        0.012f32,
+        1.15f32,
+        0.45f32,
+        -0.2f32, // clamps to 0.0
+        12.5f32,
+        1.1f32,
+    )
+
+    assert atmo_approx(a.sky_params[0], 1.0f32)
+    assert atmo_approx(a.sky_params[1], 0.0f32)
+    assert atmo_approx(a.sky_params[2], 12.5f32)
+    assert atmo_approx(a.sky_params[3], 1.1f32)
+
+    // Sun direction normalized: (3,4,0) -> (0.6, 0.8, 0.0)
+    assert atmo_approx(a.sun_dir_intensity[0], 0.6f32)
+    assert atmo_approx(a.sun_dir_intensity[1], 0.8f32)
+    assert atmo_approx(a.sun_dir_intensity[2], 0.0f32)
+    assert atmo_approx(a.sun_dir_intensity[3], 3.5f32)
+
+    // Moon fallback is -sun_dir
+    assert atmo_approx(a.moon_dir_intensity[0], -0.6f32)
+    assert atmo_approx(a.moon_dir_intensity[1], -0.8f32)
+    assert atmo_approx(a.moon_dir_intensity[2], 0.0f32)
+    assert atmo_approx(a.moon_dir_intensity[3], 0.5f32)
+
+    // Star visibility clamped to 1.0
+    assert atmo_approx(a.moon_color_stars[3], 1.0f32)
+    assert atmo_approx(a.sky_zenith_fog[3], 0.012f32)
+    assert atmo_approx(a.sky_horizon_exp[3], 1.15f32)
+    assert atmo_approx(a.ground_ambient_bloom[3], 0.45f32)
+}
+
+test "Scene3DAtmosphere with_clouds and with_sky_enabled update only target fields" {
+    let base = Scene3DAtmosphere.studio_default()
+    let cloudy = base.with_clouds(0.75f32, 42.0f32).with_sky_enabled(true)
+    assert atmo_approx(cloudy.sky_params[0], 1.0f32)
+    assert atmo_approx(cloudy.sky_params[1], 0.75f32)
+    assert atmo_approx(cloudy.sky_params[2], 42.0f32)
+    assert atmo_approx(cloudy.sky_params[3], 1.0f32)
+    // Original unchanged (Copy value semantics)
+    assert atmo_approx(base.sky_params[0], 0.0f32)
+    assert atmo_approx(base.sky_params[1], 0.45f32)
+}

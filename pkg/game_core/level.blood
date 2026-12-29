@@ -1,0 +1,647 @@
+namespace game_core
+
+const LVL_MAX_GRID_DIM: u32 = 1024u32
+const LVL_MAX_GRID_CELLS: u64 = 65536u64
+
+const CTRL_COYOTE_TIME: f32 = 0.12f32
+const CTRL_JUMP_BUFFER_TIME: f32 = 0.14f32
+const CTRL_GROUND_ACCEL: f32 = 14.0f32
+const CTRL_GROUND_DECEL: f32 = 16.0f32
+const CTRL_AIR_ACCEL: f32 = 7.0f32
+const CTRL_AIR_DECEL: f32 = 3.0f32
+const CTRL_TURN_RATE: f32 = 12.0f32
+
+/// Placement entry for a data-driven level prop, light, monument, spawn, or trigger pad.
+pub struct LevelEntity {
+    pub kind: str
+    pub name: str
+    pub pos: math.Vec3
+    pub scale: math.Vec3
+    pub yaw: f32 = 0.0f32
+    pub tag: str
+}
+
+/// Data-driven 3D level layout combining a 2D collision tile grid and placed world entities.
+pub struct LevelData {
+    pub name: str = ""
+    pub default_hour: f32 = 17.85f32
+    pub tile_w: u32 = 0u32
+    pub tile_h: u32 = 0u32
+    pub tile_size: f32 = 2.0f32
+    pub tiles: Vec<u8>
+    pub entities: Vec<LevelEntity>
+}
+
+pub fn LevelData.new() -> LevelData {
+    let tiles: Vec<u8> = []
+    let entities: Vec<LevelEntity> = []
+    LevelData { tiles, entities }
+}
+
+priv fn lvl_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn lvl_slice_trim_str(bytes: [u8], start_in: u64, end_in: u64) -> Option<str> {
+    let s = start_in
+    let e = end_in
+    while s < e && lvl_is_ws(bytes[s]) {
+        s += 1u64
+    }
+    while e > s && lvl_is_ws(bytes[e - 1u64]) {
+        e -= 1u64
+    }
+    let buf: Vec<u8> = Vec.with_capacity(e - s)
+    let i = s
+    while i < e {
+        buf.push(bytes[i])
+        i += 1u64
+    }
+    try {
+        .Some(std.text.from_utf8(buf)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn lvl_split_spans(bytes: [u8], start: u64, end: u64, sep: u8) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let seg_start = start
+    let i = start
+    while i < end {
+        if bytes[i] == sep {
+            spans.push((seg_start, i))
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    spans.push((seg_start, end))
+    spans
+}
+
+priv fn lvl_parse_u32(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    let .Some(raw) = lvl_slice_trim_str(bytes, start, end) else { return .None }
+    if raw.len() == 0u64 { return .None }
+    try {
+        .Some(std.num.parse_u32(raw)?)
+    } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+}
+
+priv fn lvl_parse_f32(bytes: [u8], start: u64, end: u64) -> Option<f32> {
+    let .Some(raw) = lvl_slice_trim_str(bytes, start, end) else { return .None }
+    if raw.len() == 0u64 { return .None }
+    let parsed: Option<f32> = try {
+        .Some(std.num.parse_f32(raw)?)
+    } catch {
+        std.Malformed => .None
+    }
+    match parsed {
+        .Some(v) => if v.is_finite() { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn lvl_parse_vec3(bytes: [u8], start: u64, end: u64) -> Option<math.Vec3> {
+    let parts = lvl_split_spans(bytes, start, end, ',')
+    if parts.len() != 3u64 { return .None }
+    let (x0, x1) = parts[0u64]
+    let (y0, y1) = parts[1u64]
+    let (z0, z1) = parts[2u64]
+    let .Some(x) = lvl_parse_f32(bytes, x0, x1) else { return .None }
+    let .Some(y) = lvl_parse_f32(bytes, y0, y1) else { return .None }
+    let .Some(z) = lvl_parse_f32(bytes, z0, z1) else { return .None }
+    .Some(math.Vec3.new(x, y, z))
+}
+
+priv fn lvl_parse_entity(bytes: [u8], start: u64, end: u64) -> Option<LevelEntity> {
+    let parts = lvl_split_spans(bytes, start, end, '|')
+    if parts.len() != 6u64 { return .None }
+    let (k0, k1) = parts[0u64]
+    let (n0, n1) = parts[1u64]
+    let (p0, p1) = parts[2u64]
+    let (s0, s1) = parts[3u64]
+    let (y0, y1) = parts[4u64]
+    let (t0, t1) = parts[5u64]
+
+    let .Some(kind) = lvl_slice_trim_str(bytes, k0, k1) else { return .None }
+    if kind.len() == 0u64 { return .None }
+    let .Some(name) = lvl_slice_trim_str(bytes, n0, n1) else { return .None }
+    let .Some(pos) = lvl_parse_vec3(bytes, p0, p1) else { return .None }
+    let .Some(scale) = lvl_parse_vec3(bytes, s0, s1) else { return .None }
+    let .Some(yaw) = lvl_parse_f32(bytes, y0, y1) else { return .None }
+    let .Some(tag) = lvl_slice_trim_str(bytes, t0, t1) else { return .None }
+
+    .Some(LevelEntity { kind, name, pos, scale, yaw, tag })
+}
+
+/// Parses line-oriented level text (`name=...`, `hour=...`, `grid=W,H,SIZE`,
+/// `row=1,0,0,1,...`, `entity=kind|name|x,y,z|sx,sy,sz|yaw|tag`, `#` comments).
+/// Gracefully skips blank, comment, and malformed lines without panicking.
+pub fn LevelData.parse(text: str) -> LevelData {
+    let level = LevelData.new()
+    let raw_bytes = std.bytes.of_str(text)
+    let bytes = raw_bytes.view_of()
+    let n = bytes.len()
+    let line_start: u64 = 0u64
+    let row_cursor: u32 = 0u32
+    let i: u64 = 0u64
+
+    while i <= n {
+        if i == n || bytes[i] == '\n' {
+            let ls = line_start
+            let le = i
+            while ls < le && lvl_is_ws(bytes[ls]) {
+                ls += 1u64
+            }
+            while le > ls && lvl_is_ws(bytes[le - 1u64]) {
+                le -= 1u64
+            }
+
+            if ls < le && bytes[ls] != '#' {
+                let eq_pos = le
+                let k = ls
+                while k < le {
+                    if bytes[k] == '=' {
+                        eq_pos = k
+                        break
+                    }
+                    k += 1u64
+                }
+
+                if eq_pos < le {
+                    if lvl_slice_trim_str(bytes, ls, eq_pos) is .Some(key) {
+                        let vs = eq_pos + 1u64
+                        let ve = le
+                        if key == "name" {
+                            if lvl_slice_trim_str(bytes, vs, ve) is .Some(v) {
+                                level.name = v
+                            }
+                        } else if key == "hour" {
+                            if lvl_parse_f32(bytes, vs, ve) is .Some(h) {
+                                level.default_hour = h
+                            }
+                        } else if key == "grid" {
+                            let gp = lvl_split_spans(bytes, vs, ve, ',')
+                            if gp.len() == 3u64 {
+                                let (w0, w1) = gp[0u64]
+                                let (h0, h1) = gp[1u64]
+                                let (s0, s1) = gp[2u64]
+                                if lvl_parse_u32(bytes, w0, w1) is .Some(gw) {
+                                    if lvl_parse_u32(bytes, h0, h1) is .Some(gh) {
+                                        if lvl_parse_f32(bytes, s0, s1) is .Some(gs) {
+                                            if gw <= LVL_MAX_GRID_DIM
+                                                && gh <= LVL_MAX_GRID_DIM
+                                                && gs > 1e-4f32
+                                            {
+                                                let total = gw.to_u64() * gh.to_u64()
+                                                if total <= LVL_MAX_GRID_CELLS {
+                                                    level.tile_w = gw
+                                                    level.tile_h = gh
+                                                    level.tile_size = gs
+                                                    level.tiles.clear()
+                                                    for _ in 0u64..total {
+                                                        level.tiles.push(0u8)
+                                                    }
+                                                    row_cursor = 0u32
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if key == "row" {
+                            if level.tile_w > 0u32 && level.tile_h > 0u32 && row_cursor < level.tile_h {
+                                let cells = lvl_split_spans(bytes, vs, ve, ',')
+                                let parsed_row: Vec<u8> = Vec.with_capacity(cells.len())
+                                let valid = cells.len() > 0u64
+                                for ci in 0u64..cells.len() {
+                                    let (c0, c1) = cells[ci]
+                                    if lvl_parse_u32(bytes, c0, c1) is .Some(cv) {
+                                        if cv <= 255u32 {
+                                            parsed_row.push(cv.to_u8())
+                                        } else {
+                                            valid = false
+                                            break
+                                        }
+                                    } else {
+                                        valid = false
+                                        break
+                                    }
+                                }
+                                if valid {
+                                    let row_base = row_cursor.to_u64() * level.tile_w.to_u64()
+                                    let cols = if parsed_row.len() < level.tile_w.to_u64() {
+                                        parsed_row.len()
+                                    } else {
+                                        level.tile_w.to_u64()
+                                    }
+                                    for cx in 0u64..cols {
+                                        let idx = row_base + cx
+                                        if idx < level.tiles.len() {
+                                            level.tiles[idx] = parsed_row[cx]
+                                        }
+                                    }
+                                    row_cursor += 1u32
+                                }
+                            }
+                        } else if key == "entity" {
+                            if lvl_parse_entity(bytes, vs, ve) is .Some(ent) {
+                                level.entities.push(ent)
+                            }
+                        }
+                    }
+                }
+            }
+
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    level
+}
+
+priv fn lvl_push_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        out.push(b[i])
+    }
+}
+
+priv fn lvl_push_clean(mut out: Vec<u8>, s: str, strip_pipe: bool) {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            out.push(' ')
+        } else if strip_pipe && ch == '|' {
+            out.push('/')
+        } else {
+            out.push(ch)
+        }
+    }
+}
+
+priv fn lvl_fmt_f32(v: f32) -> str {
+    if !v.is_finite() || v == 0.0f32 { return "0" }
+    "${v}"
+}
+
+/// Serializes `LevelData` into human-readable line-oriented text that round-trips via `LevelData.parse`.
+pub fn LevelData.encode(l: LevelData) -> str {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+
+    lvl_push_str(mut out, "name=")
+    lvl_push_clean(mut out, l.name, false)
+    out.push('\n')
+
+    let hour_val = if l.default_hour.is_finite() { l.default_hour } else { 17.85f32 }
+    lvl_push_str(mut out, "hour=${lvl_fmt_f32(hour_val)}\n")
+
+    if l.tile_w > 0u32 && l.tile_h > 0u32 {
+        let ts = if l.tile_size.is_finite() && l.tile_size > 1e-4f32 { l.tile_size } else { 2.0f32 }
+        lvl_push_str(mut out, "grid=${l.tile_w},${l.tile_h},${lvl_fmt_f32(ts)}\n")
+        for ry in 0u32..l.tile_h {
+            lvl_push_str(mut out, "row=")
+            let base = ry.to_u64() * l.tile_w.to_u64()
+            for rx in 0u32..l.tile_w {
+                if rx > 0u32 {
+                    out.push(',')
+                }
+                let idx = base + rx.to_u64()
+                let cell = if idx < l.tiles.len() { l.tiles[idx] } else { 0u8 }
+                lvl_push_str(mut out, "${cell}")
+            }
+            out.push('\n')
+        }
+    }
+
+    for i in 0u64..l.entities.len() {
+        let e = l.entities[i]
+        lvl_push_str(mut out, "entity=")
+        lvl_push_clean(mut out, e.kind, true)
+        out.push('|')
+        lvl_push_clean(mut out, e.name, true)
+        out.push('|')
+        lvl_push_str(
+            mut out,
+            "${lvl_fmt_f32(e.pos.x)},${lvl_fmt_f32(e.pos.y)},${lvl_fmt_f32(e.pos.z)}",
+        )
+        out.push('|')
+        lvl_push_str(
+            mut out,
+            "${lvl_fmt_f32(e.scale.x)},${lvl_fmt_f32(e.scale.y)},${lvl_fmt_f32(e.scale.z)}",
+        )
+        out.push('|')
+        lvl_push_str(mut out, lvl_fmt_f32(e.yaw))
+        out.push('|')
+        lvl_push_clean(mut out, e.tag, true)
+        out.push('\n')
+    }
+
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Converts the level's 2D tile grid into a world-centered `TileMap`.
+pub fn LevelData.to_tilemap(l: LevelData) -> TileMap {
+    let ts = if l.tile_size.is_finite() && l.tile_size > 1e-4f32 { l.tile_size } else { 2.0f32 }
+    if l.tile_w == 0u32 || l.tile_h == 0u32 {
+        return TileMap.new(0u32, 0u32, ts, 0.0f32, 0.0f32)
+    }
+    let ox = -0.5f32 * l.tile_w.to_f32() * ts
+    let oy = -0.5f32 * l.tile_h.to_f32() * ts
+    let tm = TileMap.new(l.tile_w, l.tile_h, ts, ox, oy)
+    let total = l.tile_w.to_u64() * l.tile_h.to_u64()
+    let count = if l.tiles.len() < total { l.tiles.len() } else { total }
+    for idx in 0u64..count {
+        tm.tiles[idx] = l.tiles[idx]
+    }
+    tm
+}
+
+/// 3D kinematic character controller with smooth acceleration, yaw alignment,
+/// coyote time (`0.12s`), jump buffering (`0.14s`), floor snapping, and arena clamping.
+@derive(Copy)
+pub struct CharacterController3D {
+    pub pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub vel: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub yaw: f32 = 0.0f32
+    pub radius: f32 = 0.45f32
+    pub height: f32 = 1.6f32
+    pub grounded: bool = true
+    pub coyote_timer: f32 = 0.0f32
+    pub jump_buffer: f32 = 0.0f32
+    pub move_speed: f32 = 6.0f32
+    pub jump_speed: f32 = 7.5f32
+    pub gravity: f32 = 20.0f32
+    pub max_slope_y: f32 = 0.5f32
+    pub arena_half: f32 = 12.0f32
+}
+
+pub fn CharacterController3D.new(start: math.Vec3) -> CharacterController3D {
+    CharacterController3D {
+        pos: start,
+        vel: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+    }
+}
+
+/// Queues a jump input with a `0.14s` buffer window so slightly early taps still jump on landing.
+pub fn CharacterController3D.queue_jump(mut c: CharacterController3D) {
+    c.jump_buffer = CTRL_JUMP_BUFFER_TIME
+}
+
+priv fn lvl_wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() { return 0.0f32 }
+    let pi = std.f32.PI
+    let two_pi = 2.0f32 * pi
+    let wrapped = a - ((a + pi) / two_pi).floor() * two_pi
+    if wrapped > pi {
+        wrapped - two_pi
+    } else if wrapped < -pi {
+        wrapped + two_pi
+    } else {
+        wrapped
+    }
+}
+
+/// Advances the 3D character controller by `dt` seconds.
+/// Returns `true` on the frame a jump launches.
+pub fn CharacterController3D.step(
+    mut c: CharacterController3D,
+    dt: f32,
+    move_x: f32,
+    move_z: f32,
+    floor_y: f32,
+) -> bool {
+    if !dt.is_finite() || dt <= 0.0f32 {
+        return false
+    }
+
+    let mx = if move_x.is_finite() { move_x } else { 0.0f32 }
+    let mz = if move_z.is_finite() { move_z } else { 0.0f32 }
+    let fy = if floor_y.is_finite() { floor_y } else { 0.0f32 }
+    let slope_tol = if c.max_slope_y.is_finite() && c.max_slope_y > 0.0f32 {
+        c.max_slope_y
+    } else {
+        0.0f32
+    }
+
+    // Detect walking off a ledge steeper than max_slope_y; refresh coyote time while grounded.
+    if c.grounded {
+        if c.pos.y > fy + slope_tol {
+            c.grounded = false
+            c.coyote_timer = CTRL_COYOTE_TIME
+        } else {
+            c.coyote_timer = CTRL_COYOTE_TIME
+        }
+    }
+
+    // Smooth horizontal acceleration / deceleration with normalized directional input.
+    let in_len_sq = mx * mx + mz * mz
+    let has_input = in_len_sq > 1e-6f32
+    if in_len_sq > 1.0f32 {
+        let inv_len = 1.0f32 / in_len_sq.sqrt()
+        mx = mx * inv_len
+        mz = mz * inv_len
+    }
+
+    let max_spd = if c.move_speed.is_finite() && c.move_speed > 0.0f32 { c.move_speed } else { 0.0f32 }
+    let target_vx = mx * max_spd
+    let target_vz = mz * max_spd
+    let accel_rate = if has_input {
+        if c.grounded { CTRL_GROUND_ACCEL } else { CTRL_AIR_ACCEL }
+    } else {
+        if c.grounded { CTRL_GROUND_DECEL } else { CTRL_AIR_DECEL }
+    }
+    let alpha = 1.0f32 - (-accel_rate * dt).exp()
+    c.vel.x = c.vel.x + (target_vx - c.vel.x) * alpha
+    c.vel.z = c.vel.z + (target_vz - c.vel.z) * alpha
+    if !has_input && (c.vel.x * c.vel.x + c.vel.z * c.vel.z) < 1e-6f32 {
+        c.vel.x = 0.0f32
+        c.vel.z = 0.0f32
+    }
+
+    // Turn yaw smoothly toward travel direction (atan2(x, z) so +Z is 0, +X is +PI/2).
+    let horiz_sq = c.vel.x * c.vel.x + c.vel.z * c.vel.z
+    if has_input || horiz_sq > 1e-4f32 {
+        let face_x = if has_input { mx } else { c.vel.x }
+        let face_z = if has_input { mz } else { c.vel.z }
+        let target_yaw = std.f32.atan2(face_x, face_z)
+        let diff = lvl_wrap_angle(target_yaw - c.yaw)
+        let turn_alpha = 1.0f32 - (-CTRL_TURN_RATE * dt).exp()
+        c.yaw = lvl_wrap_angle(c.yaw + diff * turn_alpha)
+    }
+
+    // Launch jump if buffered and either grounded or within the coyote-time window.
+    let jumped = false
+    let jspd = if c.jump_speed.is_finite() && c.jump_speed > 0.0f32 { c.jump_speed } else { 0.0f32 }
+    if c.jump_buffer > 0.0f32 && (c.grounded || c.coyote_timer > 0.0f32) {
+        c.vel.y = jspd
+        c.grounded = false
+        c.coyote_timer = 0.0f32
+        c.jump_buffer = 0.0f32
+        jumped = true
+    }
+
+    // Integrate horizontal motion.
+    c.pos.x = c.pos.x + c.vel.x * dt
+    c.pos.z = c.pos.z + c.vel.z * dt
+
+    // Integrate vertical motion, floor snapping, and buffered landing jumps.
+    if c.grounded {
+        c.pos.y = fy
+        c.vel.y = 0.0f32
+        c.coyote_timer = CTRL_COYOTE_TIME
+    } else {
+        let g = if c.gravity.is_finite() && c.gravity > 0.0f32 { c.gravity } else { 0.0f32 }
+        c.pos.y = c.pos.y + c.vel.y * dt - 0.5f32 * g * dt * dt
+        c.vel.y = c.vel.y - g * dt
+
+        if !jumped && c.coyote_timer > 0.0f32 {
+            c.coyote_timer = if c.coyote_timer > dt { c.coyote_timer - dt } else { 0.0f32 }
+        }
+        if !jumped && c.jump_buffer > 0.0f32 {
+            c.jump_buffer = if c.jump_buffer > dt { c.jump_buffer - dt } else { 0.0f32 }
+        }
+
+        if c.pos.y <= fy && c.vel.y <= 0.0f32 {
+            c.pos.y = fy
+            c.vel.y = 0.0f32
+            c.grounded = true
+            c.coyote_timer = CTRL_COYOTE_TIME
+            if !jumped && c.jump_buffer > 0.0f32 {
+                c.vel.y = jspd
+                c.grounded = false
+                c.coyote_timer = 0.0f32
+                c.jump_buffer = 0.0f32
+                jumped = true
+            }
+        }
+    }
+
+    // Clamp horizontal position inside [-arena_half, arena_half].
+    if c.arena_half.is_finite() && c.arena_half > 0.0f32 {
+        let bound = c.arena_half
+        if c.pos.x < -bound {
+            c.pos.x = -bound
+            if c.vel.x < 0.0f32 { c.vel.x = 0.0f32 }
+        } else if c.pos.x > bound {
+            c.pos.x = bound
+            if c.vel.x > 0.0f32 { c.vel.x = 0.0f32 }
+        }
+        if c.pos.z < -bound {
+            c.pos.z = -bound
+            if c.vel.z < 0.0f32 { c.vel.z = 0.0f32 }
+        } else if c.pos.z > bound {
+            c.pos.z = bound
+            if c.vel.z > 0.0f32 { c.vel.z = 0.0f32 }
+        }
+    }
+
+    jumped
+}
+
+/// Edge-triggered state transition for a point query against a `TriggerZone`.
+@derive(Copy, Eq)
+pub enum TriggerEvent {
+    None,
+    Entered,
+    Staying,
+    Exited,
+}
+
+/// Axis-aligned box or sphere spatial trigger volume with per-zone occupancy state.
+pub struct TriggerZone {
+    pub name: str
+    pub center: math.Vec3
+    pub half_extents: math.Vec3
+    pub is_sphere: bool = false
+    pub inside: bool = false
+}
+
+/// Collection of 3D trigger volumes emitting `Entered`, `Staying`, and `Exited` events.
+pub struct TriggerWorld {
+    pub zones: Vec<TriggerZone>
+}
+
+pub fn TriggerWorld.new() -> TriggerWorld {
+    let zones: Vec<TriggerZone> = []
+    TriggerWorld { zones }
+}
+
+pub fn TriggerWorld.add_box(
+    mut w: TriggerWorld,
+    name: str,
+    center: math.Vec3,
+    half_extents: math.Vec3,
+) -> u64 {
+    let idx = w.zones.len()
+    w.zones.push(TriggerZone {
+        name: name.clone(),
+        center,
+        half_extents: math.Vec3.new(
+            half_extents.x.abs(),
+            half_extents.y.abs(),
+            half_extents.z.abs(),
+        ),
+        is_sphere: false,
+        inside: false,
+    })
+    idx
+}
+
+pub fn TriggerWorld.add_sphere(
+    mut w: TriggerWorld,
+    name: str,
+    center: math.Vec3,
+    radius: f32,
+) -> u64 {
+    let idx = w.zones.len()
+    let r = radius.abs()
+    w.zones.push(TriggerZone {
+        name: name.clone(),
+        center,
+        half_extents: math.Vec3.new(r, r, r),
+        is_sphere: true,
+        inside: false,
+    })
+    idx
+}
+
+priv fn trigger_zone_contains(z: TriggerZone, pt: math.Vec3) -> bool {
+    if !pt.x.is_finite() || !pt.y.is_finite() || !pt.z.is_finite() {
+        return false
+    }
+    if z.is_sphere {
+        let r = z.half_extents.x
+        let d = pt.sub(z.center)
+        d.length_sq() <= r * r
+    } else {
+        (pt.x - z.center.x).abs() <= z.half_extents.x
+            && (pt.y - z.center.y).abs() <= z.half_extents.y
+            && (pt.z - z.center.z).abs() <= z.half_extents.z
+    }
+}
+
+/// Evaluates `pt` against every trigger zone and emits `(zone_id, TriggerEvent)` for all
+/// `Entered`, `Staying`, and `Exited` transitions.
+pub fn TriggerWorld.update_point(mut w: TriggerWorld, pt: math.Vec3) -> Vec<(u64, TriggerEvent)> {
+    let events: Vec<(u64, TriggerEvent)> = []
+    let n = w.zones.len()
+    for i in 0u64..n {
+        let was_inside = w.zones[i].inside
+        let now_inside = trigger_zone_contains(w.zones[i], pt)
+        w.zones[i].inside = now_inside
+        if !was_inside && now_inside {
+            events.push((i, .Entered))
+        } else if was_inside && now_inside {
+            events.push((i, .Staying))
+        } else if was_inside && !now_inside {
+            events.push((i, .Exited))
+        }
+    }
+    events
+}

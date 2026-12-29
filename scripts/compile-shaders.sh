@@ -17,10 +17,12 @@ fi
 "$GLSLC" --target-env=vulkan1.1 -O "$SHADERS/scene3d.vert" -o "$work/scene3d.vert.spv"
 "$GLSLC" --target-env=vulkan1.1 -O "$SHADERS/scene3d.frag" -o "$work/scene3d.frag.spv"
 "$GLSLC" --target-env=vulkan1.1 -O "$SHADERS/shadow.vert"  -o "$work/shadow.vert.spv"
+"$GLSLC" --target-env=vulkan1.1 -O "$SHADERS/sky.vert"     -o "$work/sky.vert.spv"
+"$GLSLC" --target-env=vulkan1.1 -O "$SHADERS/sky.frag"     -o "$work/sky.frag.spv"
 
-python3 - "$work/scene3d.vert.spv" "$work/scene3d.frag.spv" "$work/shadow.vert.spv" "$OUT" <<'PY'
+python3 - "$work/scene3d.vert.spv" "$work/scene3d.frag.spv" "$work/shadow.vert.spv" "$work/sky.vert.spv" "$work/sky.frag.spv" "$OUT" <<'PY'
 import struct, sys
-v_path, f_path, s_path, out_path = sys.argv[1:5]
+v_path, f_path, s_path, sv_path, sf_path, out_path = sys.argv[1:7]
 
 def dump(name, path):
     data = open(path, "rb").read()
@@ -38,6 +40,8 @@ with open(out_path, "w") as f:
     f.write("#pragma once\n#include <stdint.h>\n\n")
     f.write(dump("k_scene3d_vert_spv", v_path) + "\n\n")
     f.write(dump("k_scene3d_frag_spv", f_path) + "\n\n")
-    f.write(dump("k_scene3d_shadow_vert_spv", s_path) + "\n")
+    f.write(dump("k_scene3d_shadow_vert_spv", s_path) + "\n\n")
+    f.write(dump("k_scene3d_sky_vert_spv", sv_path) + "\n\n")
+    f.write(dump("k_scene3d_sky_frag_spv", sf_path) + "\n")
 print(f"Compiled SPIR-V -> {out_path}")
 PY

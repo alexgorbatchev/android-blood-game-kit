@@ -1,0 +1,800 @@
+namespace game_audio
+
+// ---------------------------------------------------------------------------
+// Low-RAM Streaming IMA-ADPCM WAV Decoder (`audioFormat == 0x0011`)
+// ---------------------------------------------------------------------------
+
+/// Streaming IMA-ADPCM decoder that keeps only the compressed WAV bytes and a
+/// single decoded block cache (~2–8 KB) in memory, decoding blocks on demand.
+pub struct ImaAdpcmStream {
+    pub bytes: Vec<u8>
+    pub data_start: u64 = 0u64
+    pub data_len: u64 = 0u64
+    pub block_align: u16 = 0u16
+    pub samples_per_block: u64 = 0u64
+    pub channels: u16 = 1u16
+    pub sample_rate: u32 = 48000u32
+    pub total_frames: u64 = 0u64
+    pub pos: f64 = 0.0
+    pub eof: bool = false
+    pub block_cache: Vec<f32>
+    pub cache_cap_samples: u64 = 0u64
+    pub cached_block: u64 = 0u64
+    pub cache_start_frame: u64 = 0u64
+    pub cache_frames: u64 = 0u64
+    pub cache_valid: bool = false
+    pub has_prev_tail: bool = false
+    pub prev_tail_frame: u64 = 0u64
+    pub prev_tail_l: f32 = 0.0f32
+    pub prev_tail_r: f32 = 0.0f32
+}
+
+/// Opens a RIFF/WAVE IMA-ADPCM (`0x0011`, mono or stereo) buffer for block-by-block streaming.
+pub fn ImaAdpcmStream.open(move bytes: Vec<u8>) -> Option<ImaAdpcmStream> {
+    let n_bytes = bytes.len()
+    if n_bytes < 12u64 { return .None }
+    if !c_fourcc_eq(bytes.view_of(), 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) { return .None }
+    if !c_fourcc_eq(bytes.view_of(), 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8) { return .None }
+
+    let has_fmt = false
+    let has_data = false
+    let has_fact = false
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let samples_per_block_hdr: u64 = 0u64
+    let fact_samples: u64 = 0u64
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let off: u64 = 12u64
+    while off + 8u64 <= n_bytes {
+        let chunk_size = c_read_u32_le(bytes.view_of(), off + 4u64).to_u64()
+        let payload = off + 8u64
+        if chunk_size > n_bytes - payload { return .None }
+
+        if c_fourcc_eq(bytes.view_of(), off, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) {
+            if chunk_size < 16u64 { return .None }
+            let audio_format = c_read_u16_le(bytes.view_of(), payload)
+            if audio_format != 0x0011u16 { return .None }
+            channels = c_read_u16_le(bytes.view_of(), payload + 2u64)
+            sample_rate = c_read_u32_le(bytes.view_of(), payload + 4u64)
+            block_align = c_read_u16_le(bytes.view_of(), payload + 12u64)
+            let bits_per_sample = c_read_u16_le(bytes.view_of(), payload + 14u64)
+            if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 { return .None }
+            if bits_per_sample != 4u16 { return .None }
+            if channels == 1u16 {
+                if block_align < 4u16 { return .None }
+            } else {
+                if block_align < 8u16 || ((block_align - 8u16) % 8u16) != 0u16 { return .None }
+            }
+            if chunk_size >= 20u64 {
+                let cb_size = c_read_u16_le(bytes.view_of(), payload + 16u64)
+                if cb_size >= 2u16 {
+                    samples_per_block_hdr = c_read_u16_le(bytes.view_of(), payload + 18u64).to_u64()
+                }
+            }
+            has_fmt = true
+        } else if c_fourcc_eq(bytes.view_of(), off, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            if chunk_size >= 4u64 {
+                fact_samples = c_read_u32_le(bytes.view_of(), payload).to_u64()
+                has_fact = true
+            }
+        } else if c_fourcc_eq(bytes.view_of(), off, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            data_start = payload
+            data_len = chunk_size
+            has_data = true
+        }
+
+        let pad = chunk_size & 1u64
+        if chunk_size + pad > n_bytes - payload { break }
+        off = payload + chunk_size + pad
+    }
+
+    if !has_fmt || !has_data { return .None }
+
+    let ba = block_align.to_u64()
+    let ch_u64 = channels.to_u64()
+    let hdr_bytes = ch_u64 * 4u64
+    let max_spb = if channels == 1u16 {
+        1u64 + (ba - 4u64) * 2u64
+    } else {
+        1u64 + ((ba - 8u64) / 8u64) * 8u64
+    }
+    let spb = if samples_per_block_hdr > 0u64 && samples_per_block_hdr < max_spb {
+        samples_per_block_hdr
+    } else {
+        max_spb
+    }
+
+    let full_blocks = data_len / ba
+    let rem_bytes = data_len % ba
+    if data_len == 0u64 || (full_blocks == 0u64 && rem_bytes < hdr_bytes) {
+        return .None
+    }
+
+    let tail_frames = if rem_bytes < hdr_bytes {
+        0u64
+    } else if channels == 1u16 {
+        let m = 1u64 + (rem_bytes - 4u64) * 2u64
+        if m < spb { m } else { spb }
+    } else {
+        let m = 1u64 + ((rem_bytes - 8u64) / 8u64) * 8u64
+        if m < spb { m } else { spb }
+    }
+    let decodable_frames = full_blocks * spb + tail_frames
+    let total_frames = if has_fact && fact_samples > 0u64 && fact_samples < decodable_frames {
+        fact_samples
+    } else {
+        decodable_frames
+    }
+    if total_frames == 0u64 { return .None }
+
+    let cap_frames = if total_frames < spb { total_frames } else { spb }
+    let cache_cap_samples = cap_frames * ch_u64
+
+    .Some(ImaAdpcmStream {
+        bytes: move bytes,
+        data_start,
+        data_len,
+        block_align,
+        samples_per_block: spb,
+        channels,
+        sample_rate,
+        total_frames,
+        pos: 0.0,
+        eof: false,
+        block_cache: Vec.with_capacity(cache_cap_samples),
+        cache_cap_samples,
+        cached_block: 0u64,
+        cache_start_frame: 0u64,
+        cache_frames: 0u64,
+        cache_valid: false,
+        has_prev_tail: false,
+        prev_tail_frame: 0u64,
+        prev_tail_l: 0.0f32,
+        prev_tail_r: 0.0f32,
+    })
+}
+
+priv fn ima_decode_block(mut st: ImaAdpcmStream, blk_idx: u64) {
+    st.block_cache.clear()
+    st.cache_frames = 0u64
+    st.cache_valid = false
+
+    let ba = st.block_align.to_u64()
+    let ch_u64 = st.channels.to_u64()
+    let hdr_bytes = ch_u64 * 4u64
+    let start_frame = blk_idx * st.samples_per_block
+    if start_frame >= st.total_frames { return }
+
+    let data_end = st.data_start + st.data_len
+    let blk_rel = blk_idx * ba
+    if blk_rel >= st.data_len { return }
+    let blk_off = st.data_start + blk_rel
+    let avail = data_end - blk_off
+    let blk_len = if avail < ba { avail } else { ba }
+    if blk_len < hdr_bytes { return }
+
+    let rem_total = st.total_frames - start_frame
+    let target_in_blk = if rem_total < st.samples_per_block { rem_total } else { st.samples_per_block }
+    let in_blk: u64 = 0u64
+
+    if st.channels == 1u16 {
+        let dec = ImaState {
+            predictor: c_read_i16_le(st.bytes.view_of(), blk_off),
+            step_index: clamp_i32(st.bytes[blk_off + 2u64].to_i32(), 0i32, 88i32),
+        }
+        st.block_cache.push(dec.predictor.to_f32() / 32768.0f32)
+        in_blk += 1u64
+
+        let p: u64 = 4u64
+        while p < blk_len && in_blk < target_in_blk {
+            let b = st.bytes[blk_off + p]
+            let s0 = ima_step(mut dec, b & 0x0Fu8)
+            st.block_cache.push(s0.to_f32() / 32768.0f32)
+            in_blk += 1u64
+
+            if in_blk < target_in_blk {
+                let s1 = ima_step(mut dec, (b >> 4u8) & 0x0Fu8)
+                st.block_cache.push(s1.to_f32() / 32768.0f32)
+                in_blk += 1u64
+            }
+            p += 1u64
+        }
+    } else {
+        let dec_l = ImaState {
+            predictor: c_read_i16_le(st.bytes.view_of(), blk_off),
+            step_index: clamp_i32(st.bytes[blk_off + 2u64].to_i32(), 0i32, 88i32),
+        }
+        let dec_r = ImaState {
+            predictor: c_read_i16_le(st.bytes.view_of(), blk_off + 4u64),
+            step_index: clamp_i32(st.bytes[blk_off + 6u64].to_i32(), 0i32, 88i32),
+        }
+        st.block_cache.push(dec_l.predictor.to_f32() / 32768.0f32)
+        st.block_cache.push(dec_r.predictor.to_f32() / 32768.0f32)
+        in_blk += 1u64
+
+        let p: u64 = 8u64
+        while p + 8u64 <= blk_len && in_blk < target_in_blk {
+            let l_buf: [i32; 8] = [0i32; 8]
+            let r_buf: [i32; 8] = [0i32; 8]
+            for j in 0u64..4u64 {
+                let bl = st.bytes[blk_off + p + j]
+                l_buf[j * 2u64] = ima_step(mut dec_l, bl & 0x0Fu8)
+                l_buf[j * 2u64 + 1u64] = ima_step(mut dec_l, (bl >> 4u8) & 0x0Fu8)
+            }
+            for j in 0u64..4u64 {
+                let br = st.bytes[blk_off + p + 4u64 + j]
+                r_buf[j * 2u64] = ima_step(mut dec_r, br & 0x0Fu8)
+                r_buf[j * 2u64 + 1u64] = ima_step(mut dec_r, (br >> 4u8) & 0x0Fu8)
+            }
+            for k in 0u64..8u64 {
+                if in_blk >= target_in_blk { break }
+                st.block_cache.push(l_buf[k].to_f32() / 32768.0f32)
+                st.block_cache.push(r_buf[k].to_f32() / 32768.0f32)
+                in_blk += 1u64
+            }
+            p += 8u64
+        }
+    }
+
+    st.cached_block = blk_idx
+    st.cache_start_frame = start_frame
+    st.cache_frames = in_blk
+    st.cache_valid = in_blk > 0u64
+}
+
+priv fn ima_cached_stereo(st: ImaAdpcmStream, frame_idx: u64) -> (f32, f32) {
+    let local = frame_idx - st.cache_start_frame
+    if st.channels == 1u16 {
+        let s = st.block_cache[local]
+        (s, s)
+    } else {
+        (st.block_cache[local * 2u64], st.block_cache[local * 2u64 + 1u64])
+    }
+}
+
+priv fn ima_sample_stereo(mut st: ImaAdpcmStream, pos: f64, looping: bool) -> (f32, f32) {
+    if st.total_frames == 0u64 || pos < 0.0 { return (0.0f32, 0.0f32) }
+    let i0 = pos.floor().to_u64()
+    if i0 >= st.total_frames { return (0.0f32, 0.0f32) }
+    let frac = (pos - i0.to_f64()).to_f32()
+
+    let l0 = 0.0f32
+    let r0 = 0.0f32
+    if st.has_prev_tail && st.prev_tail_frame == i0 {
+        l0 = st.prev_tail_l
+        r0 = st.prev_tail_r
+    } else {
+        let blk0 = i0 / st.samples_per_block
+        if !st.cache_valid || st.cached_block != blk0 {
+            ima_decode_block(mut st, blk0)
+        }
+        if !st.cache_valid || i0 < st.cache_start_frame || i0 >= st.cache_start_frame + st.cache_frames {
+            return (0.0f32, 0.0f32)
+        }
+        let (a0, b0) = ima_cached_stereo(st, i0)
+        l0 = a0
+        r0 = b0
+    }
+
+    if frac <= 1e-7f32 {
+        return (l0, r0)
+    }
+
+    let i1 = if i0 + 1u64 < st.total_frames {
+        i0 + 1u64
+    } else if looping {
+        0u64
+    } else {
+        i0
+    }
+    if i1 == i0 {
+        return (l0, r0)
+    }
+
+    let blk1 = i1 / st.samples_per_block
+    if !st.cache_valid || st.cached_block != blk1 {
+        st.has_prev_tail = true
+        st.prev_tail_frame = i0
+        st.prev_tail_l = l0
+        st.prev_tail_r = r0
+        ima_decode_block(mut st, blk1)
+    }
+    if !st.cache_valid || i1 < st.cache_start_frame || i1 >= st.cache_start_frame + st.cache_frames {
+        return (l0, r0)
+    }
+    let (l1, r1) = ima_cached_stereo(st, i1)
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+/// Decodes up to `frames` stereo frames resampled to `SAMPLE_RATE` (48 kHz) into `out[0..frames*2]`.
+/// Loops seamlessly when `looping == true`. Returns the number of frames written.
+pub fn ImaAdpcmStream.read_stereo(
+    mut st: ImaAdpcmStream,
+    mut out: [f32],
+    frames: u64,
+    looping: bool,
+) -> u64 {
+    let max_f = out.len() / 2u64
+    let n = if frames < max_f { frames } else { max_f }
+    if n == 0u64 || st.total_frames == 0u64 { return 0u64 }
+
+    let tf = st.total_frames.to_f64()
+    let step = st.sample_rate.to_f64() / SAMPLE_RATE.to_f64()
+    let written: u64 = 0u64
+
+    while written < n {
+        if !looping && st.eof { break }
+        if st.pos >= tf {
+            if looping {
+                st.pos = st.pos - tf * (st.pos / tf).floor()
+                st.eof = false
+            } else {
+                st.eof = true
+                break
+            }
+        }
+
+        let (l, r) = ima_sample_stereo(mut st, st.pos, looping)
+        out[written * 2u64] = l
+        out[written * 2u64 + 1u64] = r
+        written += 1u64
+
+        let next_pos = st.pos + step
+        if next_pos >= tf {
+            if looping {
+                st.pos = next_pos - tf * (next_pos / tf).floor()
+            } else {
+                st.pos = tf
+                st.eof = true
+            }
+        } else {
+            st.pos = next_pos
+        }
+    }
+
+    written
+}
+
+/// Resets playback position to the start of the stream.
+pub fn ImaAdpcmStream.reset(mut st: ImaAdpcmStream) {
+    st.pos = 0.0
+    st.eof = false
+    st.block_cache.clear()
+    st.cached_block = 0u64
+    st.cache_start_frame = 0u64
+    st.cache_frames = 0u64
+    st.cache_valid = false
+    st.has_prev_tail = false
+    st.prev_tail_frame = 0u64
+    st.prev_tail_l = 0.0f32
+    st.prev_tail_r = 0.0f32
+}
+
+pub fn ImaAdpcmStream.compressed_bytes(st: ImaAdpcmStream) -> u64 {
+    st.bytes.len()
+}
+
+pub fn ImaAdpcmStream.cache_bytes(st: ImaAdpcmStream) -> u64 {
+    let n = if st.block_cache.len() > st.cache_cap_samples {
+        st.block_cache.len()
+    } else {
+        st.cache_cap_samples
+    }
+    n * 4u64
+}
+
+// ---------------------------------------------------------------------------
+// Low-RAM Streaming QOA Decoder (`"qoaf"` magic)
+// ---------------------------------------------------------------------------
+
+/// Streaming QOA decoder that keeps only the compressed QOA bytes and a single
+/// QOA frame scratch cache (max 5120 samples/channel) decoded on demand.
+pub struct QoaStream {
+    pub bytes: Vec<u8>
+    pub channels: u16 = 1u16
+    pub sample_rate: u32 = 48000u32
+    pub total_frames: u64 = 0u64
+    pub pos: f64 = 0.0
+    pub eof: bool = false
+    pub frame_cache: Vec<f32>
+    pub cache_cap_samples: u64 = 0u64
+    pub cur_frame_byte_off: u64 = 8u64
+    pub next_frame_byte_off: u64 = 8u64
+    pub cache_start_frame: u64 = 0u64
+    pub cache_frames: u64 = 0u64
+    pub cache_valid: bool = false
+    pub has_prev_tail: bool = false
+    pub prev_tail_frame: u64 = 0u64
+    pub prev_tail_l: f32 = 0.0f32
+    pub prev_tail_r: f32 = 0.0f32
+}
+
+/// Opens a QOA (`"qoaf"`, mono or stereo) buffer for frame-by-frame streaming.
+pub fn QoaStream.open(move bytes: Vec<u8>) -> Option<QoaStream> {
+    let n_bytes = bytes.len()
+    if n_bytes < 16u64 { return .None }
+    if !c_fourcc_eq(bytes.view_of(), 0u64, 0x71u8, 0x6Fu8, 0x61u8, 0x66u8) { return .None }
+
+    let header_samples = c_read_u32_be(bytes.view_of(), 4u64).to_u64()
+    let fh0 = c_read_u64_be(bytes.view_of(), 8u64)
+    let channels = ((fh0 >> 56u64) & 0xFFu64).to_u16()
+    let sample_rate = ((fh0 >> 32u64) & 0x00FF_FFFFu64).to_u32()
+    if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 { return .None }
+
+    let ch_u64 = channels.to_u64()
+    let off: u64 = 8u64
+    let total_frames: u64 = 0u64
+    let max_frame_samples: u64 = 0u64
+
+    // Validate all frame headers without decoding slices so malformed streams fail upfront.
+    while off < n_bytes {
+        if off + 8u64 > n_bytes { return .None }
+        let fh = c_read_u64_be(bytes.view_of(), off)
+        let f_ch = ((fh >> 56u64) & 0xFFu64).to_u16()
+        let f_sr = ((fh >> 32u64) & 0x00FF_FFFFu64).to_u32()
+        let f_samples = (fh >> 16u64) & 0xFFFFu64
+        let f_size = fh & 0xFFFFu64
+
+        if f_ch != channels || f_sr != sample_rate { return .None }
+        if f_samples == 0u64 || f_samples > QOA_FRAME_LEN { return .None }
+
+        let num_slices = (f_samples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+        let expected_size = 8u64 + ch_u64 * 16u64 + num_slices * ch_u64 * 8u64
+        if f_size != expected_size { return .None }
+        if f_size > n_bytes - off { return .None }
+
+        if f_samples > max_frame_samples { max_frame_samples = f_samples }
+        off += f_size
+        total_frames += f_samples
+    }
+
+    if total_frames == 0u64 { return .None }
+    if header_samples > 0u64 && total_frames != header_samples { return .None }
+
+    let cache_cap_samples = max_frame_samples * ch_u64
+
+    .Some(QoaStream {
+        bytes: move bytes,
+        channels,
+        sample_rate,
+        total_frames,
+        pos: 0.0,
+        eof: false,
+        frame_cache: Vec.with_capacity(cache_cap_samples),
+        cache_cap_samples,
+        cur_frame_byte_off: 8u64,
+        next_frame_byte_off: 8u64,
+        cache_start_frame: 0u64,
+        cache_frames: 0u64,
+        cache_valid: false,
+        has_prev_tail: false,
+        prev_tail_frame: 0u64,
+        prev_tail_l: 0.0f32,
+        prev_tail_r: 0.0f32,
+    })
+}
+
+priv fn qoa_decode_single_frame(mut st: QoaStream, off: u64, f_start: u64, f_samples: u64, f_size: u64) {
+    st.frame_cache.clear()
+    st.cache_frames = 0u64
+    st.cache_valid = false
+
+    let num_slices = (f_samples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+    let pos = off + 8u64
+    let lms_l = QoaLms { history: [0i64; 4], weights: [0i64; 4] }
+    let lms_r = QoaLms { history: [0i64; 4], weights: [0i64; 4] }
+
+    for i in 0u64..QOA_LMS_LEN {
+        lms_l.history[i] = c_read_i16_be(st.bytes.view_of(), pos + i * 2u64)
+    }
+    pos += 8u64
+    for i in 0u64..QOA_LMS_LEN {
+        lms_l.weights[i] = c_read_i16_be(st.bytes.view_of(), pos + i * 2u64)
+    }
+    pos += 8u64
+
+    if st.channels == 2u16 {
+        for i in 0u64..QOA_LMS_LEN {
+            lms_r.history[i] = c_read_i16_be(st.bytes.view_of(), pos + i * 2u64)
+        }
+        pos += 8u64
+        for i in 0u64..QOA_LMS_LEN {
+            lms_r.weights[i] = c_read_i16_be(st.bytes.view_of(), pos + i * 2u64)
+        }
+        pos += 8u64
+    }
+
+    let s_idx: u64 = 0u64
+    while s_idx < num_slices {
+        let slice_start = s_idx * QOA_SLICE_LEN
+        let rem = f_samples - slice_start
+        let slice_len = if rem < QOA_SLICE_LEN { rem } else { QOA_SLICE_LEN }
+
+        if st.channels == 1u16 {
+            let word = c_read_u64_be(st.bytes.view_of(), pos)
+            pos += 8u64
+            let sf_quant = (word >> 60u64) & 0x0Fu64
+            for k in 0u64..slice_len {
+                let shift = 57u64 - k * 3u64
+                let qr = (word >> shift) & 0x07u64
+                let predicted = qoa_lms_predict(lms_l)
+                let r = qoa_dequant(sf_quant, qr)
+                let s = clamp_i64(predicted + r, -32768i64, 32767i64)
+                qoa_lms_update(mut lms_l, s, r)
+                st.frame_cache.push(s.to_f32() / 32768.0f32)
+            }
+        } else {
+            let word_l = c_read_u64_be(st.bytes.view_of(), pos)
+            pos += 8u64
+            let word_r = c_read_u64_be(st.bytes.view_of(), pos)
+            pos += 8u64
+            let sf_l = (word_l >> 60u64) & 0x0Fu64
+            let sf_r = (word_r >> 60u64) & 0x0Fu64
+            let buf_l: [f32; 20] = [0.0f32; 20]
+            let buf_r: [f32; 20] = [0.0f32; 20]
+
+            for k in 0u64..slice_len {
+                let shift = 57u64 - k * 3u64
+                let qr_l = (word_l >> shift) & 0x07u64
+                let pred_l = qoa_lms_predict(lms_l)
+                let r_l = qoa_dequant(sf_l, qr_l)
+                let s_l = clamp_i64(pred_l + r_l, -32768i64, 32767i64)
+                qoa_lms_update(mut lms_l, s_l, r_l)
+                buf_l[k] = s_l.to_f32() / 32768.0f32
+            }
+            for k in 0u64..slice_len {
+                let shift = 57u64 - k * 3u64
+                let qr_r = (word_r >> shift) & 0x07u64
+                let pred_r = qoa_lms_predict(lms_r)
+                let r_r = qoa_dequant(sf_r, qr_r)
+                let s_r = clamp_i64(pred_r + r_r, -32768i64, 32767i64)
+                qoa_lms_update(mut lms_r, s_r, r_r)
+                buf_r[k] = s_r.to_f32() / 32768.0f32
+            }
+            for k in 0u64..slice_len {
+                st.frame_cache.push(buf_l[k])
+                st.frame_cache.push(buf_r[k])
+            }
+        }
+        s_idx += 1u64
+    }
+
+    st.cur_frame_byte_off = off
+    st.next_frame_byte_off = off + f_size
+    st.cache_start_frame = f_start
+    st.cache_frames = f_samples
+    st.cache_valid = f_samples > 0u64
+}
+
+priv fn qoa_load_frame_for(mut st: QoaStream, target_frame: u64) {
+    if st.cache_valid
+        && target_frame >= st.cache_start_frame
+        && target_frame < st.cache_start_frame + st.cache_frames
+    {
+        return
+    }
+
+    let off: u64 = 8u64
+    let f_start: u64 = 0u64
+    if st.cache_valid && target_frame >= st.cache_start_frame + st.cache_frames {
+        off = st.next_frame_byte_off
+        f_start = st.cache_start_frame + st.cache_frames
+    }
+
+    let n_bytes = st.bytes.len()
+    while off + 8u64 <= n_bytes {
+        let fh = c_read_u64_be(st.bytes.view_of(), off)
+        let f_samples = (fh >> 16u64) & 0xFFFFu64
+        let f_size = fh & 0xFFFFu64
+        if f_samples == 0u64 || f_size == 0u64 || f_size > n_bytes - off { break }
+        if target_frame < f_start + f_samples {
+            qoa_decode_single_frame(mut st, off, f_start, f_samples, f_size)
+            return
+        }
+        off += f_size
+        f_start += f_samples
+    }
+
+    st.frame_cache.clear()
+    st.cache_frames = 0u64
+    st.cache_valid = false
+}
+
+priv fn qoa_cached_stereo(st: QoaStream, frame_idx: u64) -> (f32, f32) {
+    let local = frame_idx - st.cache_start_frame
+    if st.channels == 1u16 {
+        let s = st.frame_cache[local]
+        (s, s)
+    } else {
+        (st.frame_cache[local * 2u64], st.frame_cache[local * 2u64 + 1u64])
+    }
+}
+
+priv fn qoa_sample_stereo(mut st: QoaStream, pos: f64, looping: bool) -> (f32, f32) {
+    if st.total_frames == 0u64 || pos < 0.0 { return (0.0f32, 0.0f32) }
+    let i0 = pos.floor().to_u64()
+    if i0 >= st.total_frames { return (0.0f32, 0.0f32) }
+    let frac = (pos - i0.to_f64()).to_f32()
+
+    let l0 = 0.0f32
+    let r0 = 0.0f32
+    if st.has_prev_tail && st.prev_tail_frame == i0 {
+        l0 = st.prev_tail_l
+        r0 = st.prev_tail_r
+    } else {
+        qoa_load_frame_for(mut st, i0)
+        if !st.cache_valid || i0 < st.cache_start_frame || i0 >= st.cache_start_frame + st.cache_frames {
+            return (0.0f32, 0.0f32)
+        }
+        let (a0, b0) = qoa_cached_stereo(st, i0)
+        l0 = a0
+        r0 = b0
+    }
+
+    if frac <= 1e-7f32 {
+        return (l0, r0)
+    }
+
+    let i1 = if i0 + 1u64 < st.total_frames {
+        i0 + 1u64
+    } else if looping {
+        0u64
+    } else {
+        i0
+    }
+    if i1 == i0 {
+        return (l0, r0)
+    }
+
+    let in_cache = st.cache_valid
+        && i1 >= st.cache_start_frame
+        && i1 < st.cache_start_frame + st.cache_frames
+    if !in_cache {
+        st.has_prev_tail = true
+        st.prev_tail_frame = i0
+        st.prev_tail_l = l0
+        st.prev_tail_r = r0
+        qoa_load_frame_for(mut st, i1)
+    }
+    if !st.cache_valid || i1 < st.cache_start_frame || i1 >= st.cache_start_frame + st.cache_frames {
+        return (l0, r0)
+    }
+    let (l1, r1) = qoa_cached_stereo(st, i1)
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+/// Decodes up to `frames` stereo frames resampled to `SAMPLE_RATE` (48 kHz) into `out[0..frames*2]`.
+/// Loops seamlessly when `looping == true`. Returns the number of frames written.
+pub fn QoaStream.read_stereo(
+    mut st: QoaStream,
+    mut out: [f32],
+    frames: u64,
+    looping: bool,
+) -> u64 {
+    let max_f = out.len() / 2u64
+    let n = if frames < max_f { frames } else { max_f }
+    if n == 0u64 || st.total_frames == 0u64 { return 0u64 }
+
+    let tf = st.total_frames.to_f64()
+    let step = st.sample_rate.to_f64() / SAMPLE_RATE.to_f64()
+    let written: u64 = 0u64
+
+    while written < n {
+        if !looping && st.eof { break }
+        if st.pos >= tf {
+            if looping {
+                st.pos = st.pos - tf * (st.pos / tf).floor()
+                st.eof = false
+            } else {
+                st.eof = true
+                break
+            }
+        }
+
+        let (l, r) = qoa_sample_stereo(mut st, st.pos, looping)
+        out[written * 2u64] = l
+        out[written * 2u64 + 1u64] = r
+        written += 1u64
+
+        let next_pos = st.pos + step
+        if next_pos >= tf {
+            if looping {
+                st.pos = next_pos - tf * (next_pos / tf).floor()
+            } else {
+                st.pos = tf
+                st.eof = true
+            }
+        } else {
+            st.pos = next_pos
+        }
+    }
+
+    written
+}
+
+/// Resets playback position to the start of the stream.
+pub fn QoaStream.reset(mut st: QoaStream) {
+    st.pos = 0.0
+    st.eof = false
+    st.frame_cache.clear()
+    st.cur_frame_byte_off = 8u64
+    st.next_frame_byte_off = 8u64
+    st.cache_start_frame = 0u64
+    st.cache_frames = 0u64
+    st.cache_valid = false
+    st.has_prev_tail = false
+    st.prev_tail_frame = 0u64
+    st.prev_tail_l = 0.0f32
+    st.prev_tail_r = 0.0f32
+}
+
+pub fn QoaStream.compressed_bytes(st: QoaStream) -> u64 {
+    st.bytes.len()
+}
+
+pub fn QoaStream.cache_bytes(st: QoaStream) -> u64 {
+    let n = if st.frame_cache.len() > st.cache_cap_samples {
+        st.frame_cache.len()
+    } else {
+        st.cache_cap_samples
+    }
+    n * 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 3D Spatial Audio Attenuation & Stereo Pan
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct SpatialResult {
+    pub gain: f32 = 0.0f32
+    pub pan: f32 = 0.0f32
+}
+
+/// Computes smooth inverse-distance attenuation (`1.0` inside `ref_dist`, smoothly
+/// decaying to `0.0` at `max_dist`) and azimuth stereo pan `[-1..1]` along normalized `listener_right`.
+pub fn spatial_gain_pan(
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+    ref_dist: f32,
+    max_dist: f32,
+) -> SpatialResult {
+    let dx = source_pos[0u64] - listener_pos[0u64]
+    let dy = source_pos[1u64] - listener_pos[1u64]
+    let dz = source_pos[2u64] - listener_pos[2u64]
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    let dist = if dist_sq > 0.0f32 { dist_sq.sqrt() } else { 0.0f32 }
+
+    let ref_d = if ref_dist > 1e-4f32 { ref_dist } else { 1e-4f32 }
+    let max_d = if max_dist > ref_d { max_dist } else { ref_d }
+
+    let gain = if dist <= ref_d {
+        1.0f32
+    } else if dist >= max_d {
+        0.0f32
+    } else {
+        let inv = ref_d / dist
+        let fade = (max_d - dist) / (max_d - ref_d)
+        let g = inv * fade
+        if g < 0.0f32 { 0.0f32 } else if g > 1.0f32 { 1.0f32 } else { g }
+    }
+
+    let rx = listener_right[0u64]
+    let ry = listener_right[1u64]
+    let rz = listener_right[2u64]
+    let r_len_sq = rx * rx + ry * ry + rz * rz
+
+    let pan = if dist <= 1e-6f32 || r_len_sq <= 1e-12f32 {
+        0.0f32
+    } else {
+        let r_len = r_len_sq.sqrt()
+        let raw = (dx * rx + dy * ry + dz * rz) / (dist * r_len)
+        if raw < -1.0f32 { -1.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+    }
+
+    SpatialResult { gain, pan }
+}

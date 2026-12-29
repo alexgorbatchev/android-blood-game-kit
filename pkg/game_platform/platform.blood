@@ -94,6 +94,7 @@ extern service PlatformHost {
     fn set_back_intercept(enabled: bool) = "game_host_set_back_intercept"
     fn poll_back_pressed() -> bool = "game_host_poll_back_pressed"
     fn has_audio_focus() -> bool = "game_host_has_audio_focus"
+    fn audio_focus_level() -> f32 = "game_host_audio_focus_level"
     fn poll_touches(mut out: [TouchPoint]) -> u32 = "game_host_poll_touches"
     fn poll_lifecycle() -> u32 = "game_host_poll_lifecycle"
     fn crash_log_size() -> i64 = "game_host_crash_log_size"
@@ -206,6 +207,17 @@ pub fn poll_back_pressed() -> bool needs { PlatformHost } {
 
 pub fn has_audio_focus() -> bool needs { PlatformHost } {
     PlatformHost.has_audio_focus()
+}
+
+pub fn audio_focus_level() -> f32 needs { PlatformHost } {
+    let level = PlatformHost.audio_focus_level()
+    if !level.is_finite() || level < 0.0f32 {
+        0.0f32
+    } else if level > 1.0f32 {
+        1.0f32
+    } else {
+        level
+    }
 }
 
 priv fn clamp_touch_count(raw: u32, cap: u64) -> u64 {

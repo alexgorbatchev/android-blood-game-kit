@@ -1,0 +1,552 @@
+namespace game_hud
+
+// ---------------------------------------------------------------------------
+// 1. Toast Notifications
+// ---------------------------------------------------------------------------
+
+pub struct Toast {
+    pub text: str
+    pub accent_rgb: u32 = 0x4fd1a5u32
+    pub age: f32 = 0.0f32
+    pub duration: f32 = 2.4f32
+}
+
+pub struct ToastQueue {
+    pub items: Vec<Toast>
+    pub max_visible: u64 = 3u64
+}
+
+pub fn ToastQueue.new() -> ToastQueue {
+    ToastQueue { items: Vec.new<Toast>(), max_visible: 3u64 }
+}
+
+pub fn ToastQueue.push(mut q: ToastQueue, text: str, accent_rgb: u32, duration: f32) {
+    if q.max_visible == 0u64 {
+        q.items.clear()
+        return
+    }
+    let dur = if duration.is_finite() && duration > 0.0f32 { duration } else { 2.4f32 }
+    q.items.push(Toast {
+        text: text.clone(),
+        accent_rgb,
+        age: 0.0f32,
+        duration: dur,
+    })
+    if q.items.len() > q.max_visible {
+        q.items.drop_front(q.items.len() - q.max_visible)
+    }
+}
+
+pub fn ToastQueue.step(mut q: ToastQueue, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0f32 {
+        return
+    }
+    let kept = Vec.with_capacity<Toast>(q.items.len())
+    for i in 0u64..q.items.len() {
+        let item = q.items[i]
+        let dur = item.duration
+        if !dur.is_finite() || dur <= 0.0f32 {
+            continue
+        }
+        let next_age = item.age + dt
+        if next_age < dur {
+            kept.push(Toast {
+                text: item.text.clone(),
+                accent_rgb: item.accent_rgb,
+                age: next_age,
+                duration: dur,
+            })
+        }
+    }
+    q.items = kept
+}
+
+pub fn ToastQueue.active_count(q: ToastQueue) -> u64 {
+    if q.max_visible == 0u64 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for i in 0u64..q.items.len() {
+        let item = q.items[i]
+        if item.duration.is_finite() && item.duration > 0.0f32 && item.age < item.duration {
+            count = count + 1u64
+        }
+    }
+    if count > q.max_visible { q.max_visible } else { count }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !x.is_finite() {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Draws stacked fading/sliding notification pills centered horizontally in a
+/// non-blocking overlay layer using `paint_rect` and Maple Mono `paint_text`.
+pub fn toast_overlay<Msg>(mut v: ui.View<Msg>, q: ToastQueue, top_y: f32) {
+    if q.items.len() == 0u64 || q.max_visible == 0u64 {
+        return
+    }
+
+    let vw = v.width()
+    let base_y = if top_y.is_finite() { top_y } else { 16.0f32 }
+
+    let layer_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let font = ui.Font {
+        size_pt: 11.5f32,
+        face: FACE_BOLD,
+        explicit_face: true,
+        align: .Center,
+    }
+
+    v.col("toast_overlay", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        let shown: u64 = 0u64
+        let pill_h = 28.0f32
+        let gap_y = 6.0f32
+        let pad_x = 14.0f32
+        let pad_y = 6.0f32
+
+        for i in 0u64..q.items.len() {
+            if shown >= q.max_visible {
+                break
+            }
+            let item = q.items[i]
+            if item.text.len() == 0u64 {
+                continue
+            }
+            if !item.duration.is_finite() || item.duration <= 0.0f32 || !item.age.is_finite() {
+                continue
+            }
+            if item.age >= item.duration {
+                continue
+            }
+
+            let age = if item.age < 0.0f32 { 0.0f32 } else { item.age }
+            let in_dur = if item.duration * 0.25f32 < 0.18f32 { item.duration * 0.25f32 } else { 0.18f32 }
+            let out_dur = if item.duration * 0.35f32 < 0.35f32 { item.duration * 0.35f32 } else { 0.35f32 }
+
+            // At age == 0.0 treat initial frame as visible at subtle entry alpha so freshly pushed toasts paint
+            let in_t = if in_dur > 0.0f32 {
+                if age == 0.0f32 { 0.35f32 } else { clamp_f32(age / in_dur, 0.35f32, 1.0f32) }
+            } else {
+                1.0f32
+            }
+            let rem = item.duration - age
+            let out_t = if out_dur > 0.0f32 { clamp_f32(rem / out_dur, 0.0f32, 1.0f32) } else { 1.0f32 }
+            let alpha = if in_t < out_t { in_t } else { out_t }
+            if alpha <= 0.01f32 {
+                continue
+            }
+
+            let slide_in = (1.0f32 - in_t) * -8.0f32
+            let slide_out = (1.0f32 - out_t) * -6.0f32
+            let slide_y = slide_in + slide_out
+
+            let measured = v.measure_text(item.text, font)
+            let est_w = item.text.len().to_f32() * 7.0f32
+            let raw_text_w = if measured > 1.0f32 { measured } else { est_w }
+            let max_pill_w = if vw > 48.0f32 { vw - 24.0f32 } else { raw_text_w + pad_x * 2.0f32 }
+            let desired_w = raw_text_w + pad_x * 2.0f32
+            let pill_w = if desired_w > max_pill_w { max_pill_w } else { desired_w }
+            let text_w = if pill_w > pad_x * 2.0f32 { pill_w - pad_x * 2.0f32 } else { pill_w }
+
+            let pill_x = (vw - pill_w) * 0.5f32
+            let pill_y = base_y + shown.to_f32() * (pill_h + gap_y) + slide_y
+
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: pill_x, y: pill_y, w: pill_w, h: pill_h },
+                fill: ui.Color.from_rgb(0x0e131eu32, 0.92f32 * alpha),
+                radius: pill_h * 0.5f32,
+                border_w: 1.0f32,
+                border_color: ui.Color.from_rgb(item.accent_rgb, 0.78f32 * alpha),
+            })
+            let _ = v.paint_text(item.text, ui.PaintText {
+                at: ui.Rect { x: pill_x + pad_x, y: pill_y + pad_y, w: text_w, h: pill_h - pad_y * 2.0f32 },
+                color: ui.Color.from_rgb(0xf2f5fau32, alpha),
+                font,
+            })
+
+            shown = shown + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Scrollable List
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ScrollListState {
+    pub offset: f32 = 0.0f32
+    pub row_h: f32 = 34.0f32
+    pub viewport_h: f32 = 136.0f32
+    pub selected: i64 = 0i64
+    pub dragging: bool = false
+    pub last_y: f32 = 0.0f32
+}
+
+pub fn ScrollListState.new(row_h: f32, viewport_h: f32) -> ScrollListState {
+    let rh = if row_h.is_finite() && row_h > 0.0f32 { row_h } else { 34.0f32 }
+    let vh = if viewport_h.is_finite() && viewport_h >= 0.0f32 { viewport_h } else { 0.0f32 }
+    ScrollListState { row_h: rh, viewport_h: vh }
+}
+
+pub fn ScrollListState.max_offset(s: ScrollListState, item_count: u64) -> f32 {
+    if item_count == 0u64 || !s.row_h.is_finite() || s.row_h <= 0.0f32 {
+        return 0.0f32
+    }
+    let vh = if s.viewport_h.is_finite() && s.viewport_h > 0.0f32 { s.viewport_h } else { 0.0f32 }
+    let content_h = item_count.to_f32() * s.row_h
+    if content_h > vh { content_h - vh } else { 0.0f32 }
+}
+
+pub fn ScrollListState.scroll_by(mut s: ScrollListState, delta: f32, item_count: u64) {
+    let max_off = s.max_offset(item_count)
+    let cur = if s.offset.is_finite() { s.offset } else { 0.0f32 }
+    let d = if delta.is_finite() { delta } else { 0.0f32 }
+    s.offset = clamp_f32(cur + d, 0.0f32, max_off)
+}
+
+pub fn ScrollListState.visible_range(s: ScrollListState, item_count: u64) -> (u64, u64) {
+    if item_count == 0u64 || !s.row_h.is_finite() || s.row_h <= 0.0f32 || !s.viewport_h.is_finite() || s.viewport_h <= 0.0f32 {
+        return (0u64, 0u64)
+    }
+    let max_off = s.max_offset(item_count)
+    let off = clamp_f32(s.offset, 0.0f32, max_off)
+
+    let first_f = (off / s.row_h).floor()
+    let first = if first_f <= 0.0f32 {
+        0u64
+    } else if first_f >= item_count.to_f32() {
+        item_count
+    } else {
+        first_f.to_u64()
+    }
+
+    let end_rows = (off + s.viewport_h) / s.row_h
+    let adj = if end_rows > 1.0e-4f32 { end_rows - 1.0e-4f32 } else { end_rows }
+    let last_f = adj.ceil()
+    let last_raw = if last_f <= 0.0f32 {
+        0u64
+    } else if last_f >= item_count.to_f32() {
+        item_count
+    } else {
+        last_f.to_u64()
+    }
+    let last = if last_raw < first { first } else { last_raw }
+    (first, last)
+}
+
+/// Renders the visible slice inside a dark recessed bordered list box with
+/// scrollbar thumb indicator, tap-to-select rows, and drag/wheel scrolling.
+pub fn scroll_list<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    key: str,
+    state: ScrollListState,
+    items: [str],
+    on_select: |u64| -> Msg,
+    on_scroll: |f32| -> Msg,
+) {
+    let row_h = if state.row_h.is_finite() && state.row_h > 0.0f32 { state.row_h } else { 34.0f32 }
+    let vh = if state.viewport_h.is_finite() && state.viewport_h > 0.0f32 { state.viewport_h } else { 136.0f32 }
+    let pad_v = 4.0f32
+
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0c1018u32, 0.96f32)),
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12f32)),
+        border_w: 1.0f32,
+        radius: 5.0f32,
+        pad: ui.Insets { left: 4.0f32, top: pad_v, right: 4.0f32, bottom: pad_v, specified: true },
+        clip_children: true,
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x273041u32, 1.0f32)),
+        border: .Some(ui.Color.from_rgb(0x4fd1a5u32, 0.65f32)),
+        border_w: 1.0f32,
+        radius: 3.0f32,
+        pad: ui.Insets { left: 8.0f32, top: 0.0f32, right: 8.0f32, bottom: 0.0f32, specified: true },
+    })
+    let row_idle_st = v.style(ui.Style {
+        radius: 3.0f32,
+        pad: ui.Insets { left: 8.0f32, top: 0.0f32, right: 8.0f32, bottom: 0.0f32, specified: true },
+    })
+    let txt_sel_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf8fafcu32, 1.0f32)),
+        font: ui.Font { size_pt: 12.0f32, face: FACE_BOLD, explicit_face: true, tabular_digits: true },
+    })
+
+    let range = state.visible_range(items.len())
+    let first = range.0
+    let last = range.1
+    let max_off = state.max_offset(items.len())
+    let track_h = if vh > pad_v * 2.0f32 { vh - pad_v * 2.0f32 } else { vh }
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: vh }, gap: 4.0f32, style: box_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Move => if ev.dy != 0.0f32 { .Some(on_scroll(-ev.dy)) } else { .None }
+                _ => .None
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => if dy != 0.0f32 { ui.Reply.Send(on_scroll(dy)) } else { ui.Reply.Pass }
+                _ => ui.Reply.Pass
+            }
+        }
+
+        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0f32 }) { mut v =>
+            if items.len() == 0u64 {
+                v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("t", "No items", st.sub)
+                }
+            } else {
+                for i in first..last {
+                    let is_sel = state.selected >= 0i64 && state.selected.to_u64() == i
+                    let r_st = if is_sel { row_sel_st } else { row_idle_st }
+                    let t_st = if is_sel { txt_sel_st } else { st.label }
+                    v.row("item_${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, style: r_st }) { mut v =>
+                        v.on_click(on_select(i))
+                        v.text("t", items[i], t_st)
+                    }
+                }
+            }
+        }
+
+        v.col("scrollbar", ui.Box { w: .Fixed { pt: 6.0f32 }, h: .Fill }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 1.0f32, y: 0.0f32, w: 4.0f32, h: track_h },
+                fill: ui.Color.from_rgb(0xffffffu32, 0.06f32),
+                radius: 2.0f32,
+            })
+            if items.len() > 0u64 && max_off > 0.0f32 && track_h > 4.0f32 {
+                let content_h = items.len().to_f32() * row_h
+                let raw_thumb = (vh / content_h) * track_h
+                let min_thumb = if track_h < 16.0f32 { track_h } else { 16.0f32 }
+                let thumb_h = clamp_f32(raw_thumb, min_thumb, track_h)
+                let frac = clamp_f32(state.offset / max_off, 0.0f32, 1.0f32)
+                let thumb_y = frac * (track_h - thumb_h)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 1.0f32, y: thumb_y, w: 4.0f32, h: thumb_h },
+                    fill: ui.Color.from_rgb(0x94a3b8u32, 0.72f32),
+                    radius: 2.0f32,
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Text Input
+// ---------------------------------------------------------------------------
+
+pub struct TextInputState {
+    pub value: str = ""
+    pub placeholder: str = ""
+    pub max_len: u64 = 32u64
+    pub focused: bool = false
+}
+
+priv fn utf8_prefix_bytes_for_chars(s: str, max_chars: u64) -> u64 {
+    if max_chars == 0u64 || s.len() == 0u64 {
+        return 0u64
+    }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < s.len() && count < max_chars {
+        let dec = std.text.decode_char_bounded(s, at, s.len())
+        if dec.len == 0u64 {
+            break
+        }
+        at = at + dec.len
+        count = count + 1u64
+    }
+    at
+}
+
+pub fn TextInputState.new(initial: str, placeholder: str, max_len: u64) -> TextInputState {
+    let cur_chars = std.text.char_count(initial)
+    let clamped = if cur_chars <= max_len {
+        initial.clone()
+    } else {
+        let cut = utf8_prefix_bytes_for_chars(initial, max_len)
+        let b = std.text.Builder.with_capacity(cut)
+        if cut > 0u64 && std.text.is_char_boundary(initial, cut) {
+            b.push_str_range(initial, 0u64, cut)
+        }
+        b.finish()
+    }
+    TextInputState {
+        value: clamped,
+        placeholder: placeholder.clone(),
+        max_len,
+        focused: false,
+    }
+}
+
+pub fn TextInputState.push_char(mut t: TextInputState, ch: str) {
+    if ch.len() == 0u64 || t.max_len == 0u64 {
+        return
+    }
+    let cur_chars = std.text.char_count(t.value)
+    if cur_chars >= t.max_len {
+        return
+    }
+    let allow = t.max_len - cur_chars
+    let ch_chars = std.text.char_count(ch)
+    let b = std.text.Builder.from_str(t.value)
+    if ch_chars <= allow {
+        b.push_str(ch)
+    } else {
+        let cut = utf8_prefix_bytes_for_chars(ch, allow)
+        if cut > 0u64 && std.text.is_char_boundary(ch, cut) {
+            b.push_str_range(ch, 0u64, cut)
+        }
+    }
+    t.value = b.finish()
+}
+
+pub fn TextInputState.backspace(mut t: TextInputState) {
+    let n = t.value.len()
+    if n == 0u64 {
+        return
+    }
+    let prev = std.text.char_start_before(t.value, n)
+    if prev == 0u64 {
+        t.value = ""
+        return
+    }
+    let b = std.text.Builder.with_capacity(prev)
+    if std.text.is_char_boundary(t.value, prev) {
+        b.push_str_range(t.value, 0u64, prev)
+    }
+    t.value = b.finish()
+}
+
+pub fn TextInputState.clear(mut t: TextInputState) {
+    t.value = ""
+}
+
+/// Renders a styled dark input field with an active accent border and visible/blinking
+/// cursor indicator when focused, or muted placeholder text when empty.
+pub fn text_field<Msg>(
+    mut v: ui.View<Msg>,
+    st: Styles,
+    key: str,
+    state: TextInputState,
+    move on_tap: Msg,
+) {
+    let box_st = if state.focused {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x0c1018u32, 0.98f32)),
+            border: .Some(ui.Color.from_rgb(0x4fd1a5u32, 0.92f32)),
+            border_w: 1.5f32,
+            radius: 4.0f32,
+            pad: ui.Insets { left: 10.0f32, top: 6.0f32, right: 10.0f32, bottom: 6.0f32, specified: true },
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x0c1018u32, 0.94f32)),
+            border: .Some(ui.Color.from_rgb(0xffffffu32, 0.14f32)),
+            border_w: 1.0f32,
+            radius: 4.0f32,
+            pad: ui.Insets { left: 10.0f32, top: 6.0f32, right: 10.0f32, bottom: 6.0f32, specified: true },
+        })
+    }
+    let val_focus_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xf2f5fau32, 1.0f32)),
+        font: ui.Font { size_pt: 12.0f32, face: FACE_REGULAR, explicit_face: true },
+    })
+    let placeholder_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x64748bu32, 1.0f32)),
+        font: ui.Font { size_pt: 12.0f32, face: FACE_REGULAR, explicit_face: true },
+    })
+
+    let blink_on = v.now_ns == 0u64 || ((v.now_ns / 500_000_000u64) % 2u64) == 0u64
+    let show_caret = state.focused && blink_on
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 34.0f32, gap: 2.0f32, align: .Center, style: box_st }) { mut v =>
+        v.on_click(move on_tap)
+        if state.value.len() > 0u64 {
+            let txt_st = if state.focused { val_focus_st } else { st.label }
+            v.text("val", state.value, txt_st)
+            if show_caret {
+                v.col("caret", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 15.0f32 } }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: 0.0f32, y: 0.0f32, w: 2.0f32, h: 15.0f32 },
+                        fill: ui.Color.from_rgb(0x4fd1a5u32, 0.95f32),
+                        radius: 1.0f32,
+                    })
+                }
+            }
+        } else {
+            if show_caret {
+                v.col("caret", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 15.0f32 } }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: 0.0f32, y: 0.0f32, w: 2.0f32, h: 15.0f32 },
+                        fill: ui.Color.from_rgb(0x4fd1a5u32, 0.95f32),
+                        radius: 1.0f32,
+                    })
+                }
+            }
+            if state.placeholder.len() > 0u64 {
+                v.text("placeholder", state.placeholder, placeholder_st)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Localization (StringTable)
+// ---------------------------------------------------------------------------
+
+pub struct LocaleEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct StringTable {
+    pub locale: str
+    pub entries: Vec<LocaleEntry>
+}
+
+pub fn StringTable.new(locale: str) -> StringTable {
+    StringTable {
+        locale: locale.clone(),
+        entries: Vec.new<LocaleEntry>(),
+    }
+}
+
+pub fn StringTable.set(mut t: StringTable, key: str, val: str) {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].key == key {
+            t.entries.set(i, LocaleEntry { key: key.clone(), value: val.clone() }) ?? ()
+            return
+        }
+    }
+    t.entries.push(LocaleEntry { key: key.clone(), value: val.clone() })
+}
+
+pub fn StringTable.get(t: StringTable, key: str) -> str {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].key == key {
+            return t.entries[i].value.clone()
+        }
+    }
+    key.clone()
+}
+
+pub fn StringTable.format_1(t: StringTable, key: str, arg: str) -> str {
+    let tmpl = t.get(key)
+    std.text.replace(tmpl, "{0}", arg)
+}

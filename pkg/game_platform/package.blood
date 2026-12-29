@@ -21,6 +21,7 @@ Package {
             "game_host_set_back_intercept",
             "game_host_poll_back_pressed",
             "game_host_has_audio_focus",
+            "game_host_audio_focus_level",
             "game_host_poll_touches",
             "game_host_poll_lifecycle",
             "game_host_crash_log_size",

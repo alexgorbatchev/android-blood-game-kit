@@ -55,6 +55,19 @@ pub struct PointLight {
 
 @repr(C)
 @derive(Copy)
+pub struct Scene3DAtmosphere {
+    pub sun_dir_intensity: [f32; 4] = [0.46f32, 0.82f32, 0.34f32, 2.8f32]
+    pub sun_color_size: [f32; 4] = [1.0f32, 0.96f32, 0.88f32, 0.9985f32]
+    pub moon_dir_intensity: [f32; 4] = [-0.46f32, -0.82f32, -0.34f32, 0.0f32]
+    pub moon_color_stars: [f32; 4] = [0.68f32, 0.78f32, 1.0f32, 0.0f32]
+    pub sky_zenith_fog: [f32; 4] = [0.06f32, 0.16f32, 0.42f32, 0.008f32]
+    pub sky_horizon_exp: [f32; 4] = [0.42f32, 0.58f32, 0.78f32, 1.05f32]
+    pub ground_ambient_bloom: [f32; 4] = [0.06f32, 0.07f32, 0.08f32, 0.35f32]
+    pub sky_params: [f32; 4] = [0.0f32, 0.45f32, 0.0f32, 1.0f32]
+}
+
+@repr(C)
+@derive(Copy)
 pub struct HostInput {
     pub left_x: f32 = 0.0f32
     pub left_y: f32 = 0.0f32
@@ -96,6 +109,7 @@ pub const BTN_START: u32 = 64u32
 extern service Scene3D {
     fn set(cam: Scene3DCamera, insts: [Scene3DInstance]) = "game_render_set"
     fn set_lights(lights: [PointLight]) = "game_render_set_lights"
+    fn set_atmosphere(atmo: Scene3DAtmosphere) = "game_render_set_atmosphere"
     fn clear() = "game_render_clear"
     fn upload_mesh(slot: u32, verts: [Scene3DVertex], indices: [u16]) -> u32 = "game_render_upload_mesh"
     fn free_mesh(slot: u32) = "game_render_free_mesh"
@@ -149,6 +163,98 @@ pub fn PointLight.new(
         pos_radius: [x, y, z, radius],
         color_intensity: [r, g, b, intensity],
     }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if len2 < 1e-8f32 {
+        return fallback
+    }
+    let inv = 1.0f32 / len2.sqrt()
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+pub fn Scene3DAtmosphere.studio_default() -> Scene3DAtmosphere {
+    Scene3DAtmosphere {}
+}
+
+pub fn Scene3DAtmosphere.outdoor(
+    sun_dir: [f32; 3],
+    sun_intensity: f32,
+    sun_color: [f32; 3],
+    moon_dir: [f32; 3],
+    moon_intensity: f32,
+    moon_color: [f32; 3],
+    star_visibility: f32,
+    sky_zenith: [f32; 3],
+    sky_horizon: [f32; 3],
+    ground_bounce: [f32; 3],
+    fog_density: f32,
+    exposure: f32,
+    bloom: f32,
+    cloud_coverage: f32,
+    cloud_time: f32,
+    ambient_scale: f32,
+) -> Scene3DAtmosphere {
+    let sd = normalize3_or(sun_dir, [0.46f32, 0.82f32, 0.34f32])
+    let md = normalize3_or(moon_dir, [-sd[0], -sd[1], -sd[2]])
+    Scene3DAtmosphere {
+        sun_dir_intensity: [sd[0], sd[1], sd[2], clamp_f32(sun_intensity, 0.0f32, 20.0f32)],
+        sun_color_size: [
+            clamp_f32(sun_color[0], 0.0f32, 4.0f32),
+            clamp_f32(sun_color[1], 0.0f32, 4.0f32),
+            clamp_f32(sun_color[2], 0.0f32, 4.0f32),
+            0.9985f32,
+        ],
+        moon_dir_intensity: [md[0], md[1], md[2], clamp_f32(moon_intensity, 0.0f32, 10.0f32)],
+        moon_color_stars: [
+            clamp_f32(moon_color[0], 0.0f32, 4.0f32),
+            clamp_f32(moon_color[1], 0.0f32, 4.0f32),
+            clamp_f32(moon_color[2], 0.0f32, 4.0f32),
+            clamp_f32(star_visibility, 0.0f32, 1.0f32),
+        ],
+        sky_zenith_fog: [
+            clamp_f32(sky_zenith[0], 0.0f32, 4.0f32),
+            clamp_f32(sky_zenith[1], 0.0f32, 4.0f32),
+            clamp_f32(sky_zenith[2], 0.0f32, 4.0f32),
+            clamp_f32(fog_density, 0.0f32, 1.0f32),
+        ],
+        sky_horizon_exp: [
+            clamp_f32(sky_horizon[0], 0.0f32, 4.0f32),
+            clamp_f32(sky_horizon[1], 0.0f32, 4.0f32),
+            clamp_f32(sky_horizon[2], 0.0f32, 4.0f32),
+            clamp_f32(exposure, 0.1f32, 8.0f32),
+        ],
+        ground_ambient_bloom: [
+            clamp_f32(ground_bounce[0], 0.0f32, 4.0f32),
+            clamp_f32(ground_bounce[1], 0.0f32, 4.0f32),
+            clamp_f32(ground_bounce[2], 0.0f32, 4.0f32),
+            clamp_f32(bloom, 0.0f32, 4.0f32),
+        ],
+        sky_params: [
+            1.0f32,
+            clamp_f32(cloud_coverage, 0.0f32, 1.0f32),
+            cloud_time,
+            clamp_f32(ambient_scale, 0.0f32, 4.0f32),
+        ],
+    }
+}
+
+pub fn Scene3DAtmosphere.with_clouds(a: Scene3DAtmosphere, coverage: f32, time: f32) -> Scene3DAtmosphere {
+    let out = a
+    out.sky_params[1] = clamp_f32(coverage, 0.0f32, 1.0f32)
+    out.sky_params[2] = time
+    out
+}
+
+pub fn Scene3DAtmosphere.with_sky_enabled(a: Scene3DAtmosphere, enabled: bool) -> Scene3DAtmosphere {
+    let out = a
+    out.sky_params[0] = if enabled { 1.0f32 } else { 0.0f32 }
+    out
 }
 
 pub fn build_camera(orbit: game_core.Orbit, zoom: f32, vp_w: f32, vp_h: f32, shadows: bool) -> Scene3DCamera {

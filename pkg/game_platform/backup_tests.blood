@@ -1,0 +1,347 @@
+namespace game_platform
+
+priv fn make_sample_bundle() -> BackupBundle {
+    let bundle = BackupBundle.new("com.blood.gamekit.sample")
+
+    let profile = SaveStore.new()
+    profile.set_str("player", "Alex")
+    profile.set_i64("high_score", 123_456i64)
+    profile.set_u32("rank", 7u32)
+    profile.set_f32("sensitivity", 1.25f32)
+    profile.set_bool("haptics", true)
+    profile.set_str("escaped=key\\1", "line1\nline2=val\\end\r")
+    bundle.add_slot("profile", move profile)
+
+    let progress = SaveStore.new()
+    progress.set_u32("world", 4u32)
+    progress.set_u32("stage", 9u32)
+    progress.set_str("label", "Fold 折りたたみ 🎮")
+    bundle.add_slot("progress", move progress)
+
+    let empty = SaveStore.new()
+    bundle.add_slot("empty_slot", move empty)
+
+    bundle
+}
+
+priv fn patch_header_crc_for_test(mut bytes: Vec<u8>) {
+    let buf: Vec<u8> = Vec.with_capacity(bytes.len() - 4u64)
+    for i in 0u64..12u64 {
+        buf.push(bytes[i])
+    }
+    for i in 16u64..bytes.len() {
+        buf.push(bytes[i])
+    }
+    let crc = crc32_ieee(buf.view_of())
+    bytes[12] = (crc & 0xFFu32).to_u8()
+    bytes[13] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    bytes[14] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    bytes[15] = ((crc >> 24u32) & 0xFFu32).to_u8()
+}
+
+test "crc32_ieee matches standard IEEE 802.3 test vectors" {
+    let vec_123456789 = std.bytes.of_str("123456789")
+    assert crc32_ieee(vec_123456789.view_of()) == 0xCBF43926u32
+
+    let empty: Vec<u8> = []
+    assert crc32_ieee(empty.view_of()) == 0x00000000u32
+
+    let a_bytes = std.bytes.of_str("a")
+    assert crc32_ieee(a_bytes.view_of()) == 0xE8B7BE43u32
+
+    let abc_bytes = std.bytes.of_str("abc")
+    assert crc32_ieee(abc_bytes.view_of()) == 0x352441C2u32
+
+    // Flipping a single bit changes the CRC
+    let tweaked = std.bytes.of_str("123456789")
+    tweaked[4] = tweaked[4] ^ 0x01u8
+    assert crc32_ieee(tweaked.view_of()) != 0xCBF43926u32
+}
+
+test "BackupBundle multi-slot export_bytes and import_bytes round-trip" {
+    let orig = make_sample_bundle()
+    assert orig.version == 1u32
+    assert orig.app_id == "com.blood.gamekit.sample"
+    assert orig.slot_count() == 3u64
+
+    let raw = orig.export_bytes()
+    assert raw.len() >= 16u64
+    // Verify BGKB magic and LE version 1
+    assert raw[0] == 'B' && raw[1] == 'G' && raw[2] == 'K' && raw[3] == 'B'
+    assert raw[4] == 1u8 && raw[5] == 0u8 && raw[6] == 0u8 && raw[7] == 0u8
+
+    let .Some(restored) = BackupBundle.import_bytes(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert restored.version == 1u32
+    assert restored.app_id == "com.blood.gamekit.sample"
+    assert restored.slot_count() == 3u64
+    assert restored.get_slot("missing") is .None
+
+    let .Some(p) = restored.get_slot("profile") else {
+        assert false
+        return
+    }
+    assert p.get_str("player") is .Some("Alex")
+    assert p.get_i64("high_score") is .Some(123_456i64)
+    assert p.get_u32("rank") is .Some(7u32)
+    assert p.get_bool("haptics") is .Some(true)
+    assert p.get_str("escaped=key\\1") is .Some("line1\nline2=val\\end\r")
+    if p.get_f32("sensitivity") is .Some(sens) {
+        assert (sens - 1.25f32).abs() < 0.001f32
+    } else {
+        assert false
+    }
+
+    // Mutating returned SaveStore clone does not mutate bundle contents
+    p.set_str("player", "Changed")
+    let .Some(p_again) = restored.get_slot("profile") else {
+        assert false
+        return
+    }
+    assert p_again.get_str("player") is .Some("Alex")
+
+    let .Some(prog) = restored.get_slot("progress") else {
+        assert false
+        return
+    }
+    assert prog.get_u32("world") is .Some(4u32)
+    assert prog.get_u32("stage") is .Some(9u32)
+    assert prog.get_str("label") is .Some("Fold 折りたたみ 🎮")
+
+    let .Some(emp) = restored.get_slot("empty_slot") else {
+        assert false
+        return
+    }
+    assert emp.entries.len() == 0u64
+}
+
+test "BackupBundle export_hex and import_hex round-trip and reject invalid hex" {
+    let orig = make_sample_bundle()
+    let raw = orig.export_bytes()
+    let hex = orig.export_hex()
+    assert hex.len() == raw.len() * 2u64
+
+    // Lowercase hex round-trip
+    let .Some(restored) = BackupBundle.import_hex(hex) else {
+        assert false
+        return
+    }
+    assert restored.app_id == "com.blood.gamekit.sample"
+    assert restored.slot_count() == 3u64
+    let .Some(p) = restored.get_slot("profile") else {
+        assert false
+        return
+    }
+    assert p.get_i64("high_score") is .Some(123_456i64)
+
+    // Uppercase hex also decodes cleanly
+    let upper_buf: Vec<u8> = Vec.with_capacity(hex.len())
+    for i in 0u64..hex.len() {
+        let ch = std.text.byte(hex, i)
+        if ch >= 'a' && ch <= 'f' {
+            upper_buf.push(ch - 'a' + 'A')
+        } else {
+            upper_buf.push(ch)
+        }
+    }
+    let upper_hex = std.text.from_utf8(upper_buf) ?? ""
+    let .Some(restored_upper) = BackupBundle.import_hex(upper_hex) else {
+        assert false
+        return
+    }
+    assert restored_upper.slot_count() == 3u64
+
+    // Empty, odd-length, non-hex char, tampered hex, and trailing hex bytes are rejected
+    assert BackupBundle.import_hex("") is .None
+
+    let odd_buf: Vec<u8> = Vec.with_capacity(hex.len() - 1u64)
+    for i in 0u64..(hex.len() - 1u64) {
+        odd_buf.push(std.text.byte(hex, i))
+    }
+    let odd_hex = std.text.from_utf8(odd_buf) ?? ""
+    assert BackupBundle.import_hex(odd_hex) is .None
+
+    let bad_char_buf = std.bytes.of_str(hex)
+    bad_char_buf[0] = 'z'
+    let bad_char_hex = std.text.from_utf8(bad_char_buf) ?? ""
+    assert BackupBundle.import_hex(bad_char_hex) is .None
+
+    let flipped_hex_buf = std.bytes.of_str(hex)
+    let last_idx = flipped_hex_buf.len() - 1u64
+    flipped_hex_buf[last_idx] = if flipped_hex_buf[last_idx] == '0' { '1' } else { '0' }
+    let flipped_hex = std.text.from_utf8(flipped_hex_buf) ?? ""
+    assert BackupBundle.import_hex(flipped_hex) is .None
+
+    let trailing_hex_buf = std.bytes.of_str(hex)
+    trailing_hex_buf.push('0')
+    trailing_hex_buf.push('0')
+    let trailing_hex = std.text.from_utf8(trailing_hex_buf) ?? ""
+    assert BackupBundle.import_hex(trailing_hex) is .None
+}
+
+test "BackupBundle import_bytes rejects every single-bit tamper across the entire buffer" {
+    let orig = make_sample_bundle()
+    let raw = orig.export_bytes()
+    assert raw.len() > 16u64
+
+    // Flip every single bit of every single byte in header, CRC, and payload
+    for i in 0u64..raw.len() {
+        for bit in 0u8..8u8 {
+            let mask: u8 = 1u8 << bit
+            let tampered: Vec<u8> = Vec.with_capacity(raw.len())
+            for j in 0u64..raw.len() {
+                tampered.push(raw[j])
+            }
+            tampered[i] = tampered[i] ^ mask
+            assert BackupBundle.import_bytes(tampered.view_of()) is .None
+        }
+    }
+}
+
+test "BackupBundle import_bytes rejects truncation and trailing garbage" {
+    let orig = make_sample_bundle()
+    let raw = orig.export_bytes()
+
+    // Every truncated prefix from 0 bytes to len-1 bytes must fail
+    for cut in 0u64..raw.len() {
+        let prefix: Vec<u8> = Vec.with_capacity(cut)
+        for j in 0u64..cut {
+            prefix.push(raw[j])
+        }
+        assert BackupBundle.import_bytes(prefix.view_of()) is .None
+    }
+
+    // Trailing single zero byte must fail
+    let with_one: Vec<u8> = Vec.with_capacity(raw.len() + 1u64)
+    for j in 0u64..raw.len() { with_one.push(raw[j]) }
+    with_one.push(0u8)
+    assert BackupBundle.import_bytes(with_one.view_of()) is .None
+
+    // Trailing multi-byte garbage must fail
+    let with_many: Vec<u8> = Vec.with_capacity(raw.len() + 4u64)
+    for j in 0u64..raw.len() { with_many.push(raw[j]) }
+    with_many.push(0xDEu8)
+    with_many.push(0xADu8)
+    with_many.push(0xBEu8)
+    with_many.push(0xEFu8)
+    assert BackupBundle.import_bytes(with_many.view_of()) is .None
+}
+
+test "BackupBundle import_bytes rejects wrong magic and unsupported version even with valid CRC" {
+    let orig = make_sample_bundle()
+    let raw = orig.export_bytes()
+
+    // Wrong magic with valid recomputed CRC
+    let bad_magic: Vec<u8> = Vec.with_capacity(raw.len())
+    for j in 0u64..raw.len() { bad_magic.push(raw[j]) }
+    bad_magic[3] = 'X'
+    patch_header_crc_for_test(mut bad_magic)
+    assert BackupBundle.import_bytes(bad_magic.view_of()) is .None
+
+    // Unsupported version 2 with valid recomputed CRC
+    let bad_ver: Vec<u8> = Vec.with_capacity(raw.len())
+    for j in 0u64..raw.len() { bad_ver.push(raw[j]) }
+    bad_ver[4] = 2u8
+    patch_header_crc_for_test(mut bad_ver)
+    assert BackupBundle.import_bytes(bad_ver.view_of()) is .None
+
+    // Unsupported version 0 with valid recomputed CRC
+    let zero_ver: Vec<u8> = Vec.with_capacity(raw.len())
+    for j in 0u64..raw.len() { zero_ver.push(raw[j]) }
+    zero_ver[4] = 0u8
+    patch_header_crc_for_test(mut zero_ver)
+    assert BackupBundle.import_bytes(zero_ver.view_of()) is .None
+}
+
+test "BackupBundle add_slot replaces duplicate slot name and preserves others" {
+    let bundle = BackupBundle.new("com.blood.dup")
+
+    let first = SaveStore.new()
+    first.set_str("old_key", "old_val")
+    first.set_i64("coins", 10i64)
+    bundle.add_slot("slot_a", move first)
+
+    let other = SaveStore.new()
+    other.set_str("keep", "yes")
+    bundle.add_slot("slot_b", move other)
+
+    assert bundle.slot_count() == 2u64
+
+    let replacement = SaveStore.new()
+    replacement.set_i64("coins", 999i64)
+    replacement.set_bool("upgraded", true)
+    bundle.add_slot("slot_a", move replacement)
+
+    assert bundle.slot_count() == 2u64
+
+    // Round-trip through hex to confirm serialized state also has replaced slot
+    let hex = bundle.export_hex()
+    let .Some(restored) = BackupBundle.import_hex(hex) else {
+        assert false
+        return
+    }
+    assert restored.slot_count() == 2u64
+
+    let .Some(a) = restored.get_slot("slot_a") else {
+        assert false
+        return
+    }
+    assert a.get_str("old_key") is .None
+    assert a.get_i64("coins") is .Some(999i64)
+    assert a.get_bool("upgraded") is .Some(true)
+
+    let .Some(b) = restored.get_slot("slot_b") else {
+        assert false
+        return
+    }
+    assert b.get_str("keep") is .Some("yes")
+}
+
+test "BackupBundle empty bundle with zero slots round-trips via bytes and hex" {
+    let empty = BackupBundle.new("com.blood.empty")
+    assert empty.slot_count() == 0u64
+
+    let raw = empty.export_bytes()
+    let .Some(from_bytes) = BackupBundle.import_bytes(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert from_bytes.version == 1u32
+    assert from_bytes.app_id == "com.blood.empty"
+    assert from_bytes.slot_count() == 0u64
+
+    let hex = empty.export_hex()
+    let .Some(from_hex) = BackupBundle.import_hex(hex) else {
+        assert false
+        return
+    }
+    assert from_hex.app_id == "com.blood.empty"
+    assert from_hex.slot_count() == 0u64
+
+    // Struct default fields (version=1, app_id="") also round-trip cleanly
+    let empty_slots: Vec<BackupSlot> = []
+    let default_bundle = BackupBundle { slots: move empty_slots }
+    assert default_bundle.version == 1u32
+    assert default_bundle.app_id == ""
+    let .Some(default_rt) = BackupBundle.import_bytes(default_bundle.export_bytes().view_of()) else {
+        assert false
+        return
+    }
+    assert default_rt.version == 1u32
+    assert default_rt.app_id == ""
+    assert default_rt.slot_count() == 0u64
+
+    // Valid-CRC frame with an extra unparsed byte inside payload_len is rejected
+    let extra_inner: Vec<u8> = Vec.with_capacity(raw.len() + 1u64)
+    for j in 0u64..raw.len() { extra_inner.push(raw[j]) }
+    extra_inner.push(0x42u8)
+    let new_payload_len = (extra_inner.len() - 16u64).to_u32()
+    extra_inner[8] = (new_payload_len & 0xFFu32).to_u8()
+    extra_inner[9] = ((new_payload_len >> 8u32) & 0xFFu32).to_u8()
+    extra_inner[10] = ((new_payload_len >> 16u32) & 0xFFu32).to_u8()
+    extra_inner[11] = ((new_payload_len >> 24u32) & 0xFFu32).to_u8()
+    patch_header_crc_for_test(mut extra_inner)
+    assert BackupBundle.import_bytes(extra_inner.view_of()) is .None
+}

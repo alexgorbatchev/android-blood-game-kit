@@ -1,0 +1,339 @@
+namespace game_core
+
+test "level_data parse, encode round-trip, and centered to_tilemap" {
+    let src = "# Courtyard sample\n\nname=Sunlit Plaza\nhour=17.85\ngrid=4,3,2.0\nrow=1,1,1,1\nrow=1,0,2,1\nrow=1,0,0,1\nentity=spawn|South Spawn|0,0,6.5|1,1,1|3.14|player\nentity=chrome_orb|Chrome Fountain|0,2.25,-1.5|1.2,1.2,1.2|0.5|reflective\nentity=checkpoint|North Arch|0,0,-7.5|2,1.5,2|0|\n"
+
+    let lvl = LevelData.parse(src)
+    assert lvl.name == "Sunlit Plaza"
+    assert (lvl.default_hour - 17.85f32).abs() < 1e-3f32
+    assert lvl.tile_w == 4u32
+    assert lvl.tile_h == 3u32
+    assert (lvl.tile_size - 2.0f32).abs() < 1e-4f32
+    assert lvl.tiles.len() == 12u64
+    assert lvl.tiles[0u64] == 1u8
+    assert lvl.tiles[5u64] == 0u8
+    assert lvl.tiles[6u64] == 2u8
+    assert lvl.tiles[10u64] == 0u8
+    assert lvl.entities.len() == 3u64
+    assert lvl.entities[0u64].kind == "spawn"
+    assert lvl.entities[0u64].name == "South Spawn"
+    assert (lvl.entities[0u64].pos.z - 6.5f32).abs() < 1e-4f32
+    assert (lvl.entities[0u64].yaw - 3.14f32).abs() < 1e-3f32
+    assert lvl.entities[0u64].tag == "player"
+    assert lvl.entities[2u64].tag == ""
+
+    // Encode -> parse round-trip preserves metadata, tiles, and entities.
+    let encoded = lvl.encode()
+    let reparsed = LevelData.parse(encoded)
+    assert reparsed.name == lvl.name
+    assert (reparsed.default_hour - lvl.default_hour).abs() < 1e-3f32
+    assert reparsed.tile_w == lvl.tile_w
+    assert reparsed.tile_h == lvl.tile_h
+    assert (reparsed.tile_size - lvl.tile_size).abs() < 1e-4f32
+    assert reparsed.tiles.len() == lvl.tiles.len()
+    for i in 0u64..lvl.tiles.len() {
+        assert reparsed.tiles[i] == lvl.tiles[i]
+    }
+    assert reparsed.entities.len() == lvl.entities.len()
+    for i in 0u64..lvl.entities.len() {
+        assert reparsed.entities[i].kind == lvl.entities[i].kind
+        assert reparsed.entities[i].name == lvl.entities[i].name
+        assert reparsed.entities[i].pos.distance(lvl.entities[i].pos) < 1e-3f32
+        assert reparsed.entities[i].scale.distance(lvl.entities[i].scale) < 1e-3f32
+        assert (reparsed.entities[i].yaw - lvl.entities[i].yaw).abs() < 1e-3f32
+        assert reparsed.entities[i].tag == lvl.entities[i].tag
+    }
+
+    // Centered TileMap conversion: 4x3 with tile_size 2.0 => origin (-4.0, -3.0).
+    let tm = reparsed.to_tilemap()
+    assert tm.width == 4u32
+    assert tm.height == 3u32
+    assert (tm.tile_size - 2.0f32).abs() < 1e-5f32
+    assert (tm.origin_x - -4.0f32).abs() < 1e-5f32
+    assert (tm.origin_y - -3.0f32).abs() < 1e-5f32
+    assert tm.get(2u32, 1u32) == 2u8
+    assert !tm.is_solid(1i32, 1i32)
+    assert tm.is_solid(0i32, 0i32)
+
+    // Empty level produces empty 0x0 TileMap without panicking.
+    let empty = LevelData.parse("")
+    let empty_tm = empty.to_tilemap()
+    assert empty_tm.width == 0u32 && empty_tm.height == 0u32
+}
+
+test "level_data parse handles malformed, overflow, CRLF, and hostile lines safely" {
+    let messy = "   # leading comment\r\ngarbage line without equals\r\n=missing_key\r\nunknown=foo\r\nhour=not_a_float\r\nhour=NaN\r\nrow=1,0,1\r\ngrid=999999999999999999999,2,1.0\r\ngrid=5000,5000,1.0\r\ngrid=2,2,-1.0\r\ngrid=2,2,1.5\r\nrow=1,999\r\nrow=1,abc\r\nrow=1,0\r\nrow=0,2\r\nrow=1,1\r\nentity=only|two\r\nentity=|empty_kind|0,0,0|1,1,1|0|t\r\nentity=crate|bad_pos|1,2|1,1,1|0|t\r\nentity=crate|bad_scale|1,2,3|1,bad,1|0|t\r\nentity=crate|bad_yaw|1,2,3|1,1,1|inf|t\r\nentity=lantern|Good Lantern|3,0,-4|0.2,3.2,0.2|0.25|dusk\r\nname=Resilient Map"
+
+    let lvl = LevelData.parse(messy)
+    assert lvl.name == "Resilient Map"
+    // Invalid hour lines were ignored so default 17.85 stands.
+    assert (lvl.default_hour - 17.85f32).abs() < 1e-3f32
+    assert lvl.tile_w == 2u32 && lvl.tile_h == 2u32
+    assert (lvl.tile_size - 1.5f32).abs() < 1e-4f32
+    assert lvl.tiles.len() == 4u64
+    assert lvl.tiles[0u64] == 1u8
+    assert lvl.tiles[1u64] == 0u8
+    assert lvl.tiles[2u64] == 0u8
+    assert lvl.tiles[3u64] == 2u8
+    assert lvl.entities.len() == 1u64
+    assert lvl.entities[0u64].kind == "lantern"
+    assert lvl.entities[0u64].name == "Good Lantern"
+    assert lvl.entities[0u64].tag == "dusk"
+}
+
+test "character_controller_3d accelerates, decelerates, turns yaw, and clamps to arena" {
+    let c = CharacterController3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    assert c.grounded
+    assert (c.move_speed - 6.0f32).abs() < 1e-5f32
+    assert (c.arena_half - 12.0f32).abs() < 1e-5f32
+
+    // Non-positive dt is a safe no-op.
+    assert !c.step(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert !c.step(-0.02f32, 1.0f32, 0.0f32, 0.0f32)
+    assert c.pos.x == 0.0f32 && c.vel.x == 0.0f32
+
+    // Smooth acceleration along +X: first frame builds speed smoothly, after ~0.5s nears move_speed.
+    let j0 = c.step(0.016666668f32, 1.0f32, 0.0f32, 0.0f32)
+    assert !j0
+    assert c.vel.x > 0.5f32 && c.vel.x < c.move_speed
+    assert c.yaw > 0.0f32
+
+    for _ in 0u32..35u32 {
+        let _ = c.step(0.016666668f32, 1.0f32, 0.0f32, 0.0f32)
+    }
+    assert (c.vel.x - c.move_speed).abs() < 0.1f32
+    assert c.vel.z.abs() < 1e-4f32
+    // Facing +X corresponds to yaw ~= +PI/2.
+    assert (c.yaw - std.f32.PI * 0.5f32).abs() < 0.05f32
+
+    // Turning toward -X wraps cleanly via shortest angle.
+    for _ in 0u32..45u32 {
+        let _ = c.step(0.016666668f32, -1.0f32, 0.0f32, 0.0f32)
+    }
+    assert (c.yaw - -std.f32.PI * 0.5f32).abs() < 0.1f32
+
+    // Releasing input decelerates smoothly back to rest.
+    let v_before = c.vel.x.abs()
+    let _ = c.step(0.016666668f32, 0.0f32, 0.0f32, 0.0f32)
+    assert c.vel.x.abs() > 0.0f32 && c.vel.x.abs() < v_before
+    for _ in 0u32..40u32 {
+        let _ = c.step(0.016666668f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    assert c.vel.x.abs() < 0.02f32
+
+    // Diagonal input is normalized so speed never exceeds move_speed, and arena clamp holds at +-arena_half.
+    for _ in 0u32..240u32 {
+        let _ = c.step(0.02f32, 1.0f32, -1.0f32, 0.0f32)
+        let hspd = (c.vel.x * c.vel.x + c.vel.z * c.vel.z).sqrt()
+        assert hspd <= c.move_speed + 1e-3f32
+        assert c.pos.x >= -c.arena_half && c.pos.x <= c.arena_half
+        assert c.pos.z >= -c.arena_half && c.pos.z <= c.arena_half
+    }
+    assert (c.pos.x - c.arena_half).abs() < 1e-3f32
+    assert (c.pos.z - -c.arena_half).abs() < 1e-3f32
+}
+
+test "character_controller_3d honors ground jump, coyote time, jump buffer, and floor snap" {
+    // 1. Standard grounded jump launches cleanly, rises to apex, and snaps back to floor_y.
+    let c = CharacterController3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    c.queue_jump()
+    let launched = c.step(0.016666668f32, 0.0f32, 0.0f32, 0.0f32)
+    assert launched
+    assert !c.grounded
+    assert c.pos.y > 0.05f32
+
+    let peak_y = c.pos.y
+    let extra_jumps = 0u32
+    for _ in 0u32..60u32 {
+        if c.step(0.016666668f32, 0.0f32, 0.0f32, 0.0f32) {
+            extra_jumps += 1u32
+        }
+        if c.pos.y > peak_y { peak_y = c.pos.y }
+    }
+    assert extra_jumps == 0u32
+    assert peak_y > 1.3f32 && peak_y < 1.5f32
+    assert c.grounded
+    assert c.pos.y.abs() < 1e-4f32
+    assert c.vel.y.abs() < 1e-4f32
+
+    // 2. Coyote time (0.12s): walking off a ledge still permits jumping within 0.12s, but not after.
+    let coyote_ok = CharacterController3D.new(math.Vec3.new(0.0f32, 2.0f32, 0.0f32))
+    let _ = coyote_ok.step(0.05f32, 1.0f32, 0.0f32, 0.0f32)
+    assert !coyote_ok.grounded
+    assert coyote_ok.coyote_timer > 0.05f32
+    coyote_ok.queue_jump()
+    let coyote_launched = coyote_ok.step(0.05f32, 1.0f32, 0.0f32, 0.0f32)
+    assert coyote_launched
+    assert coyote_ok.vel.y > 6.0f32
+
+    let coyote_late = CharacterController3D.new(math.Vec3.new(0.0f32, 3.0f32, 0.0f32))
+    // 0.15s > 0.12s expires coyote window.
+    let _ = coyote_late.step(0.05f32, 1.0f32, 0.0f32, 0.0f32)
+    let _ = coyote_late.step(0.05f32, 1.0f32, 0.0f32, 0.0f32)
+    let _ = coyote_late.step(0.05f32, 1.0f32, 0.0f32, 0.0f32)
+    assert coyote_late.coyote_timer == 0.0f32
+    coyote_late.queue_jump()
+    let late_launched = coyote_late.step(0.016666668f32, 1.0f32, 0.0f32, 0.0f32)
+    assert !late_launched
+
+    // 3. Jump buffering (0.14s): queuing jump just before landing fires immediately upon touchdown.
+    let buf = CharacterController3D.new(math.Vec3.new(0.0f32, 0.45f32, 0.0f32))
+    buf.grounded = false
+    buf.coyote_timer = 0.0f32
+    buf.vel.y = -6.0f32
+    buf.queue_jump()
+    // First step still falling above floor_y = 0.0.
+    let b1 = buf.step(0.04f32, 0.0f32, 0.0f32, 0.0f32)
+    assert !b1
+    assert !buf.grounded
+    assert buf.jump_buffer > 0.05f32
+    // Second step touches floor_y = 0.0 and immediately launches buffered jump!
+    let b2 = buf.step(0.05f32, 0.0f32, 0.0f32, 0.0f32)
+    assert b2
+    assert !buf.grounded
+    assert (buf.vel.y - buf.jump_speed).abs() < 1e-4f32
+
+    // Expired jump buffer (> 0.14s before landing) does NOT launch on touchdown.
+    let exp_buf = CharacterController3D.new(math.Vec3.new(0.0f32, 2.0f32, 0.0f32))
+    exp_buf.grounded = false
+    exp_buf.coyote_timer = 0.0f32
+    exp_buf.vel.y = -5.0f32
+    exp_buf.queue_jump()
+    let landed_without_jump = false
+    for _ in 0u32..25u32 {
+        assert !exp_buf.step(0.02f32, 0.0f32, 0.0f32, 0.0f32)
+        if exp_buf.grounded {
+            landed_without_jump = true
+        }
+    }
+    assert landed_without_jump
+
+    // 4. Gentle floor rise within max_slope_y snaps smoothly while grounded.
+    let slope = CharacterController3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let _ = slope.step(0.016666668f32, 0.0f32, 1.0f32, 0.35f32)
+    assert slope.grounded
+    assert (slope.pos.y - 0.35f32).abs() < 1e-5f32
+}
+
+test "trigger_world emits Entered, Staying, Exited transitions for box and sphere zones" {
+    let w = TriggerWorld.new()
+    let box_id = w.add_box(
+        "North Arch",
+        math.Vec3.new(0.0f32, 0.0f32, -8.0f32),
+        math.Vec3.new(2.0f32, 1.5f32, 2.0f32),
+    )
+    let sph_id = w.add_sphere(
+        "Chrome Fountain",
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        2.5f32,
+    )
+    assert box_id == 0u64
+    assert sph_id == 1u64
+
+    // Outside both zones: no events emitted.
+    let ev0 = w.update_point(math.Vec3.new(10.0f32, 0.0f32, 10.0f32))
+    assert ev0.len() == 0u64
+
+    // Enter box zone.
+    let ev1 = w.update_point(math.Vec3.new(1.5f32, 0.5f32, -7.0f32))
+    assert ev1.len() == 1u64
+    let (id1, e1) = ev1[0u64]
+    assert id1 == box_id && e1 == .Entered
+    assert w.zones[box_id].inside
+    assert !w.zones[sph_id].inside
+
+    // Stay inside box zone.
+    let ev2 = w.update_point(math.Vec3.new(0.0f32, 0.0f32, -8.0f32))
+    assert ev2.len() == 1u64
+    let (id2, e2) = ev2[0u64]
+    assert id2 == box_id && e2 == .Staying
+
+    // Move directly from box into sphere: box emits Exited, sphere emits Entered.
+    let ev3 = w.update_point(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    assert ev3.len() == 2u64
+    let (id3a, e3a) = ev3[0u64]
+    let (id3b, e3b) = ev3[1u64]
+    assert id3a == box_id && e3a == .Exited
+    assert id3b == sph_id && e3b == .Entered
+
+    // Stay inside sphere (distance sqrt(1.5^2 + 1.5^2) ~= 2.12 <= 2.5).
+    let ev4 = w.update_point(math.Vec3.new(1.5f32, 0.0f32, 1.5f32))
+    assert ev4.len() == 1u64
+    let (id4, e4) = ev4[0u64]
+    assert id4 == sph_id && e4 == .Staying
+
+    // Corner outside sphere radius (distance sqrt(2^2 + 2^2) ~= 2.83 > 2.5): sphere emits Exited.
+    let ev5 = w.update_point(math.Vec3.new(2.0f32, 0.0f32, 2.0f32))
+    assert ev5.len() == 1u64
+    let (id5, e5) = ev5[0u64]
+    assert id5 == sph_id && e5 == .Exited
+
+    // Remaining outside emits no further events.
+    let ev6 = w.update_point(math.Vec3.new(5.0f32, 0.0f32, 5.0f32))
+    assert ev6.len() == 0u64
+
+    // Overlapping zones emit simultaneous Entered / Staying / Exited events.
+    let ov = TriggerWorld.new()
+    let oa = ov.add_box("Pad", math.Vec3.ZERO, math.Vec3.new(2.0f32, 2.0f32, 2.0f32))
+    let ob = ov.add_sphere("Aura", math.Vec3.ZERO, 2.0f32)
+    let oe1 = ov.update_point(math.Vec3.new(0.5f32, 0.0f32, 0.5f32))
+    assert oe1.len() == 2u64
+    let (oa1, oev1) = oe1[0u64]
+    let (ob1, oev2) = oe1[1u64]
+    assert oa1 == oa && oev1 == .Entered
+    assert ob1 == ob && oev2 == .Entered
+    let oe2 = ov.update_point(math.Vec3.new(1.8f32, 0.0f32, 1.8f32))
+    assert oe2.len() == 2u64
+    let (oa2, oev3) = oe2[0u64]
+    let (ob2, oev4) = oe2[1u64]
+    assert oa2 == oa && oev3 == .Staying
+    assert ob2 == ob && oev4 == .Exited
+}
+
+test "plaza courtyard level drives tilemap, character controller, and checkpoint triggers together" {
+    let plaza = "# Sunlit Plaza\nname=Sunlit Plaza\nhour=17.85\ngrid=12,12,2.0\nrow=2,1,1,1,1,1,1,1,1,1,1,2\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=1,0,0,0,0,0,0,0,0,0,0,1\nrow=2,1,1,1,1,1,1,1,1,1,1,2\nentity=spawn|South Promenade|0,0,8.2|1,1,1|3.14159|player\nentity=pillar|North Arch West Column|-2.4,2.2,-7.6|0.55,2.2,0.55|0|arch\nentity=chrome_orb|Chrome Fountain Orb|0,2.15,0|1.1,1.1,1.1|0|reflective\nentity=gold_pillar|West Sun Obelisk|-5.4,1.85,-0.4|0.48,1.85,0.48|0.3927|monument\nentity=crate|Supply Crate A|-4.6,0.55,5.6|0.55,0.55,0.55|0.22|cargo\nentity=lantern|NW Courtyard Lantern|-5.8,0,-5.8|0.16,3.4,0.16|0.7854|dusk_light\nentity=lantern|NE Courtyard Lantern|5.8,0,-5.8|0.16,3.4,0.16|-0.7854|dusk_light\nentity=lantern|SW Courtyard Lantern|-5.8,0,5.8|0.16,3.4,0.16|2.3562|dusk_light\nentity=lantern|SE Courtyard Lantern|5.8,0,5.8|0.16,3.4,0.16|-2.3562|dusk_light\nentity=checkpoint|North Arch|0,0,-7.6|1.9,1.6,1.9|0|cp_1\nentity=checkpoint|Chrome Fountain|0,0,2.8|2.1,1.6,2.1|0|cp_2\nentity=checkpoint|East Terrace|7.4,0,-0.4|1.8,1.6,2.2|0|cp_3\n"
+
+    let lvl = LevelData.parse(plaza)
+    assert lvl.name == "Sunlit Plaza"
+    assert (lvl.default_hour - 17.85f32).abs() < 1e-3f32
+    assert lvl.tile_w == 12u32 && lvl.tile_h == 12u32
+    assert lvl.tiles.len() == 144u64
+    assert lvl.entities.len() == 12u64
+
+    let tm = lvl.to_tilemap()
+    assert (tm.origin_x - -12.0f32).abs() < 1e-5f32
+    assert (tm.origin_y - -12.0f32).abs() < 1e-5f32
+    assert tm.get(0u32, 0u32) == 2u8
+    assert tm.get(5u32, 5u32) == 0u8
+
+    let spawn_pos = math.Vec3.ZERO
+    let triggers = TriggerWorld.new()
+    let lantern_count = 0u32
+    for i in 0u64..lvl.entities.len() {
+        let e = lvl.entities[i]
+        if e.kind == "spawn" {
+            spawn_pos = e.pos
+        } else if e.kind == "lantern" {
+            lantern_count += 1u32
+        } else if e.kind == "checkpoint" {
+            let _ = triggers.add_box(e.name, e.pos, e.scale)
+        }
+    }
+    assert lantern_count == 4u32
+    assert triggers.zones.len() == 3u64
+
+    // Walk north (-Z) from South Promenade (z=8.2) into Chrome Fountain checkpoint (z=2.8).
+    let ctrl = CharacterController3D.new(spawn_pos)
+    let entered_fountain = false
+    for _ in 0u32..80u32 {
+        let _ = ctrl.step(0.02f32, 0.0f32, -1.0f32, 0.0f32)
+        let evs = triggers.update_point(ctrl.pos)
+        for ei in 0u64..evs.len() {
+            let (zid, ev) = evs[ei]
+            if ev == .Entered && triggers.zones[zid].name == "Chrome Fountain" {
+                entered_fountain = true
+            }
+        }
+    }
+    assert entered_fountain
+}

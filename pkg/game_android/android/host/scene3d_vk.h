@@ -66,6 +66,19 @@ typedef struct Scene3DPointLight {
 
 _Static_assert(sizeof(Scene3DPointLight) == 32u, "Scene3DPointLight must be 32 bytes");
 
+typedef struct Scene3DAtmosphere {
+    float sun_dir_intensity[4];     // xyz = sun dir, w = sun intensity
+    float sun_color_size[4];        // rgb = linear sun color, w = cos(sun radius)
+    float moon_dir_intensity[4];    // xyz = moon dir, w = moon intensity
+    float moon_color_stars[4];      // rgb = linear moon color, w = star visibility [0..1]
+    float sky_zenith_fog[4];        // rgb = linear sky zenith, w = fog density
+    float sky_horizon_exp[4];       // rgb = linear sky horizon, w = exposure
+    float ground_ambient_bloom[4];  // rgb = linear ground bounce, w = bloom strength
+    float sky_params[4];            // x = sky_enabled (>0.5), y = cloud_coverage, z = cloud_time, w = ambient_scale
+} Scene3DAtmosphere;
+
+_Static_assert(sizeof(Scene3DAtmosphere) == 128u, "Scene3DAtmosphere must be 128 bytes");
+
 typedef struct Scene3DVk Scene3DVk;
 
 typedef struct Scene3DVkFns {
@@ -143,6 +156,7 @@ void scene3d_vk_record(
 // Blood FFI entrypoints (UI thread).
 void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
 void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
+void game_render_set_atmosphere(const Scene3DAtmosphere *atmo);
 void game_render_clear(void);
 uint32_t game_render_upload_mesh(
     uint32_t slot,

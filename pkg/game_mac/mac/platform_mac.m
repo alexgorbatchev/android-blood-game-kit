@@ -28,6 +28,8 @@
 #define PLATFORM_MAX_CRASH_LOG_BYTES (4u * 1024u * 1024u)
 #define GAME_MAX_TOUCH_POINTS 8u
 #define PLATFORM_GRAVITY_MPS2 9.80665f
+#define PLATFORM_AUDIO_FOCUS_FULL   1.0f
+#define PLATFORM_AUDIO_FOCUS_DUCKED 0.25f
 
 typedef struct GameSensorState {
     float accel_x;
@@ -78,6 +80,7 @@ static uint32_t g_lifecycle_head = 0u;
 static uint32_t g_lifecycle_count = 0u;
 static id g_resign_observer = nil;
 static id g_become_observer = nil;
+static _Atomic float g_audio_focus_level = PLATFORM_AUDIO_FOCUS_FULL;
 
 static char g_crash_log_path[PLATFORM_BUF_LEN] = "";
 static _Atomic bool g_crash_log_ready = false;
@@ -458,6 +461,13 @@ bool game_host_has_audio_focus(void) {
     return true;
 }
 
+static void ensure_lifecycle_observers(void);
+
+float game_host_audio_focus_level(void) {
+    ensure_lifecycle_observers();
+    return atomic_load_explicit(&g_audio_focus_level, memory_order_acquire);
+}
+
 // --- Multi-touch pointer snapshot ---
 
 uint32_t game_host_poll_touches(GameTouchPoint *out, size_t cap) {
@@ -500,6 +510,10 @@ static void ensure_lifecycle_observers(void) {
                                                  queue:nil
                                             usingBlock:^(NSNotification *note) {
                                                 (void)note;
+                                                atomic_store_explicit(
+                                                    &g_audio_focus_level,
+                                                    PLATFORM_AUDIO_FOCUS_DUCKED,
+                                                    memory_order_release);
                                                 platform_mac_push_lifecycle(GAME_LIFECYCLE_PAUSED);
                                             }];
             g_become_observer = [nc addObserverForName:@"NSApplicationDidBecomeActiveNotification"
@@ -507,6 +521,10 @@ static void ensure_lifecycle_observers(void) {
                                                  queue:nil
                                             usingBlock:^(NSNotification *note) {
                                                 (void)note;
+                                                atomic_store_explicit(
+                                                    &g_audio_focus_level,
+                                                    PLATFORM_AUDIO_FOCUS_FULL,
+                                                    memory_order_release);
                                                 platform_mac_push_lifecycle(GAME_LIFECYCLE_RESUMED);
                                             }];
         }

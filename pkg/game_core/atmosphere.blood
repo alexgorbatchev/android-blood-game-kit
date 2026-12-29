@@ -1,0 +1,321 @@
+namespace game_core
+
+const ATMO_TWO_PI: f32 = 6.283185307179586f32
+const ATMO_DEG_TO_RAD: f32 = 0.017453292519943295f32
+
+// Mid-northern latitude (38 deg N) late-spring solar geometry:
+// sunrise ~05:43, Dawn (06:09) +5 deg east, Noon (13:00) +60 deg south arc,
+// Golden Hour (17:51) +11 deg west, sunset ~18:47, Dusk (19:21) -6.5 deg twilight.
+const ATMO_LAT_RAD: f32 = 38.0f32 * ATMO_DEG_TO_RAD
+const ATMO_SUN_DEC_RAD: f32 = 10.0f32 * ATMO_DEG_TO_RAD
+const ATMO_SOLAR_NOON_HOUR: f32 = 12.25f32
+
+// Offset lunar arc peaking high overhead near Midnight (00:30) and already
+// risen at sunset/dusk so nocturnal shadows never stall at the horizon.
+const ATMO_MOON_DEC_RAD: f32 = 14.0f32 * ATMO_DEG_TO_RAD
+const ATMO_LUNAR_MERIDIAN_HOUR: f32 = 0.5f32
+
+const ATMO_MIN_ACTIVE_LIGHT_Y: f32 = 0.145f32
+
+/// Named presets along the 24-hour diurnal cycle.
+@derive(Copy, Eq)
+pub enum TimePreset {
+    Dawn,
+    Morning,
+    Noon,
+    GoldenHour,
+    Dusk,
+    Midnight,
+}
+
+pub fn TimePreset.hour(p: TimePreset) -> f32 {
+    match p {
+        .Dawn => 6.15f32
+        .Morning => 9.0f32
+        .Noon => 13.0f32
+        .GoldenHour => 17.85f32
+        .Dusk => 19.35f32
+        .Midnight => 0.5f32
+    }
+}
+
+pub fn TimePreset.label(p: TimePreset) -> str {
+    match p {
+        .Dawn => "Dawn"
+        .Morning => "Morning"
+        .Noon => "Noon"
+        .GoldenHour => "Golden Hour"
+        .Dusk => "Dusk"
+        .Midnight => "Midnight"
+    }
+}
+
+/// Time-of-day simulation state and atmospheric rendering controls.
+@derive(Copy)
+pub struct TimeOfDay {
+    pub hour: f32 = 17.85f32
+    pub cycle_speed: f32 = 0.45f32
+    pub auto_cycle: bool = false
+    pub cloud_coverage: f32 = 0.42f32
+    pub cloud_time: f32 = 0.0f32
+    pub exposure: f32 = 1.05f32
+    pub bloom: f32 = 0.35f32
+}
+
+priv fn wrap_hour(h: f32) -> f32 {
+    if !h.is_finite() { return 0.0f32 }
+    let w = h.rem_euclid(24.0f32)
+    if !w.is_finite() || w < 0.0f32 || w >= 24.0f32 { 0.0f32 } else { w }
+}
+
+priv fn atmo_clamp01(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0f32 {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+priv fn atmo_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if span.abs() < 1e-6f32 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = atmo_clamp01((x - edge0) / span)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn atmo_lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let k = atmo_clamp01(t)
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * k,
+        a[1u64] + (b[1u64] - a[1u64]) * k,
+        a[2u64] + (b[2u64] - a[2u64]) * k,
+    ]
+}
+
+/// Evaluates an astronomical body's unit direction vector from observer latitude,
+/// declination, and local hour angle (`+X` east, `+Y` up, `+Z` south).
+priv fn celestial_dir(hour: f32, meridian_hour: f32, declination_rad: f32) -> math.Vec3 {
+    let hour_angle = ((hour - meridian_hour) / 24.0f32) * ATMO_TWO_PI
+    let (sin_h, cos_h) = hour_angle.sin_cos()
+    let (sin_phi, cos_phi) = ATMO_LAT_RAD.sin_cos()
+    let (sin_dec, cos_dec) = declination_rad.sin_cos()
+
+    let x = -cos_dec * sin_h
+    let y = sin_phi * sin_dec + cos_phi * cos_dec * cos_h
+    let z = sin_phi * cos_dec * cos_h - cos_phi * sin_dec
+    math.Vec3.new(x, y, z).normalize_or_zero()
+}
+
+/// Lifts a light direction onto the cone `y >= min_y` while preserving azimuth and unit length.
+priv fn clamp_light_elevation(dir: math.Vec3, min_y: f32) -> math.Vec3 {
+    let n = dir.normalize_or_zero()
+    if n.length_sq() < 1e-6f32 {
+        return math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+    if n.y >= min_y {
+        return n
+    }
+    let horiz_sq = n.x * n.x + n.z * n.z
+    if horiz_sq < 1e-6f32 {
+        return math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+    let target_horiz = (1.0f32 - min_y * min_y).sqrt()
+    let scale = target_horiz / horiz_sq.sqrt()
+    math.Vec3.new(n.x * scale, min_y, n.z * scale).normalize_or_zero()
+}
+
+pub fn TimeOfDay.new(hour: f32) -> TimeOfDay {
+    let h = if hour.is_finite() { wrap_hour(hour) } else { 17.85f32 }
+    TimeOfDay { hour: h }
+}
+
+pub fn TimeOfDay.set_preset(mut t: TimeOfDay, p: TimePreset) {
+    t.hour = p.hour()
+}
+
+pub fn TimeOfDay.set_hour(mut t: TimeOfDay, h: f32) {
+    if !h.is_finite() { return }
+    t.hour = wrap_hour(h)
+}
+
+/// Always advances `cloud_time`; when `auto_cycle` is enabled, advances `hour` wrapped to `[0, 24)`.
+pub fn TimeOfDay.step(mut t: TimeOfDay, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0f32 { return }
+    let base_cloud = if t.cloud_time.is_finite() { t.cloud_time } else { 0.0f32 }
+    t.cloud_time = base_cloud + dt
+    if t.auto_cycle {
+        let speed = if t.cycle_speed.is_finite() { t.cycle_speed } else { 0.0f32 }
+        t.hour = wrap_hour(t.hour + dt * speed)
+    }
+}
+
+/// Formats `t.hour` as a zero-padded 24-hour `HH:MM` clock string (e.g. `"17:51"`).
+pub fn TimeOfDay.formatted_clock(t: TimeOfDay) -> str {
+    let h = wrap_hour(t.hour)
+    let total_min = (h * 60.0f32 + 1e-3f32).floor().to_u32() % 1440u32
+    let hh = total_min / 60u32
+    let mm = total_min % 60u32
+    let h_str = if hh < 10u32 { "0${hh}" } else { "${hh}" }
+    let m_str = if mm < 10u32 { "0${mm}" } else { "${mm}" }
+    "${h_str}:${m_str}"
+}
+
+/// Returns the human-readable diurnal phase label for `t.hour`.
+pub fn TimeOfDay.phase_label(t: TimeOfDay) -> str {
+    let h = wrap_hour(t.hour)
+    if h < 5.0f32 || h >= 20.5f32 {
+        "Night"
+    } else if h < 7.5f32 {
+        "Dawn"
+    } else if h < 11.0f32 {
+        "Morning"
+    } else if h < 16.5f32 {
+        "Midday"
+    } else if h < 18.75f32 {
+        "Golden Hour"
+    } else {
+        "Dusk"
+    }
+}
+
+/// Physical linear-RGB lighting and atmospheric scattering snapshot for a `TimeOfDay`.
+@derive(Copy)
+pub struct AtmosphereSample {
+    pub sun_dir: math.Vec3
+    pub sun_color: [f32; 3]
+    pub sun_intensity: f32
+    pub moon_dir: math.Vec3
+    pub moon_color: [f32; 3]
+    pub moon_intensity: f32
+    pub sky_zenith: [f32; 3]
+    pub sky_horizon: [f32; 3]
+    pub ground_color: [f32; 3]
+    pub fog_density: f32
+    pub star_visibility: f32
+    pub lantern_factor: f32
+    pub ambient_scale: f32
+    pub active_light_dir: math.Vec3
+}
+
+priv fn sample_sky_palette(sun_y: f32) -> ([f32; 3], [f32; 3]) {
+    // Physical linear-RGB sky anchors across solar elevation sine `sun_y`:
+    // deep night (-0.26) -> twilight/dusk (-0.10) -> horizon (+0.08) -> golden hour (+0.20) -> midday (+0.75)
+    let z_night = [0.008f32, 0.014f32, 0.045f32]
+    let h_night = [0.025f32, 0.042f32, 0.085f32]
+
+    let z_dusk = [0.065f32, 0.052f32, 0.185f32]
+    let h_dusk = [0.380f32, 0.120f32, 0.280f32]
+
+    let z_horizon = [0.085f32, 0.095f32, 0.280f32]
+    let h_horizon = [0.960f32, 0.380f32, 0.140f32]
+
+    let z_golden = [0.065f32, 0.125f32, 0.360f32]
+    let h_golden = [0.920f32, 0.480f32, 0.200f32]
+
+    let z_noon = [0.045f32, 0.180f32, 0.560f32]
+    let h_noon = [0.420f32, 0.650f32, 0.880f32]
+
+    if sun_y <= -0.26f32 {
+        (z_night, h_night)
+    } else if sun_y <= -0.10f32 {
+        let k = atmo_smoothstep(-0.26f32, -0.10f32, sun_y)
+        (atmo_lerp_rgb(z_night, z_dusk, k), atmo_lerp_rgb(h_night, h_dusk, k))
+    } else if sun_y <= 0.08f32 {
+        let k = atmo_smoothstep(-0.10f32, 0.08f32, sun_y)
+        (atmo_lerp_rgb(z_dusk, z_horizon, k), atmo_lerp_rgb(h_dusk, h_horizon, k))
+    } else if sun_y <= 0.20f32 {
+        let k = atmo_smoothstep(0.08f32, 0.20f32, sun_y)
+        (atmo_lerp_rgb(z_horizon, z_golden, k), atmo_lerp_rgb(h_horizon, h_golden, k))
+    } else {
+        let k = atmo_smoothstep(0.20f32, 0.75f32, sun_y)
+        (atmo_lerp_rgb(z_golden, z_noon, k), atmo_lerp_rgb(h_golden, h_noon, k))
+    }
+}
+
+/// Samples the full physical ephemeris, Rayleigh/Mie transmittance, sky dome,
+/// moonlight, haze, starfield, and twilight lantern factors for `t`.
+pub fn TimeOfDay.sample(t: TimeOfDay) -> AtmosphereSample {
+    let h = wrap_hour(t.hour)
+    let cloud_cov = atmo_clamp01(t.cloud_coverage)
+
+    let sun_dir = celestial_dir(h, ATMO_SOLAR_NOON_HOUR, ATMO_SUN_DEC_RAD)
+    let moon_dir = celestial_dir(h, ATMO_LUNAR_MERIDIAN_HOUR, ATMO_MOON_DEC_RAD)
+    let sun_y = sun_dir.y
+
+    // Rayleigh + Mie atmospheric extinction along the solar optical air mass.
+    let sun_color = [0.0f32, 0.0f32, 0.0f32]
+    let sun_intensity = 0.0f32
+    if sun_y > 0.0f32 {
+        let air_mass = 1.0f32 / (sun_y + 0.08f32)
+        let extra_mass = if air_mass > 1.0f32 { air_mass - 1.0f32 } else { 0.0f32 }
+        let tr = 1.00f32 * (-0.055f32 * extra_mass).exp()
+        let tg = 0.97f32 * (-0.210f32 * extra_mass).exp()
+        let tb = 0.92f32 * (-0.480f32 * extra_mass).exp()
+        let peak = if tr > 1e-4f32 { tr } else { 1e-4f32 }
+        let horizon_fade = atmo_smoothstep(0.0f32, 0.025f32, sun_y)
+        sun_color = [
+            atmo_clamp01(tr / peak) * horizon_fade,
+            atmo_clamp01(tg / peak) * horizon_fade,
+            atmo_clamp01(tb / peak) * horizon_fade,
+        ]
+        let elev_ramp = atmo_smoothstep(0.0f32, 0.05f32, sun_y)
+        let cloud_atten = 1.0f32 - 0.18f32 * (cloud_cov - 0.42f32)
+        sun_intensity = elev_ramp * (1.20f32 + 2.38f32 * sun_y.sqrt()) * cloud_atten
+    }
+
+    // Cool silver-blue moonlight rising smoothly as the sun drops below the horizon.
+    let moon_color = [0.58f32, 0.72f32, 1.0f32]
+    let night_weight = 1.0f32 - atmo_smoothstep(-0.14f32, 0.06f32, sun_y)
+    let moon_vis = atmo_smoothstep(-0.04f32, 0.22f32, moon_dir.y)
+    let moon_intensity = 0.42f32 * night_weight * moon_vis
+
+    let (sky_zenith, sky_horizon) = sample_sky_palette(sun_y)
+
+    // Linear ground bounce matching horizon scatter, sunlit warmth, and nocturnal moonlight.
+    let sun_bounce = atmo_clamp01(sun_y * 1.4f32) * 0.14f32
+    let moon_bounce = moon_intensity * 0.08f32
+    let ground_color = [
+        atmo_clamp01(sky_horizon[0u64] * 0.24f32 + sun_color[0u64] * sun_bounce + moon_color[0u64] * moon_bounce),
+        atmo_clamp01(sky_horizon[1u64] * 0.22f32 + sun_color[1u64] * sun_bounce * 0.92f32 + moon_color[1u64] * moon_bounce),
+        atmo_clamp01(sky_horizon[2u64] * 0.19f32 + sun_color[2u64] * sun_bounce * 0.80f32 + moon_color[2u64] * moon_bounce),
+    ]
+
+    // Atmospheric haze peaks during low-sun Mie scattering (dawn/golden hour),
+    // clears at midday, and deepens into moody mist at night.
+    let low_sun_delta = (sun_y - 0.10f32) / 0.18f32
+    let low_sun_band = (-(low_sun_delta * low_sun_delta)).exp()
+    let fog_density = 0.0040f32 + low_sun_band * 0.0075f32 + night_weight * 0.0045f32 + cloud_cov * 0.0025f32
+
+    // Stars emerge during nautical twilight and reach full visibility at deep night.
+    let star_visibility = 1.0f32 - atmo_smoothstep(-0.22f32, -0.02f32, sun_y)
+
+    // Street lamps stay off in bright daylight and switch on smoothly across twilight/dusk.
+    let lantern_factor = 1.0f32 - atmo_smoothstep(-0.08f32, 0.14f32, sun_y)
+
+    let day_factor = atmo_smoothstep(-0.18f32, 0.35f32, sun_y)
+    let ambient_scale = 0.24f32 + 0.76f32 * day_factor
+
+    let chosen_light = if sun_y > 0.0f32 { sun_dir } else { moon_dir }
+    let active_light_dir = clamp_light_elevation(chosen_light, ATMO_MIN_ACTIVE_LIGHT_Y)
+
+    AtmosphereSample {
+        sun_dir,
+        sun_color,
+        sun_intensity,
+        moon_dir,
+        moon_color,
+        moon_intensity,
+        sky_zenith,
+        sky_horizon,
+        ground_color,
+        fog_density,
+        star_visibility,
+        lantern_factor,
+        ambient_scale,
+        active_light_dir,
+    }
+}

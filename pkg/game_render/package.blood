@@ -16,6 +16,7 @@ Package {
             "game_render_free_mesh",
             "game_render_upload_texture",
             "game_render_set_lights",
+            "game_render_set_atmosphere",
             "game_host_top_inset_dp",
             "game_host_bottom_inset_dp",
             "game_host_left_inset_dp",

@@ -1,0 +1,314 @@
+namespace game_hud
+
+// ---------------------------------------------------------------------------
+// ToastQueue + toast_overlay tests
+// ---------------------------------------------------------------------------
+
+test "toast_queue push, capping to max_visible, and expiry via step" {
+    let q = ToastQueue.new()
+    assert q.max_visible == 3u64
+    assert q.active_count() == 0u64
+
+    q.push("First", 0x4fd1a5u32, 1.0f32)
+    q.push("Second", 0x5b9dffu32, 2.0f32)
+    q.push("Third", 0xffc857u32, 3.0f32)
+    assert q.active_count() == 3u64
+    assert q.items.len() == 3u64
+
+    // Pushing a 4th toast drops the oldest so active count stays capped at max_visible
+    q.push("Fourth", 0xff5c5cu32, 4.0f32)
+    assert q.active_count() == 3u64
+    assert q.items.len() == 3u64
+    assert q.items[0u64].text == "Second"
+    assert q.items[1u64].text == "Third"
+    assert q.items[2u64].text == "Fourth"
+
+    // Step 1.5s: none expired yet (durations 2.0, 3.0, 4.0)
+    q.step(1.5f32)
+    assert q.active_count() == 3u64
+
+    // Step another 0.6s -> age 2.1s expires "Second" (duration 2.0)
+    q.step(0.6f32)
+    assert q.active_count() == 2u64
+    assert q.items[0u64].text == "Third"
+    assert q.items[1u64].text == "Fourth"
+
+    // Non-positive or NaN dt is a no-op
+    q.step(0.0f32)
+    q.step(-1.0f32)
+    assert q.active_count() == 2u64
+
+    // Step past remaining durations -> queue empties cleanly
+    q.step(2.5f32)
+    assert q.active_count() == 0u64
+    assert q.items.len() == 0u64
+}
+
+test "toast_queue respects custom max_visible and defaults invalid duration" {
+    let q = ToastQueue.new()
+    q.max_visible = 2u64
+    q.push("A", 0x4fd1a5u32, 0.0f32)
+    q.push("B", 0x4fd1a5u32, -2.0f32)
+    q.push("C", 0x4fd1a5u32, 1.5f32)
+
+    assert q.active_count() == 2u64
+    assert q.items[0u64].text == "B"
+    assert q.items[0u64].duration == 2.4f32
+    assert q.items[1u64].text == "C"
+    assert q.items[1u64].duration == 1.5f32
+
+    // After 1.6s, C expires while B (default 2.4s) remains
+    q.step(1.6f32)
+    assert q.active_count() == 1u64
+    assert q.items[0u64].text == "B"
+}
+
+// ---------------------------------------------------------------------------
+// ScrollListState + scroll_list tests
+// ---------------------------------------------------------------------------
+
+test "scroll_list_state max_offset and scroll_by clamping" {
+    let s = ScrollListState.new(34.0f32, 136.0f32)
+    assert s.offset == 0.0f32
+    assert s.row_h == 34.0f32
+    assert s.viewport_h == 136.0f32
+    assert s.selected == 0i64
+    assert !s.dragging
+
+    // 10 items * 34 = 340, viewport 136 => max_offset = 204
+    assert s.max_offset(10u64) == 204.0f32
+    // Fewer items than viewport => max_offset = 0
+    assert s.max_offset(3u64) == 0.0f32
+    assert s.max_offset(0u64) == 0.0f32
+
+    // Scroll down within range
+    s.scroll_by(50.0f32, 10u64)
+    assert s.offset == 50.0f32
+
+    // Overshoot past bottom clamps to max_offset
+    s.scroll_by(500.0f32, 10u64)
+    assert s.offset == 204.0f32
+
+    // Overshoot above top clamps to 0
+    s.scroll_by(-999.0f32, 10u64)
+    assert s.offset == 0.0f32
+
+    // Scroll when list fits inside viewport stays at 0
+    s.scroll_by(40.0f32, 3u64)
+    assert s.offset == 0.0f32
+}
+
+test "scroll_list_state visible_range computes exact first and exclusive-last indices" {
+    let s = ScrollListState.new(34.0f32, 136.0f32)
+
+    // Empty list
+    let r_empty = s.visible_range(0u64)
+    assert r_empty.0 == 0u64 && r_empty.1 == 0u64
+
+    // Fewer items than viewport
+    let r_small = s.visible_range(2u64)
+    assert r_small.0 == 0u64 && r_small.1 == 2u64
+
+    // Exact 4 rows aligned at offset 0 -> [0, 4)
+    let r0 = s.visible_range(10u64)
+    assert r0.0 == 0u64 && r0.1 == 4u64
+
+    // Partially scrolled by 10pt -> rows 0..5 partially visible -> [0, 5)
+    s.scroll_by(10.0f32, 10u64)
+    let r1 = s.visible_range(10u64)
+    assert r1.0 == 0u64 && r1.1 == 5u64
+
+    // Exactly 1 row down (offset 34) -> [1, 5)
+    s.offset = 34.0f32
+    let r2 = s.visible_range(10u64)
+    assert r2.0 == 1u64 && r2.1 == 5u64
+
+    // Scrolled all the way to bottom (offset 204) -> [6, 10)
+    s.scroll_by(500.0f32, 10u64)
+    let r_end = s.visible_range(10u64)
+    assert r_end.0 == 6u64 && r_end.1 == 10u64
+}
+
+// ---------------------------------------------------------------------------
+// TextInputState + text_field tests
+// ---------------------------------------------------------------------------
+
+test "text_input_state push_char respects max_len and clear resets value" {
+    let t = TextInputState.new("Hi", "Name", 5u64)
+    assert t.value == "Hi"
+    assert t.placeholder == "Name"
+    assert t.max_len == 5u64
+    assert !t.focused
+
+    t.push_char("!")
+    assert t.value == "Hi!"
+    t.push_char("1234")
+    // Only 2 slots remained ("12"), clipped cleanly at max_len == 5
+    assert t.value == "Hi!12"
+    assert std.text.char_count(t.value) == 5u64
+
+    // Further pushes at cap are ignored
+    t.push_char("X")
+    assert t.value == "Hi!12"
+
+    // Initial string longer than max_len is clamped on construction
+    let t2 = TextInputState.new("abcdef", "", 3u64)
+    assert t2.value == "abc"
+
+    // Clear empties value
+    t.clear()
+    assert t.value == ""
+    t.push_char("Z")
+    assert t.value == "Z"
+}
+
+test "text_input_state backspace is UTF-8 safe across multi-byte characters" {
+    let t = TextInputState.new("", "Tag", 10u64)
+    t.push_char("A")
+    t.push_char("é")   // 2-byte UTF-8
+    t.push_char("日")  // 3-byte UTF-8
+    t.push_char("🚀")  // 4-byte UTF-8
+    assert t.value == "Aé日🚀"
+    assert std.text.char_count(t.value) == 4u64
+
+    t.backspace()
+    assert t.value == "Aé日"
+    assert std.text.char_count(t.value) == 3u64
+
+    t.backspace()
+    assert t.value == "Aé"
+    assert std.text.char_count(t.value) == 2u64
+
+    t.backspace()
+    assert t.value == "A"
+    assert std.text.char_count(t.value) == 1u64
+
+    t.backspace()
+    assert t.value == ""
+
+    // Backspace on empty string is a safe no-op
+    t.backspace()
+    assert t.value == ""
+}
+
+// ---------------------------------------------------------------------------
+// StringTable localization tests
+// ---------------------------------------------------------------------------
+
+test "string_table lookup, overwrite, key fallback, and format_1" {
+    let st = StringTable.new("en-US")
+    assert st.locale == "en-US"
+    assert st.entries.len() == 0u64
+
+    st.set("hud.play", "Play")
+    st.set("hud.score", "Score: {0}")
+    st.set("hud.versus", "{0} vs {0}")
+    assert st.entries.len() == 3u64
+
+    // Direct lookup
+    assert st.get("hud.play") == "Play"
+
+    // Missing key falls back cleanly to key itself
+    assert st.get("hud.missing") == "hud.missing"
+
+    // Overwriting existing key updates in place without duplicating
+    st.set("hud.play", "Start Run")
+    assert st.entries.len() == 3u64
+    assert st.get("hud.play") == "Start Run"
+
+    // format_1 replaces {0} placeholder (single and repeated)
+    assert st.format_1("hud.score", "1250") == "Score: 1250"
+    assert st.format_1("hud.versus", "Bot") == "Bot vs Bot"
+
+    // format_1 on missing key falls back to key (and replaces {0} if present)
+    assert st.format_1("missing.key", "99") == "missing.key"
+    assert st.format_1("Level {0}", "4") == "Level 4"
+}
+
+// ---------------------------------------------------------------------------
+// View rendering tests for toast_overlay, scroll_list, text_field
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum TestWidgetMsg {
+    Select(u64),
+    Scroll(f32),
+    TapField,
+}
+
+test "toast_overlay paints centered stacked pills in non-blocking overlay" {
+    let q = ToastQueue.new()
+    q.push("Checkpoint saved", 0x4fd1a5u32, 2.4f32)
+    q.push("Combo x4!", 0xffc857u32, 2.4f32)
+    q.step(0.4f32)
+
+    let v = ui.View.new<TestWidgetMsg>(128u64, 420.0f32, 840.0f32)
+    v.begin()
+    toast_overlay(mut v, q, 64.0f32)
+
+    assert v.decl.paints.len() == 2u64
+    assert v.decl.paint_texts.len() == 2u64
+    // Second pill is stacked below the first
+    assert v.decl.paints[1u64].mark.at.y > v.decl.paints[0u64].mark.at.y
+    // Horizontally centered around vw / 2 == 210
+    let p0 = v.decl.paints[0u64].mark.at
+    let center_x = p0.x + p0.w * 0.5f32
+    assert center_x > 209.0f32 && center_x < 211.0f32
+}
+
+test "scroll_list and text_field build valid ui.View nodes with scrollbar and caret" {
+    let v = ui.View.new<TestWidgetMsg>(256u64, 420.0f32, 840.0f32)
+    v.begin()
+    let st = styles(mut v)
+
+    let list_state = ScrollListState.new(34.0f32, 136.0f32)
+    list_state.selected = 1i64
+    list_state.scroll_by(34.0f32, 8u64)
+    let items: [str; 8] = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"]
+    scroll_list(
+        mut v,
+        st,
+        "levels",
+        list_state,
+        items,
+        { idx => TestWidgetMsg.Select(idx) },
+        { dy => TestWidgetMsg.Scroll(dy) },
+    )
+
+    // Focused field with text paints a caret rect; unfocused empty field shows placeholder without caret
+    let f1 = TextInputState.new("Alex", "Player name", 16u64)
+    f1.focused = true
+    text_field(mut v, st, "name_focused", f1, .TapField)
+
+    let f2 = TextInputState.new("", "Search...", 16u64)
+    text_field(mut v, st, "name_empty", f2, .TapField)
+
+    assert v.node_count() > 10u64
+    // Scrollbar track + scrollbar thumb (2) + focused caret (1) = 3 paint rects
+    assert v.decl.paints.len() == 3u64
+}
+
+test "scroll_list omits scrollbar thumb when items fit and text_field shows caret when focused empty" {
+    let v = ui.View.new<TestWidgetMsg>(128u64, 420.0f32, 840.0f32)
+    v.begin()
+    let st = styles(mut v)
+
+    let list_state = ScrollListState.new(34.0f32, 136.0f32)
+    let items: [str; 2] = ["Only One", "Only Two"]
+    scroll_list(
+        mut v,
+        st,
+        "short_list",
+        list_state,
+        items,
+        { idx => TestWidgetMsg.Select(idx) },
+        { dy => TestWidgetMsg.Scroll(dy) },
+    )
+
+    let focused_empty = TextInputState.new("", "Type here", 16u64)
+    focused_empty.focused = true
+    text_field(mut v, st, "empty_focused", focused_empty, .TapField)
+
+    // Scrollbar track (1, no thumb since max_offset == 0) + focused empty caret (1) = 2 paint rects
+    assert v.decl.paints.len() == 2u64
+}
