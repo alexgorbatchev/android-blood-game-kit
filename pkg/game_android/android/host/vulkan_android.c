@@ -158,7 +158,8 @@ typedef struct BloodVkFrame {
     VkFence acquire_fence;
     VkBuffer vb;
     VkDeviceMemory vb_mem;
-    void *vb_mapped;
+    void *vb_mapped;   // write only: reading mapped memory back is very slow on some phones
+    VkQuadGpu *quads;  // what the draws are made in; copied behind the pixels of `vb_mapped`
     uint32_t vb_capacity, pixel_capacity;
     VkDescriptorSet pixel_set;
     uint64_t generation;
@@ -1326,23 +1327,18 @@ static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
         f->vb_mem = VK_NULL_HANDLE;
     }
     if (f->vb != VK_NULL_HANDLE) { r->vk.DestroyBuffer(r->device, f->vb, NULL); f->vb = VK_NULL_HANDLE; }
+    free(f->quads);
+    f->quads = NULL;
     f->vb_capacity = 0u;
 }
 
-// Prefer HOST_CACHED while keeping HOST_COHERENT so rotated-card CPU readback
-// avoids uncached memory without requiring explicit flush/invalidate calls.
 static uint32_t vk_pick_vb_memory_type(const VkPhysicalDeviceMemoryProperties *props, uint32_t type_bits) {
     const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const VkMemoryPropertyFlags cached = want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    uint32_t mt = UINT32_MAX;
     uint32_t mcount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
     for (uint32_t i = 0u; i < mcount; i++) {
-        if ((type_bits & (1u << i)) == 0u) continue;
-        VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
-        if ((flags & cached) == cached) return i;
-        if (mt == UINT32_MAX && (flags & want) == want) mt = i;
+        if ((type_bits & (1u << i)) != 0u && (props->memoryTypes[i].propertyFlags & want) == want) return i;
     }
-    return mt;
+    return UINT32_MAX;
 }
 
 static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t needed) {
@@ -1383,8 +1379,15 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
         r->vk.DestroyBuffer(r->device, buf, NULL);
         return false;
     }
+    VkQuadGpu *quads = malloc((size_t)cap * sizeof(VkQuadGpu));
+    if (quads == NULL) {
+        r->vk.UnmapMemory(r->device, mem);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
     vk_destroy_vb(r, f);
-    f->vb = buf; f->vb_mem = mem; f->vb_mapped = mapped_tmp; f->vb_capacity = cap;
+    f->vb = buf; f->vb_mem = mem; f->vb_mapped = mapped_tmp; f->quads = quads; f->vb_capacity = cap;
     f->pixel_capacity = prefix;
     f->generation = 0;
     VkDescriptorBufferInfo info = { .buffer = buf, .range = prefix };
@@ -1430,7 +1433,7 @@ static void vk_set_clip(VkQuadGpu *g, const ClipRect *clips, uint32_t ix) {
 static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws *draws,
     const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt, const ImageInst *images,
     uint32_t nm, const StrokeInst *lines, uint32_t nl, const ClipRect *clips, uint32_t nc) {
-    VkQuadGpu *dst = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    VkQuadGpu *dst = f->quads;
     uint32_t base, ov;
     void *scratch = r->quad_scratch;
     ui_partition_quads_banded(q, nq, nc, scratch, nq, &base, NULL, NULL, &ov, NULL, NULL);
@@ -1607,7 +1610,7 @@ static uint32_t card_grow_dim(uint32_t cur, uint32_t need, uint32_t limit) {
 static void card_scale_fallback_alpha(const BloodVkFrame *f, const VkDraws *draws,
     const BloodVkTextFramePrep *text, uint32_t first, uint32_t last, float alpha) {
     if (!(alpha < 1.0f)) return;
-    VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    VkQuadGpu *q = f->quads;
     uint32_t idx[DRAW_TYPES], t = 0;
     memcpy(idx, draws->first, sizeof(idx));
     for (uint32_t b = 0; b <= last; b++) {
@@ -1681,7 +1684,7 @@ static uint64_t card_localize_and_hash(const BloodVkFrame *f, const VkDraws *dra
     uint32_t first, uint32_t last, float x, float y) {
     uint64_t hash = card_hash(UINT64_C(14695981039346656037), &s, sizeof(s));
     hash = card_hash(hash, &size, sizeof(size));
-    VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    VkQuadGpu *q = f->quads;
     uint32_t idx[DRAW_TYPES], t = 0u;
     memcpy(idx, draws->first, sizeof(idx));
     for (uint32_t b = 0u; b <= last; b++) {
@@ -1777,7 +1780,7 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
         float pad = is_stretch ? 0.0f : 2.0f;
         if (!is_stretch) {
             // Match quad.vert's full shadow support, plus a transparent filter gutter.
-            VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+            VkQuadGpu *q = f->quads;
             uint32_t at = 0u;
             for (uint32_t b = 0u; b <= last; b++) {
                 uint32_t end = at + draws->counts[RECT][b];
@@ -1972,7 +1975,7 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
 
 static bool vk_record_frame(
     BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
-    VkDraws *draws,
+    VkDraws *draws, uint32_t quad_count,
     const BloodVkTextFramePrep *tprep) {
     const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkResult rc = r->vk.ResetCommandPool(r->device, f->cmd_pool, 0u);
@@ -1990,6 +1993,10 @@ static bool vk_record_frame(
     CardRange ranges[VK_MAX_CARDS] = {0};
     Card *c = &r->card;
     uint32_t card_n = card_prepare_all(r, f, draws, tprep, s, ranges);
+    if (f->vb_mapped != NULL && f->quads != NULL) {
+        memcpy((uint8_t *)f->vb_mapped + f->pixel_capacity, f->quads, (size_t)quad_count * sizeof(VkQuadGpu));
+    }
+    blood_vk_text_finish(r->text_pass, frame_idx, tprep);
     bool need_barrier = false;
     for (uint32_t i = 0u; i < card_n; i++) {
         const CardSlot *cs = &c->slots[ranges[i].slot];
@@ -2697,10 +2704,11 @@ static uint64_t blood_vk_present(
     if (nm > BLOOD_VK_MAX_QUADS - nq - nt) nm = BLOOD_VK_MAX_QUADS - nq - nt;
     if (nl > BLOOD_VK_MAX_QUADS - nq - nt - nm) nl = BLOOD_VK_MAX_QUADS - nq - nt - nm;
     uint32_t total = nq + nt + nm + nl;
+    uint32_t quad_count = 0u;
     if (total) {
         if (!vk_ensure_scratch(r, total) || !vk_ensure_vb(r, f, total)) goto drop;
         if (nm) vk_upload_images(f, r->images);
-        (void)vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
+        quad_count = vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }
     BloodVkTextFramePrep tprep = { 0 };
     if (r->text_pass != NULL && !r->text_disabled) {
@@ -2766,7 +2774,7 @@ static uint64_t blood_vk_present(
     }
     r->images_in_flight[img_idx] = f->in_flight;
 
-    if (!vk_record_frame(r, f, r->frame_index, img_idx, &draws, &tprep)) {
+    if (!vk_record_frame(r, f, r->frame_index, img_idx, &draws, quad_count, &tprep)) {
         (void)vk_recover_sync(r, f, false);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;

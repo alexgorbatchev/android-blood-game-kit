@@ -16,6 +16,8 @@ test-host:
     mkdir -p .tmp
     cc -std=c11 -Wall -Wextra -Werror -o .tmp/render_load_test scripts/tests/render_load_test.c -lm
     .tmp/render_load_test
+    cc -std=c11 -Wall -Wextra -Werror -o .tmp/pbr_mips_test scripts/tests/pbr_mips_test.c -lm
+    .tmp/pbr_mips_test
 
 screenshots game="pile3d":
     blood run {{game}}_headless.main --release

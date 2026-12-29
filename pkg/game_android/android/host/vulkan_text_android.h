@@ -80,7 +80,7 @@ typedef struct VkTextQuadGpu {
 } VkTextQuadGpu;
 
 typedef struct BloodVkTextFramePrep {
-    VkTextQuadGpu *vertices;
+    VkTextQuadGpu *vertices;  // in ordinary memory, open to changes until `blood_vk_text_finish`
     uint64_t mask_generation, color_generation;
     uint32_t total_quads;
     uint32_t band_counts[BLOOD_VK_TEXT_BUCKETS];
@@ -122,7 +122,7 @@ BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndr
 // the scale changes.
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale);
 
-// Shape `runs` into `frame_idx`'s vertex buffer and stage any pending dirty atlas rows.
+// Shape `runs` into `out->vertices` and stage any pending dirty atlas rows.
 // Zeroes `*out` on entry. Returns `true` when preparation completes (including when `vt` is
 // `NULL` or unavailable, `nr == 0`, caller input slices are null, or zero quads are emitted).
 // Batches above `BLOOD_ANDROID_ATLAS_MAX_RUNS` are clamped and logged once on Android rather
@@ -140,6 +140,12 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     const ClipRect *clips,
     uint32_t nc,
     BloodVkTextFramePrep *out);
+
+// Copy the finished `prep->vertices` into `frame_idx`'s vertex buffer. Must be called before submit.
+BLOOD_VK_INTERNAL void blood_vk_text_finish(
+    const BloodVkText *vt,
+    uint32_t frame_idx,
+    const BloodVkTextFramePrep *prep);
 
 // Record layout barriers and `vkCmdCopyBufferToImage` for rows `[row_y0, row_y1)`.
 // Must be called before `vkCmdBeginRenderPass`.

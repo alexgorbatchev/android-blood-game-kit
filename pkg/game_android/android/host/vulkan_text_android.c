@@ -65,6 +65,7 @@ struct BloodVkText {
     float measure_scale;
     BloodAndroidTextAtlas *atlas;
     BloodAndroidTextQuad *scratch;
+    VkTextQuadGpu *vertices;  // as long as `scratch`
     uint32_t scratch_cap, dim;
     bool run_cap_logged;
     VtPlane mask, color;
@@ -214,9 +215,16 @@ static bool vt_ensure_scratch(BloodVkText *vt, uint32_t needed) {
     if ((size_t)cap > SIZE_MAX / sizeof(BloodAndroidTextQuad)) return false;
 
     BloodAndroidTextQuad *buf = malloc((size_t)cap * sizeof(BloodAndroidTextQuad));
-    if (buf == NULL) return false;
+    VkTextQuadGpu *vertices = malloc((size_t)cap * sizeof(VkTextQuadGpu));
+    if (buf == NULL || vertices == NULL) {
+        free(buf);
+        free(vertices);
+        return false;
+    }
     free(vt->scratch);
+    free(vt->vertices);
     vt->scratch = buf;
+    vt->vertices = vertices;
     vt->scratch_cap = cap;
     return true;
 }
@@ -499,7 +507,9 @@ BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destr
     blood_android_text_destroy(vt->text);
     vt->text = NULL;
     free(vt->scratch);
+    free(vt->vertices);
     vt->scratch = NULL;
+    vt->vertices = NULL;
     vt->scratch_cap = 0u;
 
     if (safe_to_destroy_gpu && vt->vk.device != VK_NULL_HANDLE) {
@@ -662,7 +672,7 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
         out->upload_y1 = vt->mask.pending_y1;
     }
 
-    VkTextQuadGpu *dst = (VkTextQuadGpu *)f->vb.mapped;
+    VkTextQuadGpu *dst = vt->vertices;
     for (uint32_t i = 0u; i < total; i++) {
         const BloodAndroidTextQuad *src_q = &vt->scratch[i];
         VkTextQuadGpu *g = &dst[i];
@@ -685,6 +695,13 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     if (vt->color_ready) out->color_generation = blood_android_text_atlas_generation(color);
     out->total_quads = total;
     return true;
+}
+
+// Hands the vertices to the GPU. Mapped memory is only ever written: some phones have it uncached.
+BLOOD_VK_INTERNAL void blood_vk_text_finish(
+    const BloodVkText *vt, uint32_t frame_idx, const BloodVkTextFramePrep *prep) {
+    if (vt == NULL || prep->total_quads == 0u || frame_idx >= BLOOD_VK_TEXT_FRAMES) return;
+    memcpy(vt->frames[frame_idx].vb.mapped, prep->vertices, (size_t)prep->total_quads * sizeof(VkTextQuadGpu));
 }
 
 static void vt_upload(const VtPlane *p,

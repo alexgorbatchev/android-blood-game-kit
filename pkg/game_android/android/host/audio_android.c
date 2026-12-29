@@ -2,6 +2,7 @@
 // Loads libaaudio.so dynamically via dlopen so builds require no extra link libraries.
 #include "audio_android.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -57,9 +58,15 @@ typedef aaudio_result_t (*PFN_reqStop)(AAudioStream *);
 typedef aaudio_result_t (*PFN_close)(AAudioStream *);
 
 static void *g_aaudio_lib = NULL;
-static AAudioStream *g_stream = NULL;
+// Starting and closing a stream each took a phone up to 0.2 s, so one worker does both and the UI
+// thread only says what it wants.
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_changed = PTHREAD_COND_INITIALIZER;
+static bool g_has_worker = false;
 static uint32_t g_sample_rate = 48000u;
-static bool g_want_running = false;
+static bool g_want_running = false;  // the app started audio
+static bool g_want_stream = false;   // and it is in front
+static uint32_t g_wants = 0u;        // counts changes, so that a failed start waits for the next one
 
 static PFN_createBuilder p_createBuilder;
 static PFN_deleteBuilder p_deleteBuilder;
@@ -122,11 +129,9 @@ static aaudio_data_callback_result_t aaudio_cb(
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-static bool open_stream(uint32_t sample_rate) {
-    if (g_stream) return true;
-    if (!load_aaudio()) return false;
+static AAudioStream *open_stream(uint32_t sample_rate) {
     AAudioStreamBuilder *b = NULL;
-    if (p_createBuilder(&b) != AAUDIO_OK || !b) return false;
+    if (p_createBuilder(&b) != AAUDIO_OK || !b) return NULL;
     p_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     p_setSampleRate(b, (int32_t)sample_rate);
     p_setChannelCount(b, 2);
@@ -136,47 +141,78 @@ static bool open_stream(uint32_t sample_rate) {
     AAudioStream *s = NULL;
     aaudio_result_t rc = p_openStream(b, &s);
     p_deleteBuilder(b);
-    if (rc != AAUDIO_OK || !s) return false;
+    if (rc != AAUDIO_OK || !s) return NULL;
     if (p_reqStart(s) != AAUDIO_OK) {
         p_close(s);
-        return false;
+        return NULL;
     }
-    g_stream = s;
-    return true;
+    return s;
+}
+
+static void *stream_worker(void *arg) {
+    (void)arg;
+    AAudioStream *stream = NULL;
+    uint32_t done = 0u;
+    (void)pthread_mutex_lock(&g_lock);
+    for (;;) {
+        while (done == g_wants) (void)pthread_cond_wait(&g_changed, &g_lock);
+        done = g_wants;
+        const bool want = g_want_stream, stopped = !g_want_running;
+        const uint32_t rate = g_sample_rate;
+        (void)pthread_mutex_unlock(&g_lock);
+        if (want && !stream) stream = open_stream(rate);
+        if (!want && stream) {
+            p_reqStop(stream);
+            p_close(stream);
+            stream = NULL;
+        }
+        if (stopped) {
+            // Nothing plays any more: drop what is left of the old sound.
+            atomic_store_explicit(&g_read_idx, atomic_load_explicit(&g_write_idx, memory_order_acquire),
+                memory_order_release);
+        }
+        (void)pthread_mutex_lock(&g_lock);
+    }
+    return NULL;
+}
+
+static void want_stream(bool running, bool front) {
+    (void)pthread_mutex_lock(&g_lock);
+    g_want_running = running;
+    g_want_stream = running && front;
+    g_wants++;
+    (void)pthread_cond_signal(&g_changed);
+    (void)pthread_mutex_unlock(&g_lock);
 }
 
 bool game_audio_start(uint32_t sample_rate) {
+    if (!load_aaudio()) return false;
+    if (!g_has_worker) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, stream_worker, NULL) != 0) return false;
+        (void)pthread_detach(worker);
+        g_has_worker = true;
+    }
+    (void)pthread_mutex_lock(&g_lock);
     g_sample_rate = sample_rate > 0u ? sample_rate : 48000u;
-    g_want_running = true;
+    (void)pthread_mutex_unlock(&g_lock);
     atomic_store_explicit(&g_paused, false, memory_order_release);
-    return open_stream(g_sample_rate);
+    want_stream(true, true);
+    return true;
 }
 
 void game_audio_stop(void) {
-    g_want_running = false;
-    if (g_stream) {
-        p_reqStop(g_stream);
-        p_close(g_stream);
-        g_stream = NULL;
-    }
-    atomic_store_explicit(&g_read_idx, 0u, memory_order_release);
-    atomic_store_explicit(&g_write_idx, 0u, memory_order_release);
+    want_stream(false, false);
 }
 
 void game_audio_pause(void) {
     atomic_store_explicit(&g_paused, true, memory_order_release);
-    if (g_stream) {
-        p_reqStop(g_stream);
-        p_close(g_stream);
-        g_stream = NULL;
-    }
+    want_stream(g_want_running, false);
 }
 
 void game_audio_resume(void) {
     atomic_store_explicit(&g_paused, false, memory_order_release);
-    if (g_want_running && !g_stream) {
-        (void)open_stream(g_sample_rate);
-    }
+    want_stream(g_want_running, true);
 }
 
 #else

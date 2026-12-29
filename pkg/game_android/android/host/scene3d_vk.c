@@ -8,6 +8,7 @@
 //   Pass 6:  5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom (1/2..1/32, threshold 2.45)
 //   Pass 7:  Swapchain Final Composite + SSGI + SSR + God-Rays + Optical CA + AgX Punchy + Vignette + Grain + Dither
 #include "scene3d_vk.h"
+#include "pbr_mips.h"
 #include "render_load.h"
 
 #include <math.h>
@@ -43,9 +44,7 @@
 // Six faces, then the blurred mips one by one.
 #define ENV_CUBE_PARTS        (6u + ENV_CUBE_MIPS - 1u)
 #define BLOOM_MIPS            5u
-#define PBR_TEX_DIM           512u
 #define PBR_TEX_LAYERS        8u
-#define PBR_TEX_MIPS          10u
 #define PBR_SLOT_BASE         16u
 #define PBR_SLOT_END          32u
 #define PBR_STAGE_COUNT       18u
@@ -138,9 +137,14 @@ typedef struct CpuMeshSlot {
 } CpuMeshSlot;
 
 typedef struct CpuTexSlot {
-    uint8_t *rgba;
+    uint8_t *rgba;       // material layers: only until `chain` is made of it
     uint32_t width, height;
     uint64_t generation;
+    // Material layers only. `worker` makes `chain` of `rgba`; both belong to it until `made`.
+    uint8_t *chain;
+    pthread_t worker;
+    bool working, is_srgb;
+    _Atomic bool made;
 } CpuTexSlot;
 
 // RGBA half floats: every mip of the detail texture, one level of the others.
@@ -262,7 +266,7 @@ struct Scene3DVk {
     VkPipelineLayout post_single_layout;
     VkPipelineLayout tonemap_layout;
 
-    // Fixed pipelines, written by the compile threads and read once `s3d_pipes_ready` says so
+    // Fixed pipelines, written by the compile threads and read once `s3d_ready` says so
     PipelineCacheVk *pipeline_cache;
     VkPipelineCache cache;
     pthread_t workers[SCENE3D_COMPILE_THREADS];
@@ -628,6 +632,27 @@ void game_render_free_mesh(uint32_t slot) {
     g_cpu_meshes[slot] = (CpuMeshSlot){0};
 }
 
+static void *s3d_chain_worker(void *arg) {
+    CpuTexSlot *t = arg;
+    free(t->chain);
+    t->chain = pbr_build_chain(t->rgba, t->width, t->height, t->is_srgb);
+    free(t->rgba);
+    t->rgba = NULL;
+    atomic_store_explicit(&t->made, true, memory_order_release);
+    return NULL;
+}
+
+static void s3d_join_chain(CpuTexSlot *t) {
+    if (t->working) (void)pthread_join(t->worker, NULL);
+    t->working = false;
+}
+
+// Whether a material layer waits for its worker. Never blocks.
+static bool s3d_chain_pending(CpuTexSlot *t) {
+    if (t->working && atomic_load_explicit(&t->made, memory_order_acquire)) s3d_join_chain(t);
+    return t->working;
+}
+
 uint32_t game_render_upload_texture(
     uint32_t slot, uint32_t width, uint32_t height, const uint8_t *rgba, size_t len) {
     if (slot == 0u || slot >= SCENE3D_MAX_TEXTURES || !rgba || width == 0u || height == 0u ||
@@ -638,11 +663,19 @@ uint32_t game_render_upload_texture(
     uint8_t *copy = malloc(bytes);
     if (!copy) return 0u;
     memcpy(copy, rgba, bytes);
-    free(g_cpu_tex[slot].rgba);
-    g_cpu_tex[slot].rgba = copy;
-    g_cpu_tex[slot].width = width;
-    g_cpu_tex[slot].height = height;
-    g_cpu_tex[slot].generation = ++g_gen_counter;
+    CpuTexSlot *t = &g_cpu_tex[slot];
+    s3d_join_chain(t);
+    free(t->rgba);
+    t->rgba = copy;
+    t->width = width;
+    t->height = height;
+    t->generation = ++g_gen_counter;
+    if (slot >= PBR_SLOT_BASE && slot < PBR_SLOT_END) {
+        t->is_srgb = ((slot - PBR_SLOT_BASE) & 1u) == 0u;
+        atomic_store(&t->made, false);
+        t->working = pthread_create(&t->worker, NULL, s3d_chain_worker, t) == 0;
+        if (!t->working) (void)s3d_chain_worker(t);
+    }
     return slot;
 }
 
@@ -1786,8 +1819,12 @@ static void s3d_stop_compiling(Scene3DVk *s) {
     s->worker_count = 0u;
 }
 
-static bool s3d_pipes_ready(const Scene3DVk *s) {
+static bool s3d_ready(const Scene3DVk *s) {
     if (atomic_load_explicit(&s->pipes_failed, memory_order_acquire)) return false;
+    // The first scene needs all its materials. A later upload shows once it is done.
+    for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END && !s->pbr_arrays_inited; t++) {
+        if (s3d_chain_pending(&g_cpu_tex[t])) return false;
+    }
     return atomic_load_explicit(g_water_on ? &s->pipes_left : &s->core_left, memory_order_acquire) == 0u;
 }
 
@@ -2074,118 +2111,6 @@ static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, ui
     return true;
 }
 
-static void s3d_resample_rgba8_bilinear(
-    const uint8_t *src, uint32_t sw, uint32_t sh,
-    uint8_t *dst, uint32_t dw, uint32_t dh) {
-    if (sw == dw && sh == dh) {
-        memcpy(dst, src, (size_t)dw * (size_t)dh * 4u);
-        return;
-    }
-    for (uint32_t y = 0u; y < dh; y++) {
-        float sy = (((float)y + 0.5f) * (float)sh / (float)dh) - 0.5f;
-        int32_t y0 = (int32_t)floorf(sy);
-        float fy = sy - (float)y0;
-        int32_t y1 = y0 + 1;
-        if (y0 < 0) y0 = 0;
-        if (y0 >= (int32_t)sh) y0 = (int32_t)sh - 1;
-        if (y1 < 0) y1 = 0;
-        if (y1 >= (int32_t)sh) y1 = (int32_t)sh - 1;
-        for (uint32_t x = 0u; x < dw; x++) {
-            float sx = (((float)x + 0.5f) * (float)sw / (float)dw) - 0.5f;
-            int32_t x0 = (int32_t)floorf(sx);
-            float fx = sx - (float)x0;
-            int32_t x1 = x0 + 1;
-            if (x0 < 0) x0 = 0;
-            if (x0 >= (int32_t)sw) x0 = (int32_t)sw - 1;
-            if (x1 < 0) x1 = 0;
-            if (x1 >= (int32_t)sw) x1 = (int32_t)sw - 1;
-
-            const uint8_t *p00 = src + ((size_t)y0 * sw + (size_t)x0) * 4u;
-            const uint8_t *p10 = src + ((size_t)y0 * sw + (size_t)x1) * 4u;
-            const uint8_t *p01 = src + ((size_t)y1 * sw + (size_t)x0) * 4u;
-            const uint8_t *p11 = src + ((size_t)y1 * sw + (size_t)x1) * 4u;
-            uint8_t *out = dst + ((size_t)y * dw + (size_t)x) * 4u;
-            for (int c = 0; c < 4; c++) {
-                float top = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
-                float bot = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
-                float val = top * (1.0f - fy) + bot * fy + 0.5f;
-                if (val < 0.0f) val = 0.0f;
-                if (val > 255.0f) val = 255.0f;
-                out[c] = (uint8_t)val;
-            }
-        }
-    }
-}
-
-static VkDeviceSize s3d_pbr_mip_offsets(VkDeviceSize out_offs[PBR_TEX_MIPS]) {
-    VkDeviceSize off = 0u;
-    for (uint32_t m = 0u; m < PBR_TEX_MIPS; m++) {
-        uint32_t dim = PBR_TEX_DIM >> m;
-        if (dim == 0u) dim = 1u;
-        out_offs[m] = off;
-        off += (VkDeviceSize)dim * (VkDeviceSize)dim * 4u;
-    }
-    return off;
-}
-
-static uint8_t s3d_lin_to_srgb_u8(float lin) {
-    if (lin <= 0.0f) return 0u;
-    if (lin >= 1.0f) return 255u;
-    float s = (lin <= 0.0031308f) ? (lin * 12.92f) : (1.055f * powf(lin, 1.0f / 2.4f) - 0.055f);
-    float v = s * 255.0f + 0.5f;
-    if (v < 0.0f) v = 0.0f;
-    if (v > 255.0f) v = 255.0f;
-    return (uint8_t)v;
-}
-
-static void s3d_build_pbr_mipchain(uint8_t *buf, const VkDeviceSize offs[PBR_TEX_MIPS], bool is_srgb) {
-    static bool s_lut_init = false;
-    static float s_srgb_to_lin[256];
-    if (is_srgb && !s_lut_init) {
-        for (uint32_t i = 0u; i < 256u; i++) {
-            float c = (float)i / 255.0f;
-            s_srgb_to_lin[i] = (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
-        }
-        s_lut_init = true;
-    }
-    for (uint32_t m = 1u; m < PBR_TEX_MIPS; m++) {
-        uint32_t pw = PBR_TEX_DIM >> (m - 1u);
-        uint32_t ph = pw;
-        uint32_t dw = PBR_TEX_DIM >> m;
-        uint32_t dh = dw;
-        if (dw == 0u) dw = 1u;
-        if (dh == 0u) dh = 1u;
-        const uint8_t *src = buf + offs[m - 1u];
-        uint8_t *dst = buf + offs[m];
-        for (uint32_t y = 0u; y < dh; y++) {
-            uint32_t sy0 = y * 2u;
-            uint32_t sy1 = (sy0 + 1u < ph) ? (sy0 + 1u) : sy0;
-            for (uint32_t x = 0u; x < dw; x++) {
-                uint32_t sx0 = x * 2u;
-                uint32_t sx1 = (sx0 + 1u < pw) ? (sx0 + 1u) : sx0;
-                const uint8_t *p00 = src + ((size_t)sy0 * pw + (size_t)sx0) * 4u;
-                const uint8_t *p10 = src + ((size_t)sy0 * pw + (size_t)sx1) * 4u;
-                const uint8_t *p01 = src + ((size_t)sy1 * pw + (size_t)sx0) * 4u;
-                const uint8_t *p11 = src + ((size_t)sy1 * pw + (size_t)sx1) * 4u;
-                uint8_t *o = dst + ((size_t)y * dw + (size_t)x) * 4u;
-                if (is_srgb) {
-                    for (int c = 0; c < 3; c++) {
-                        float avg = 0.25f * (
-                            s_srgb_to_lin[p00[c]] + s_srgb_to_lin[p10[c]] +
-                            s_srgb_to_lin[p01[c]] + s_srgb_to_lin[p11[c]]);
-                        o[c] = s3d_lin_to_srgb_u8(avg);
-                    }
-                    o[3] = (uint8_t)(((uint32_t)p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2u);
-                } else {
-                    for (int c = 0; c < 4; c++) {
-                        o[c] = (uint8_t)(((uint32_t)p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
-                    }
-                }
-            }
-        }
-    }
-}
-
 static void s3d_free_pbr_stage_frame(Scene3DVk *s, uint32_t fi) {
     for (uint32_t k = 0u; k < PBR_STAGE_COUNT; k++) {
         if (s->pbr_stage_buf[fi][k] != VK_NULL_HANDLE) {
@@ -2201,13 +2126,13 @@ static void s3d_free_pbr_stage_frame(Scene3DVk *s, uint32_t fi) {
 
 static void s3d_record_pbr_layer_copy(
     const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer stage_buf,
-    VkImage dst_img, uint32_t layer, const VkDeviceSize offs[PBR_TEX_MIPS]) {
+    VkImage dst_img, uint32_t layer) {
     VkBufferImageCopy regions[PBR_TEX_MIPS];
     memset(regions, 0, sizeof(regions));
     for (uint32_t m = 0u; m < PBR_TEX_MIPS; m++) {
         uint32_t dim = PBR_TEX_DIM >> m;
         if (dim == 0u) dim = 1u;
-        regions[m].bufferOffset = offs[m];
+        regions[m].bufferOffset = (VkDeviceSize)pbr_mip_texels(m) * 4u;
         regions[m].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         regions[m].imageSubresource.mipLevel = m;
         regions[m].imageSubresource.baseArrayLayer = layer;
@@ -2226,15 +2151,14 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
 
     bool need_sync = !s->pbr_arrays_inited;
     for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END; t++) {
-        if (g_cpu_tex[t].generation != s->pbr_gen[t - PBR_SLOT_BASE]) {
+        if (g_cpu_tex[t].generation != s->pbr_gen[t - PBR_SLOT_BASE] && !s3d_chain_pending(&g_cpu_tex[t])) {
             need_sync = true;
             break;
         }
     }
     if (!need_sync) return;
 
-    VkDeviceSize mip_offs[PBR_TEX_MIPS];
-    VkDeviceSize chain_bytes = s3d_pbr_mip_offsets(mip_offs);
+    const VkDeviceSize chain_bytes = (VkDeviceSize)pbr_mip_texels(PBR_TEX_MIPS) * 4u;
 
     if (!s->pbr_arrays_inited) {
         const VkImageMemoryBarrier to_dst[2] = {
@@ -2279,11 +2203,11 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
             for (uint32_t layer = 0u; layer < PBR_TEX_LAYERS; layer++) {
                 uint32_t t_alb = PBR_SLOT_BASE + layer * 2u;
                 uint32_t t_orm = t_alb + 1u;
-                if (g_cpu_tex[t_alb].rgba == NULL) {
-                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][16u], s->pbr_albedo_image, layer, mip_offs);
+                if (g_cpu_tex[t_alb].chain == NULL) {
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][16u], s->pbr_albedo_image, layer);
                 }
-                if (g_cpu_tex[t_orm].rgba == NULL) {
-                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][17u], s->pbr_ormh_image, layer, mip_offs);
+                if (g_cpu_tex[t_orm].chain == NULL) {
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][17u], s->pbr_ormh_image, layer);
                 }
             }
         }
@@ -2292,17 +2216,14 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
             uint32_t idx = t - PBR_SLOT_BASE;
             uint32_t layer = idx / 2u;
             bool is_ormh = (idx & 1u) != 0u;
-            if (g_cpu_tex[t].rgba != NULL && g_cpu_tex[t].width > 0u && g_cpu_tex[t].height > 0u) {
+            if (g_cpu_tex[t].chain != NULL) {
                 void *mapped = NULL;
                 if (s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                         &s->pbr_stage_buf[fi][idx], &s->pbr_stage_mem[fi][idx], &mapped)) {
-                    uint8_t *dst_u8 = (uint8_t *)mapped;
-                    s3d_resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].width, g_cpu_tex[t].height,
-                        dst_u8, PBR_TEX_DIM, PBR_TEX_DIM);
-                    s3d_build_pbr_mipchain(dst_u8, mip_offs, !is_ormh);
+                    memcpy(mapped, g_cpu_tex[t].chain, (size_t)chain_bytes);
                     s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][idx]);
                     s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][idx],
-                        is_ormh ? s->pbr_ormh_image : s->pbr_albedo_image, layer, mip_offs);
+                        is_ormh ? s->pbr_ormh_image : s->pbr_albedo_image, layer);
                     if (is_ormh) s->pbr_ormh_mask |= (1u << layer);
                     else s->pbr_albedo_mask |= (1u << layer);
                     s->pbr_gen[idx] = g_cpu_tex[t].generation;
@@ -2336,18 +2257,15 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
     } else {
         for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END; t++) {
             uint32_t idx = t - PBR_SLOT_BASE;
-            if (g_cpu_tex[t].generation == s->pbr_gen[idx]) continue;
+            if (g_cpu_tex[t].generation == s->pbr_gen[idx] || s3d_chain_pending(&g_cpu_tex[t])) continue;
             uint32_t layer = idx / 2u;
             bool is_ormh = (idx & 1u) != 0u;
-            if (g_cpu_tex[t].rgba != NULL && g_cpu_tex[t].width > 0u && g_cpu_tex[t].height > 0u) {
+            if (g_cpu_tex[t].chain != NULL) {
                 VkImage target_img = is_ormh ? s->pbr_ormh_image : s->pbr_albedo_image;
                 void *mapped = NULL;
                 if (s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                         &s->pbr_stage_buf[fi][idx], &s->pbr_stage_mem[fi][idx], &mapped)) {
-                    uint8_t *dst_u8 = (uint8_t *)mapped;
-                    s3d_resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].width, g_cpu_tex[t].height,
-                        dst_u8, PBR_TEX_DIM, PBR_TEX_DIM);
-                    s3d_build_pbr_mipchain(dst_u8, mip_offs, !is_ormh);
+                    memcpy(mapped, g_cpu_tex[t].chain, (size_t)chain_bytes);
                     s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][idx]);
 
                     const VkImageMemoryBarrier to_dst = {
@@ -2361,7 +2279,7 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
                     s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0u, 0u, NULL, 0u, NULL, 1u, &to_dst);
 
-                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][idx], target_img, layer, mip_offs);
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][idx], target_img, layer);
 
                     const VkImageMemoryBarrier to_read = {
                         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -4031,12 +3949,13 @@ static void s3d_record_mirror(
         offsets[m] = cursor[m] = total;
         total += counts[m];
     }
-    Scene3DInstance *dst = s->mirror_inst_mapped[fi];
+    static Scene3DInstance dst[SCENE3D_MAX_INSTANCES];
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         if (vis[i] != 0u) dst[cursor[g_insts[i].shape & 0xFFu]++] = g_insts[i];
     }
     if (alpha_count > 1u) s3d_sort_alpha_desc(alpha, alpha_count);
     for (uint32_t i = 0u; i < alpha_count; i++) dst[total + i] = g_insts[alpha[i].src_idx];
+    memcpy(s->mirror_inst_mapped[fi], dst, (size_t)(total + alpha_count) * sizeof(*dst));
 
     const float quality = fminf(g_water_params[WATER_PARAM_MIRROR], 1.0f);
     const VkExtent2D ext = {
@@ -4087,7 +4006,7 @@ void scene3d_vk_record(
     if (!s || img_idx >= s->fb_count || s->swapchain_pass == VK_NULL_HANDLE ||
         s->tonemap_pipeline == VK_NULL_HANDLE || s->hdr_fb == VK_NULL_HANDLE) return;
     uint32_t fi = frame_idx % SCENE3D_FRAMES;
-    s->scene_shown = s3d_pipes_ready(s);
+    s->scene_shown = s3d_ready(s);
     if (s->scene_shown && s->shown_frames < SHOWN_FRAMES) s->shown_frames++;
     g_status = s->scene_shown ? SCENE3D_READY
         : atomic_load_explicit(&s->pipes_failed, memory_order_acquire) ? SCENE3D_FAILED : SCENE3D_LOADING;
@@ -4155,7 +4074,8 @@ void scene3d_vk_record(
         opaque_total += total_opaque_counts[m];
         vis_opaque_total += vis_opaque_counts[m];
     }
-    Scene3DInstance *dst = s->inst_mapped[fi];
+    // The passes below read the packed list many times, which mapped memory is too slow for.
+    static Scene3DInstance dst[SCENE3D_MAX_INSTANCES];
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         uint32_t m = g_insts[i].shape & 0xFFu;
         if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
@@ -4173,6 +4093,7 @@ void scene3d_vk_record(
     }
     const uint32_t water_offset = opaque_total + alpha_count;
     for (uint32_t i = 0u; i < water_count; i++) dst[water_offset + i] = g_insts[water_idx[i]];
+    memcpy(s->inst_mapped[fi], dst, (size_t)(water_offset + water_count) * sizeof(*dst));
 
     bool draw_sky = g_atmo.sky_params[0] > 0.5f;
     bool want_shadows = g_cam.eye[3] > 0.5f;
@@ -4371,7 +4292,7 @@ void scene3d_vk_record(
                 c_op_cursor[m] = c_op_total;
                 c_op_total += c_op_counts[m];
             }
-            Scene3DInstance *cdst = s->cube_inst_mapped[fi];
+            static Scene3DInstance cdst[SCENE3D_MAX_INSTANCES];
             for (uint32_t i = 0u; i < g_inst_count; i++) {
                 uint32_t m = g_insts[i].shape & 0xFFu;
                 if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
@@ -4386,6 +4307,7 @@ void scene3d_vk_record(
             for (uint32_t i = 0u; i < c_alpha_count; i++) {
                 cdst[c_op_total + i] = g_insts[c_alpha_items[i].src_idx];
             }
+            memcpy(s->cube_inst_mapped[fi], cdst, (size_t)(c_op_total + c_alpha_count) * sizeof(*cdst));
 
             // 3a. Capture all 6 faces into mip 0
             uint32_t cube_flags = (want_shadows ? 8u : 0u)
@@ -4753,7 +4675,8 @@ void scene3d_vk_record(
             if (sl > 1e-4f) {
                 sx /= sl; sy /= sl; sz /= sl;
                 // Compute camera forward direction from inv_view_proj (exact Metal parity)
-                const float *inv = s->ubo_mapped[fi]->inv_view_proj;
+                float inv[16];
+                (void)s3d_invert_mat4(g_cam.view_proj, inv);
                 float w0 = (inv[15] >= 0.0f) ? fmaxf(inv[15], 1e-5f) : fminf(inv[15], -1e-5f);
                 float p0x = inv[12] / w0, p0y = inv[13] / w0, p0z = inv[14] / w0;
                 float c1w = inv[11] * 0.9f + inv[15];
