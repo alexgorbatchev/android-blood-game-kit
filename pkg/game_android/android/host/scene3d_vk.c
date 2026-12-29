@@ -27,6 +27,9 @@
 #define POINT_ATLAS_W         (POINT_TILE_DIM * 6u)
 #define POINT_ATLAS_H         (POINT_TILE_DIM * SCENE3D_MAX_POINT_LIGHTS)
 #define ENV_CUBE_DIM          128u
+// Set 2 of the water pipelines, after the uniforms and the uploaded textures.
+#define WATER_BIND_SCENE  (1u + SCENE3D_WATER_TEXTURES)
+#define WATER_BIND_MIRROR (2u + SCENE3D_WATER_TEXTURES)
 #define ENV_CUBE_MIPS         5u
 #define BLOOM_MIPS            5u
 #define PBR_TEX_DIM           512u
@@ -207,6 +210,16 @@ struct Scene3DVk {
     float *water_ubo_mapped[SCENE3D_FRAMES];
     VkDescriptorSet water_sets[SCENE3D_FRAMES];
     GpuWaterTex water_tex[SCENE3D_FRAMES][SCENE3D_WATER_TEXTURES];
+    bool water_targets_bound[SCENE3D_FRAMES];
+
+    // The planar reflection of the water: its own instances, uniforms and set 0.
+    VkBuffer mirror_ubo_buf[SCENE3D_FRAMES];
+    VkDeviceMemory mirror_ubo_mem[SCENE3D_FRAMES];
+    FrameUbo *mirror_ubo_mapped[SCENE3D_FRAMES];
+    VkBuffer mirror_inst_vb[SCENE3D_FRAMES];
+    VkDeviceMemory mirror_inst_mem[SCENE3D_FRAMES];
+    Scene3DInstance *mirror_inst_mapped[SCENE3D_FRAMES];
+    VkDescriptorSet mirror_frame_sets[SCENE3D_FRAMES];
     Retired retired[SCENE3D_FRAMES];
 
     // Fixed render passes & pipeline layouts
@@ -214,6 +227,7 @@ struct Scene3DVk {
     VkRenderPass shadow_pass;
     VkRenderPass cube_capture_pass;
     VkRenderPass hdr_pass;
+    VkRenderPass hdr_load_pass;
     VkRenderPass post_write_pass;
     VkRenderPass bloom_add_pass;
 
@@ -239,6 +253,7 @@ struct Scene3DVk {
     VkPipeline prefilter_pipeline;
     VkPipeline gtao_pipeline;
     VkPipeline gtao_blur_pipeline;
+    VkPipeline scene_copy_pipeline;
     VkPipeline ssr_pipeline;
     VkPipeline ssr_blur_pipeline;
     VkPipeline ssgi_pipeline;
@@ -304,8 +319,10 @@ struct Scene3DVk {
     VkFormat color_format;
     bool encoded;
 
-    // Swapchain-extent-dependent targets (Passes 4, 5, 5B, 6, 7)
-    VkExtent2D extent;
+    // Swapchain-extent-dependent targets (Passes 4, 5, 5B, 6, 7). `extent` is what the scene is drawn
+    // at: the size of the swapchain times `scale`.
+    VkExtent2D extent, out_extent;
+    float scale;
     VkImage hdr_color_image;
     VkDeviceMemory hdr_color_mem;
     VkImageView hdr_color_view;
@@ -316,6 +333,24 @@ struct Scene3DVk {
     VkDeviceMemory hdr_depth_mem;
     VkImageView hdr_depth_view;
     VkFramebuffer hdr_fb;
+
+    // What the water shows besides itself, made when a scene first has water: a copy of the scene
+    // behind it (rgb, a = world height) and the scene mirrored in it.
+    VkImage scene_copy_image;
+    VkDeviceMemory scene_copy_mem;
+    VkImageView scene_copy_view;
+    VkFramebuffer scene_copy_fb;
+    VkExtent2D mirror_extent;
+    VkImage mirror_image;
+    VkDeviceMemory mirror_mem;
+    VkImageView mirror_view;
+    VkImage mirror_nr_image;
+    VkDeviceMemory mirror_nr_mem;
+    VkImageView mirror_nr_view;
+    VkImage mirror_depth_image;
+    VkDeviceMemory mirror_depth_mem;
+    VkImageView mirror_depth_view;
+    VkFramebuffer mirror_fb;
 
     VkExtent2D ao_extent;
     VkImage gtao_raw_image;
@@ -389,6 +424,10 @@ static CpuMeshSlot g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
+static float g_render_scale = 1.0f;
+// The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
+#define WATER_PARAM_REFRACTION (13u * 4u + 2u)
+#define WATER_PARAM_MIRROR     (14u * 4u)
 static bool g_water_on = false;
 static uint64_t g_gen_counter = 1u;
 
@@ -445,9 +484,23 @@ static uint16_t s3d_half_from_float(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
 }
 
+uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len);
+
+// Share of the screen's resolution at which the scene is drawn. The interface keeps all of it.
+void game_render_set_scale(float scale) {
+    if (!(scale > 0.0f)) return;
+    g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
+}
+
 void game_render_set_water(const float *params, size_t count) {
     g_water_on = params && count == SCENE3D_WATER_PARAMS;
-    if (g_water_on) memcpy(g_water_params, params, sizeof(g_water_params));
+    if (!g_water_on) return;
+    memcpy(g_water_params, params, sizeof(g_water_params));
+    // Drifting foam and boat trails are optional: without an upload they stay blank.
+    static const float blank[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t k = SCENE3D_WATER_FOAM; k < SCENE3D_WATER_TEXTURES; k++) {
+        if (!g_cpu_water_tex[k].half_rgba) (void)game_render_upload_water_texture(k, 1u, 1u, blank, 4u);
+    }
 }
 
 static size_t s3d_water_tex_texels(uint32_t w, uint32_t h, uint32_t mips) {
@@ -1351,7 +1404,7 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
 
     // 3. Main HDR Render Pass (Pass 4: HDR color + MRT #1 Normal/Roughness/Refl GBuffer + D32 depth all stored as shader-read for Passes 5-7)
     {
-        const VkAttachmentDescription atts[3] = {
+        VkAttachmentDescription atts[3] = {
             {
                 .format = HDR_COLOR_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1384,7 +1437,7 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
             .colorAttachmentCount = 2u, .pColorAttachments = crefs,
             .pDepthStencilAttachment = &dref,
         };
-        const VkSubpassDependency deps[2] = {
+        VkSubpassDependency deps[2] = {
             {
                 .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0u,
                 .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1407,6 +1460,15 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
             .dependencyCount = 2u, .pDependencies = deps,
         };
         if (s->vk.CreateRenderPass(s->device, &rpci, NULL, &s->hdr_pass) != VK_SUCCESS) return false;
+
+        // The same targets, continued after the scene behind the water has been copied.
+        for (uint32_t i = 0u; i < 3u; i++) {
+            atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            atts[i].initialLayout = atts[i].finalLayout;
+        }
+        deps[0].dstStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        if (s->vk.CreateRenderPass(s->device, &rpci, NULL, &s->hdr_load_pass) != VK_SUCCESS) return false;
     }
 
     // 4. Post Write Render Pass (Prefilter, GTAO, GTAO Blur, Bloom Downsample)
@@ -1583,6 +1645,10 @@ static bool s3d_init_fixed_passes_and_pipelines(Scene3DVk *s) {
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_gtao_blur_frag_spv, sizeof(k_scene3d_gtao_blur_frag_spv),
             false, false, 1u, &s->gtao_blur_pipeline)) return false;
+    if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
+            k_scene3d_scene_copy_frag_spv, sizeof(k_scene3d_scene_copy_frag_spv),
+            false, false, 1u, &s->scene_copy_pipeline)) return false;
     if (!s3d_create_fullscreen_pipeline(s, s->post_write_pass, s->post3_layout,
             k_scene3d_fullscreen_vert_spv, sizeof(k_scene3d_fullscreen_vert_spv),
             k_scene3d_ssr_frag_spv, sizeof(k_scene3d_ssr_frag_spv),
@@ -2244,6 +2310,8 @@ static void s3d_sync_resources(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
     }
 }
 
+static bool s3d_ensure_water_targets(Scene3DVk *s, VkCommandBuffer cmd);
+
 static void s3d_free_water_tex(const Scene3DVk *s, GpuWaterTex *t) {
     if (t->stage_mapped) s->vk.UnmapMemory(s->device, t->stage_mem);
     if (t->stage_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, t->stage_mem, NULL);
@@ -2319,6 +2387,24 @@ static bool s3d_sync_water(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) {
     if (!g_water_on) return false;
     for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) {
         if (!s3d_sync_water_tex(s, cmd, fi, k)) return false;
+    }
+    if (!s3d_ensure_water_targets(s, cmd)) return false;
+    if (!s->water_targets_bound[fi]) {
+        const VkDescriptorImageInfo infos[2] = {
+            { s->linear_clamp_sampler, s->scene_copy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { s->linear_clamp_sampler, s->mirror_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        };
+        VkWriteDescriptorSet wrs[2];
+        for (uint32_t i = 0u; i < 2u; i++) {
+            wrs[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->water_sets[fi], .dstBinding = i == 0u ? WATER_BIND_SCENE : WATER_BIND_MIRROR,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[i],
+            };
+        }
+        s->vk.UpdateDescriptorSets(s->device, 2u, wrs, 0u, NULL);
+        s->water_targets_bound[fi] = true;
     }
     memcpy(s->water_ubo_mapped[fi], g_water_params, sizeof(g_water_params));
     return true;
@@ -2494,15 +2580,19 @@ Scene3DVk *scene3d_vk_create(
             .bindingCount = 8u, .pBindings = tmbinds,
         };
         const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-        const VkDescriptorSetLayoutBinding wbinds[4] = {
+        const VkDescriptorSetLayoutBinding wbinds[1u + SCENE3D_WATER_TEXTURES + 2u] = {
             { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, both, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
             { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
             { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+            { 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+            { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, both, NULL },
+            { WATER_BIND_SCENE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { WATER_BIND_MIRROR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         const VkDescriptorSetLayoutCreateInfo wlci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 4u, .pBindings = wbinds,
+            .bindingCount = 1u + SCENE3D_WATER_TEXTURES + 2u, .pBindings = wbinds,
         };
         if (s->vk.CreateDescriptorSetLayout(device, &wlci, NULL, &s->water_set_layout) != VK_SUCCESS ||
             s->vk.CreateDescriptorSetLayout(device, &flci, NULL, &s->frame_set_layout) != VK_SUCCESS ||
@@ -2564,7 +2654,7 @@ Scene3DVk *scene3d_vk_create(
         }
     }
 
-    // Descriptor Pool (69 sets allocated once: 26 UBO + 155 combined image samplers)
+    // Descriptor Pool (71 sets allocated once: 28 UBO + 173 combined image samplers)
     {
         const VkDescriptorPoolSize psizes[2] = {
             { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
@@ -2677,6 +2767,18 @@ Scene3DVk *scene3d_vk_create(
         };
         s->vk.UpdateDescriptorSets(device, 1u, &wwr, 0u, NULL);
 
+        void *mum = NULL, *mim = NULL;
+        if (!s3d_create_buffer(s, sizeof(FrameUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                &s->mirror_ubo_buf[i], &s->mirror_ubo_mem[i], &mum) ||
+            !s3d_create_buffer(s, (VkDeviceSize)SCENE3D_MAX_INSTANCES * sizeof(Scene3DInstance),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &s->mirror_inst_vb[i], &s->mirror_inst_mem[i], &mim) ||
+            s->vk.AllocateDescriptorSets(device, &fai, &s->mirror_frame_sets[i]) != VK_SUCCESS) {
+            scene3d_vk_destroy(s); return NULL;
+        }
+        s->mirror_ubo_mapped[i] = (FrameUbo *)mum;
+        s->mirror_inst_mapped[i] = (Scene3DInstance *)mim;
+        s3d_write_frame_set(s, s->mirror_frame_sets[i], s->mirror_ubo_buf[i], s->env_cube_view);
+
         // 6 dedicated UBOs + frame sets for Pass 3 cubemap faces
         for (uint32_t f = 0u; f < 6u; f++) {
             void *cum = NULL;
@@ -2757,6 +2859,78 @@ Scene3DVk *scene3d_vk_create(
     return s;
 }
 
+static void s3d_free_target(const Scene3DVk *s, VkImage *image, VkDeviceMemory *mem, VkImageView *view) {
+    if (*view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, *view, NULL);
+    if (*image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, *image, NULL);
+    if (*mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, *mem, NULL);
+    *view = VK_NULL_HANDLE; *image = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+}
+
+static void s3d_free_water_targets(Scene3DVk *s) {
+    if (s->scene_copy_fb != VK_NULL_HANDLE) s->vk.DestroyFramebuffer(s->device, s->scene_copy_fb, NULL);
+    if (s->mirror_fb != VK_NULL_HANDLE) s->vk.DestroyFramebuffer(s->device, s->mirror_fb, NULL);
+    s->scene_copy_fb = VK_NULL_HANDLE;
+    s->mirror_fb = VK_NULL_HANDLE;
+    s3d_free_target(s, &s->scene_copy_image, &s->scene_copy_mem, &s->scene_copy_view);
+    s3d_free_target(s, &s->mirror_image, &s->mirror_mem, &s->mirror_view);
+    s3d_free_target(s, &s->mirror_nr_image, &s->mirror_nr_mem, &s->mirror_nr_view);
+    s3d_free_target(s, &s->mirror_depth_image, &s->mirror_depth_mem, &s->mirror_depth_view);
+    for (uint32_t i = 0u; i < SCENE3D_FRAMES; i++) s->water_targets_bound[i] = false;
+}
+
+static bool s3d_create_target(
+    const Scene3DVk *s, VkExtent2D ext, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+    VkImage *image, VkDeviceMemory *mem, VkImageView *view) {
+    return s3d_create_image_2d(s, ext.width, ext.height, 1u, 1u, 0u, format, usage, image, mem) &&
+        s3d_create_view(s, *image, VK_IMAGE_VIEW_TYPE_2D, format, aspect, 0u, 1u, 0u, 1u, view);
+}
+
+static bool s3d_ensure_water_targets(Scene3DVk *s, VkCommandBuffer cmd) {
+    if (s->mirror_fb != VK_NULL_HANDLE) return true;
+    const VkImageUsageFlags color = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    s->mirror_extent = s->ao_extent;
+    if (!s3d_create_target(s, s->extent, HDR_COLOR_FORMAT, color | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &s->scene_copy_image, &s->scene_copy_mem, &s->scene_copy_view) ||
+        !s3d_create_target(s, s->mirror_extent, HDR_COLOR_FORMAT, color | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &s->mirror_image, &s->mirror_mem, &s->mirror_view) ||
+        !s3d_create_target(s, s->mirror_extent, HDR_COLOR_FORMAT, color,
+            VK_IMAGE_ASPECT_COLOR_BIT, &s->mirror_nr_image, &s->mirror_nr_mem, &s->mirror_nr_view) ||
+        !s3d_create_target(s, s->mirror_extent, s->depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, &s->mirror_depth_image, &s->mirror_depth_mem, &s->mirror_depth_view)) {
+        s3d_free_water_targets(s); return false;
+    }
+    const VkFramebufferCreateInfo copy_ci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = s->post_write_pass, .attachmentCount = 1u, .pAttachments = &s->scene_copy_view,
+        .width = s->extent.width, .height = s->extent.height, .layers = 1u,
+    };
+    const VkImageView atts[3] = { s->mirror_view, s->mirror_nr_view, s->mirror_depth_view };
+    const VkFramebufferCreateInfo mirror_ci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = s->cube_capture_pass, .attachmentCount = 3u, .pAttachments = atts,
+        .width = s->mirror_extent.width, .height = s->mirror_extent.height, .layers = 1u,
+    };
+    if (s->vk.CreateFramebuffer(s->device, &copy_ci, NULL, &s->scene_copy_fb) != VK_SUCCESS ||
+        s->vk.CreateFramebuffer(s->device, &mirror_ci, NULL, &s->mirror_fb) != VK_SUCCESS) {
+        s3d_free_water_targets(s); return false;
+    }
+    // The water set names both images even in a frame that writes neither.
+    VkImageMemoryBarrier bars[2];
+    for (uint32_t i = 0u; i < 2u; i++) {
+        bars[i] = (VkImageMemoryBarrier){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = i == 0u ? s->scene_copy_image : s->mirror_image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        };
+    }
+    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u, 0u, NULL, 0u, NULL, 2u, bars);
+    return true;
+}
+
 void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (!s) return;
     if (s->framebuffers) {
@@ -2801,6 +2975,7 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (s->gtao_raw_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->gtao_raw_image, NULL); s->gtao_raw_image = VK_NULL_HANDLE; }
     if (s->gtao_raw_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->gtao_raw_mem, NULL); s->gtao_raw_mem = VK_NULL_HANDLE; }
 
+    s3d_free_water_targets(s);
     if (s->hdr_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->hdr_fb, NULL); s->hdr_fb = VK_NULL_HANDLE; }
     if (s->hdr_depth_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->hdr_depth_view, NULL); s->hdr_depth_view = VK_NULL_HANDLE; }
     if (s->hdr_depth_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->hdr_depth_image, NULL); s->hdr_depth_image = VK_NULL_HANDLE; }
@@ -2813,12 +2988,20 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (s->hdr_color_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->hdr_color_mem, NULL); s->hdr_color_mem = VK_NULL_HANDLE; }
 }
 
+bool scene3d_vk_wants_rescale(const Scene3DVk *s) { return s && s->framebuffers && s->scale != g_render_scale; }
+
 bool scene3d_vk_on_swapchain(
     Scene3DVk *s, const VkImageView *color_views, uint32_t image_count,
-    VkExtent2D extent, VkFormat color_format, bool encoded) {
-    if (!s || !color_views || image_count == 0u || extent.width == 0u || extent.height == 0u) return false;
+    VkExtent2D out_extent, VkFormat color_format, bool encoded) {
+    if (!s || !color_views || image_count == 0u || out_extent.width == 0u || out_extent.height == 0u) return false;
     scene3d_vk_destroy_swapchain(s);
     s->encoded = encoded;
+    s->scale = g_render_scale;
+    s->out_extent = out_extent;
+    const VkExtent2D extent = {
+        (uint32_t)fmaxf(roundf((float)out_extent.width * s->scale), 1.0f),
+        (uint32_t)fmaxf(roundf((float)out_extent.height * s->scale), 1.0f),
+    };
     s->extent = extent;
     if (!s3d_ensure_swapchain_pipeline(s, color_format)) return false;
 
@@ -2942,7 +3125,7 @@ bool scene3d_vk_on_swapchain(
         const VkFramebufferCreateInfo fbci = {
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
             .renderPass = s->swapchain_pass, .attachmentCount = 1u, .pAttachments = &color_views[i],
-            .width = extent.width, .height = extent.height, .layers = 1u,
+            .width = out_extent.width, .height = out_extent.height, .layers = 1u,
         };
         if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->framebuffers[i]) != VK_SUCCESS) {
             scene3d_vk_destroy_swapchain(s); return false;
@@ -3133,6 +3316,16 @@ void scene3d_vk_destroy(Scene3DVk *s) {
             s->vk.FreeMemory(s->device, s->water_ubo_mem[i], NULL);
         }
         if (s->water_ubo_buf[i] != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->water_ubo_buf[i], NULL);
+        if (s->mirror_ubo_mem[i] != VK_NULL_HANDLE) {
+            if (s->mirror_ubo_mapped[i]) s->vk.UnmapMemory(s->device, s->mirror_ubo_mem[i]);
+            s->vk.FreeMemory(s->device, s->mirror_ubo_mem[i], NULL);
+        }
+        if (s->mirror_ubo_buf[i] != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->mirror_ubo_buf[i], NULL);
+        if (s->mirror_inst_mem[i] != VK_NULL_HANDLE) {
+            if (s->mirror_inst_mapped[i]) s->vk.UnmapMemory(s->device, s->mirror_inst_mem[i]);
+            s->vk.FreeMemory(s->device, s->mirror_inst_mem[i], NULL);
+        }
+        if (s->mirror_inst_vb[i] != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->mirror_inst_vb[i], NULL);
         if (s->cube_inst_mem[i] != VK_NULL_HANDLE) {
             if (s->cube_inst_mapped[i]) s->vk.UnmapMemory(s->device, s->cube_inst_mem[i]);
             s->vk.FreeMemory(s->device, s->cube_inst_mem[i], NULL);
@@ -3213,6 +3406,7 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->ssgi_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssgi_blur_pipeline, NULL);
     if (s->ssgi_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssgi_pipeline, NULL);
     if (s->ssr_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_blur_pipeline, NULL);
+    if (s->scene_copy_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->scene_copy_pipeline, NULL);
     if (s->ssr_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_pipeline, NULL);
     if (s->gtao_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_blur_pipeline, NULL);
     if (s->gtao_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_pipeline, NULL);
@@ -3231,6 +3425,7 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->swapchain_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->swapchain_pass, NULL);
     if (s->bloom_add_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->bloom_add_pass, NULL);
     if (s->post_write_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->post_write_pass, NULL);
+    if (s->hdr_load_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->hdr_load_pass, NULL);
     if (s->hdr_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->hdr_pass, NULL);
     if (s->cube_capture_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->cube_capture_pass, NULL);
     if (s->shadow_pass != VK_NULL_HANDLE) s->vk.DestroyRenderPass(s->device, s->shadow_pass, NULL);
@@ -3655,6 +3850,100 @@ static void s3d_init_fixed_layouts_once(Scene3DVk *s, VkCommandBuffer cmd) {
     s->fixed_layouts_init = true;
 }
 
+// The camera as the still water at y = 0 mirrors it. `clip_vp` is `flat_vp` with its near plane laid
+// just under the water, so nothing below the surface gets into the reflection.
+static void s3d_mirror_matrices(const float vp[16], float flat_vp[16], float clip_vp[16]) {
+    memcpy(flat_vp, vp, sizeof(float) * 16u);
+    for (int r = 0; r < 4; r++) flat_vp[4 + r] = -vp[4 + r];
+    memcpy(clip_vp, flat_vp, sizeof(float) * 16u);
+    float inv[16];
+    if (!s3d_invert_mat4(flat_vp, inv)) return;
+    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f };
+    float c[4];  // the plane in clip space
+    for (int k = 0; k < 4; k++) c[k] = plane[1] * inv[k * 4 + 1] + plane[3] * inv[k * 4 + 3];
+    const float corner[4] = { c[0] < 0.0f ? -1.0f : 1.0f, c[1] < 0.0f ? -1.0f : 1.0f, 1.0f, 1.0f };
+    float q[4];  // the far corner of the view on the visible side
+    for (int r = 0; r < 4; r++) {
+        q[r] = inv[r] * corner[0] + inv[4 + r] * corner[1] + inv[8 + r] * corner[2] + inv[12 + r] * corner[3];
+    }
+    const float reach = plane[1] * q[1] + plane[3] * q[3];
+    if (reach <= 1e-6f) return;
+    for (int k = 0; k < 4; k++) clip_vp[k * 4 + 2] = plane[k] / reach;
+}
+
+// Draws the scene as the still water at y = 0 mirrors it. The part of the target in use follows
+// the mirror quality, which the water shader reads from the same parameter.
+static void s3d_record_mirror(
+    Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, const float light_vp[16], uint32_t flags) {
+    float flat_vp[16], clip_vp[16];
+    s3d_mirror_matrices(g_cam.view_proj, flat_vp, clip_vp);
+    S3DFrustum frustum;
+    s3d_extract_frustum(flat_vp, &frustum);
+
+    uint32_t counts[SCENE3D_MAX_MESHES] = {0}, offsets[SCENE3D_MAX_MESHES], cursor[SCENE3D_MAX_MESHES];
+    static uint8_t vis[SCENE3D_MAX_INSTANCES];
+    static S3DAlphaSortItem alpha[SCENE3D_MAX_INSTANCES];
+    uint32_t alpha_count = 0u, total = 0u;
+    const float eye[3] = { g_cam.eye[0], -g_cam.eye[1], g_cam.eye[2] };
+    for (uint32_t i = 0u; i < g_inst_count; i++) {
+        const uint32_t m = g_insts[i].shape & 0xFFu;
+        vis[i] = 0u;
+        if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE ||
+            !s3d_instance_visible(&frustum, &g_insts[i])) continue;
+        if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+            const float dx = g_insts[i].pos[0] - eye[0], dy = g_insts[i].pos[1] - eye[1], dz = g_insts[i].pos[2] - eye[2];
+            alpha[alpha_count++] = (S3DAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
+        } else {
+            vis[i] = 1u;
+            counts[m]++;
+        }
+    }
+    for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+        offsets[m] = cursor[m] = total;
+        total += counts[m];
+    }
+    Scene3DInstance *dst = s->mirror_inst_mapped[fi];
+    for (uint32_t i = 0u; i < g_inst_count; i++) {
+        if (vis[i] != 0u) dst[cursor[g_insts[i].shape & 0xFFu]++] = g_insts[i];
+    }
+    if (alpha_count > 1u) s3d_sort_alpha_desc(alpha, alpha_count);
+    for (uint32_t i = 0u; i < alpha_count; i++) dst[total + i] = g_insts[alpha[i].src_idx];
+
+    const float quality = fminf(g_water_params[WATER_PARAM_MIRROR], 1.0f);
+    const VkExtent2D ext = {
+        (uint32_t)fmaxf((float)s->mirror_extent.width * quality, 1.0f),
+        (uint32_t)fmaxf((float)s->mirror_extent.height * quality, 1.0f),
+    };
+    s3d_fill_common_ubo(s->mirror_ubo_mapped[fi], flat_vp, light_vp, eye, flags, ext, s->pbr_layer_mask);
+    memcpy(s->mirror_ubo_mapped[fi]->view_proj, clip_vp, sizeof(clip_vp));
+
+    const VkClearValue clears[3] = {
+        { .color = { .float32 = { g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f } } },
+        { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 0.0f } } },
+        { .depthStencil = { 1.0f, 0u } },
+    };
+    const VkRenderPassBeginInfo rp = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = s->cube_capture_pass, .framebuffer = s->mirror_fb,
+        .renderArea = { .extent = s->mirror_extent },
+        .clearValueCount = 3u, .pClearValues = clears,
+    };
+    const VkViewport vp = { 0.0f, 0.0f, (float)s->mirror_extent.width * quality, (float)s->mirror_extent.height * quality, 0.0f, 1.0f };
+    const VkRect2D sc = { .extent = ext };
+    s->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+    s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
+    s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
+        0u, 1u, &s->mirror_frame_sets[fi], 0u, NULL);
+    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
+    s3d_draw_fullscreen_tri(s, cmd);
+    s3d_draw_opaque(s, cmd, s->mirror_inst_vb[fi], dst, offsets, counts,
+        s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
+    s3d_draw_alpha(s, cmd, s->mirror_inst_vb[fi], dst, total, alpha_count,
+        s->pipeline_layout, s->cube_pipeline_alpha);
+    s->vk.CmdEndRenderPass(cmd);
+}
+
 // --- 7-Pass Frame Recording ---
 
 void scene3d_vk_record(
@@ -4018,6 +4307,10 @@ void scene3d_vk_record(
         | (pt_shadows_ready ? 128u : 0u);
     s3d_fill_common_ubo(s->ubo_mapped[fi], g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent, s->pbr_layer_mask);
 
+    if (water_on && water_count > 0u && draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f) {
+        s3d_record_mirror(s, cmd, fi, light_vp, main_flags & ~7u);
+    }
+
     // =========================================================================
     // PASS 4: Full-Res Main HDR + MRT #1 Normal/Roughness/Refl GBuffer + D32F
     // =========================================================================
@@ -4056,6 +4349,31 @@ void scene3d_vk_record(
             }
             s3d_draw_opaque(s, cmd, s->inst_vb[fi], dst, opaque_offsets, vis_opaque_counts,
                 layout, s->pipeline, water_on ? s->shore_pipeline : VK_NULL_HANDLE);
+            if (water_on && water_count > 0u && g_water_params[WATER_PARAM_REFRACTION] > 0.0f) {
+                // The water bends what lies behind it, so take a copy of that and go on.
+                s->vk.CmdEndRenderPass(cmd);
+                const VkRenderPassBeginInfo copy_bi = {
+                    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                    .renderPass = s->post_write_pass, .framebuffer = s->scene_copy_fb,
+                    .renderArea = { .extent = s->extent },
+                };
+                s->vk.CmdBeginRenderPass(cmd, &copy_bi, VK_SUBPASS_CONTENTS_INLINE);
+                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->scene_copy_pipeline);
+                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                    0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+                s3d_draw_fullscreen_tri(s, cmd);
+                s->vk.CmdEndRenderPass(cmd);
+                const VkRenderPassBeginInfo load_bi = {
+                    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                    .renderPass = s->hdr_load_pass, .framebuffer = s->hdr_fb,
+                    .renderArea = { .extent = s->extent },
+                };
+                s->vk.CmdBeginRenderPass(cmd, &load_bi, VK_SUBPASS_CONTENTS_INLINE);
+                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                    0u, 1u, &s->frame_sets[fi], 0u, NULL);
+                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                    2u, 1u, &s->water_sets[fi], 0u, NULL);
+            }
             if (water_on && water_count > 0u) {
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->water_pipeline);
                 for (uint32_t i = 0u; i < water_count; i++) {
@@ -4302,11 +4620,11 @@ void scene3d_vk_record(
         const VkRenderPassBeginInfo trp = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = s->swapchain_pass, .framebuffer = s->framebuffers[img_idx],
-            .renderArea = { .extent = s->extent },
+            .renderArea = { .extent = s->out_extent },
             .clearValueCount = 1u, .pClearValues = &clear,
         };
-        const VkViewport vp = { 0.0f, 0.0f, (float)s->extent.width, (float)s->extent.height, 0.0f, 1.0f };
-        const VkRect2D sc = { .extent = s->extent };
+        const VkViewport vp = { 0.0f, 0.0f, (float)s->out_extent.width, (float)s->out_extent.height, 0.0f, 1.0f };
+        const VkRect2D sc = { .extent = s->out_extent };
         s->vk.CmdBeginRenderPass(cmd, &trp, VK_SUBPASS_CONTENTS_INLINE);
         s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
         s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);

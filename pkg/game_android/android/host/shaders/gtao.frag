@@ -142,6 +142,8 @@ void main() {
     }
 
     float ao = pow(clamp(1.0 - (occ * (1.0 / 8.0)) * 1.18, 0.0, 1.0), 1.35);
+    // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
+    ao = mix(ao, 1.0, smoothstep(60.0, 140.0, cam_dist));
 
     // 2. 6-Tap Screen-Space Contact Shadow March (~0.45m along primary directional light — exact Metal v5 parity)
     float contact_vis = 1.0;

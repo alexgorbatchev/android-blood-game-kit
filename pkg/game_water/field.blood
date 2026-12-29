@@ -1,7 +1,7 @@
 namespace game_water
 
-/// Wakes, splashes and foam on a square window of water. Solid cells send waves back, so posts,
-/// rocks and walls need nothing more than `add_solid`.
+/// Wakes, splashes and foam on a square window of water. Solid cells send waves back, so posts and
+/// rocks need nothing more than `add_post`, and other shapes `add_solid`.
 pub struct WakeField {
     pub n: u64
     pub x0: f32
@@ -20,11 +20,29 @@ pub struct WakeField {
     pub foam: Vec<f32>
     /// 0 is open water, 1 is solid, 2 is water next to something solid.
     pub kind: Vec<u8>
+    /// Foam that posts always hold, 0..1.
+    pub rest: Vec<f32>
+    pub posts: Vec<Post> = []
     pub flow_x: Vec<f32>
     pub flow_z: Vec<f32>
     pub flows: bool = false
     pub scratch: Vec<f32>
     pub debt: f32 = 0.0f32
+}
+
+/// Something round that stands in the water.
+@derive(Copy)
+pub struct Post {
+    pub x: f32
+    pub z: f32
+    pub radius: f32
+    /// Direction out to sea. Foam gathers on that side and trails off on the other.
+    pub sea_x: f32 = 0.6f32
+    pub sea_z: f32 = 0.8f32
+    /// Strength of the foam round it. Above 1 the foam closes into a ring.
+    pub rings: f32 = 1.0f32
+    /// Length of the two streaks behind it, 0..1.
+    pub streaks: f32 = 1.0f32
 }
 
 /// A floating body as the field sees it.
@@ -52,6 +70,7 @@ pub fn WakeField.new(n: u64, center_x: f32, center_z: f32, size: f32) -> WakeFie
         velocity: Vec.filled(n * n, 0.0f32),
         foam: Vec.filled(n * n, 0.0f32),
         kind: Vec.filled(n * n, 0u8),
+        rest: Vec.filled(n * n, 0.0f32),
         flow_x: Vec.filled(n * n, 0.0f32),
         flow_z: Vec.filled(n * n, 0.0f32),
         scratch: Vec.filled(n * n, 0.0f32),
@@ -62,7 +81,8 @@ pub fn WakeField.size(f: WakeField) -> f32 {
     f.cell * (f.n - 1u64).to_f32()
 }
 
-/// Marks everything where `solid(x, z)` is true as an obstacle, on top of earlier ones.
+/// Marks everything where `solid(x, z)` is true as an obstacle, on top of earlier ones. `follow`
+/// drops these obstacles; posts come along.
 pub fn WakeField.add_solid(mut f: WakeField, solid: (f32, f32) -> bool) {
     let n = f.n
     for j in 0u64..n {
@@ -72,6 +92,50 @@ pub fn WakeField.add_solid(mut f: WakeField, solid: (f32, f32) -> bool) {
             }
         }
     }
+    f.find_rims()
+}
+
+/// Stands a post in the water.
+pub fn WakeField.add_post(mut f: WakeField, p: Post) {
+    f.posts.push(p)
+    f.stamp(p)
+    f.find_rims()
+}
+
+/// Marks the cells of a post and the foam round it.
+fn WakeField.stamp(mut f: WakeField, p: Post) {
+    // Above unit strength, breaking surf wraps onto the sheltered side.
+    let wrap = ramp(1.0f32, 2.0f32, p.rings)
+    let long = 1.55f32 * p.streaks
+    let reach = p.radius + (if long > 2.0f32 { long } else { 2.0f32 })
+    let side = f.size()
+    if p.x + reach < f.x0 || p.z + reach < f.z0 || p.x - reach > f.x0 + side || p.z - reach > f.z0 + side { return }
+    let (i0, i1) = span(f.x0, f.cell, f.n, p.x, reach)
+    let (j0, j1) = span(f.z0, f.cell, f.n, p.z, reach)
+    for j in j0..=j1 {
+        let b = f.z0 + j.to_f32() * f.cell - p.z
+        for i in i0..=i1 {
+            let a = f.x0 + i.to_f32() * f.cell - p.x
+            let c = j * f.n + i
+            let gap = (a * a + b * b).sqrt() - p.radius
+            if gap < 0.0f32 { f.kind[c] = 1u8 }
+            let face = a * p.sea_x + b * p.sea_z
+            let arc = (1.0f32 - ramp(0.045f32 + wrap * 0.21f32, 0.26f32 + wrap * 0.38f32, gap)) *
+                mix(ramp(-0.04f32, p.radius * 0.6f32, face), 0.72f32, wrap)
+            let edge = ((a * p.sea_z - b * p.sea_x).abs() - p.radius).abs()
+            let streak = if face < 0.0f32 && long > 0.0f32 {
+                0.66f32 * (1.0f32 - ramp(0.02f32, 0.16f32, edge)) * (1.0f32 - ramp(0.0f32, long, -face))
+            } else {
+                0.0f32
+            }
+            let foam = clamp01(if arc * p.rings > streak { arc * p.rings } else { streak })
+            if foam > f.rest[c] { f.rest[c] = foam }
+        }
+    }
+}
+
+fn WakeField.find_rims(mut f: WakeField) {
+    let n = f.n
     for j in 1u64..(n - 1u64) {
         for i in 1u64..(n - 1u64) {
             let c = j * n + i
@@ -95,19 +159,27 @@ pub fn WakeField.set_flow(mut f: WakeField, map: WaterMap, scale: f32) {
     }
 }
 
-/// Moves the window so that (x, z) is near its middle. Waves stay where they are in the world.
-/// Obstacles do not move along, so use this on open water only.
-pub fn WakeField.follow(mut f: WakeField, x: f32, z: f32) {
+/// Moves the window so that (x, z) is near its middle, once that is a few cells away. Waves and
+/// posts stay where they are in the world. True when the window moved: a current from `set_flow`
+/// then needs setting again.
+pub fn WakeField.follow(mut f: WakeField, x: f32, z: f32) -> bool {
     let half = f.size() * 0.5f32
     let di = ((x - half - f.x0) / f.cell).round().to_i32()
     let dj = ((z - half - f.z0) / f.cell).round().to_i32()
     let slack = f.n.to_i32() / 16
-    if di.abs() < slack && dj.abs() < slack { return }
+    if di.abs() < slack && dj.abs() < slack { return false }
     shift(mut f.height, mut f.scratch, f.n, di, dj)
     shift(mut f.velocity, mut f.scratch, f.n, di, dj)
     shift(mut f.foam, mut f.scratch, f.n, di, dj)
     f.x0 += di.to_f32() * f.cell
     f.z0 += dj.to_f32() * f.cell
+    for c in 0u64..f.kind.len() {
+        f.kind[c] = 0u8
+        f.rest[c] = 0.0f32
+    }
+    for k in 0u64..f.posts.len() { f.stamp(f.posts[k]) }
+    f.find_rims()
+    true
 }
 
 fn shift(mut v: Vec<f32>, mut scratch: Vec<f32>, n: u64, di: i32, dj: i32) {
@@ -146,6 +218,23 @@ pub fn WakeField.splash(mut f: WakeField, x: f32, z: f32, radius: f32, strength:
             let g = (-(dx * dx + dz * dz) * 2.0f32).exp()
             f.height[c] = f.height[c] - g * strength
             f.foam[c] = clamp01(f.foam[c] + g * strength * 5.0f32)
+        }
+    }
+}
+
+/// Pushes the water down under a disc for one step of `dt`, without foam: the bow of a slow boat.
+pub fn WakeField.press(mut f: WakeField, x: f32, z: f32, radius: f32, strength: f32, dt: f32) {
+    if strength <= 0.0f32 { return }
+    let (i0, i1) = span(f.x0, f.cell, f.n, x, radius * 2.0f32)
+    let (j0, j1) = span(f.z0, f.cell, f.n, z, radius * 2.0f32)
+    let push = strength * dt * 60.0f32
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let c = j * f.n + i
+            if f.kind[c] == 1u8 { continue }
+            let dx = (f.x0 + i.to_f32() * f.cell - x) / radius
+            let dz = (f.z0 + j.to_f32() * f.cell - z) / radius
+            f.height[c] = f.height[c] - push * (-(dx * dx + dz * dz) * 2.0f32).exp()
         }
     }
 }
@@ -274,7 +363,9 @@ fn substep(mut f: WakeField, contact_foam: f32, incident: (f32, f32) -> f32) {
             let h = (f.height[c] + f.velocity[c]) * calm
             f.height[c] = if h > 0.35f32 { 0.35f32 } else if h < -0.35f32 { -0.35f32 } else { h }
             f.velocity[c] = f.velocity[c] * calm
-            f.foam[c] = f.foam[c] * foam_keep * calm
+            let old = f.foam[c] * foam_keep * calm
+            let held = f.rest[c] * contact_foam * calm
+            f.foam[c] = if held > old { held } else { old }
         }
     }
     if f.flows { carry_foam(mut f) }

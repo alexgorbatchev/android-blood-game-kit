@@ -32,11 +32,22 @@ pub struct WaterLook {
     pub swell: f32 = 0.0f32
     /// Depth (m) at which the swell reaches its full height.
     pub swell_depth: f32 = 8.0f32
-    pub reflection: f32 = 0.35f32
+    /// Strength of reflections. 1 is what physics asks for, more is art.
+    pub reflection: f32 = 1.0f32
+    /// How much of a mirror still water becomes, even seen from above, 0..1.
+    pub mirror_boost: f32 = 0.35f32
     pub glitter: f32 = 1.0f32
+    /// Splits the glitter into small sparks on capillary waves, 0..1.
+    pub fine_glitter: f32 = 0.0f32
     pub scatter: f32 = 0.6f32
     pub shore_foam: f32 = 0.5f32
     pub wake_foam: f32 = 0.8f32
+    /// How soon thin foam breaks up. Below 1 it holds together longer.
+    pub foam_erosion: f32 = 1.0f32
+    /// Foam round the posts that `Water.add_post` stands in the water. Above 1 it closes into rings.
+    pub post_rings: f32 = 1.0f32
+    /// Length of the foam streaks behind those posts, 0..1.
+    pub post_streaks: f32 = 1.0f32
     /// Height of the breaking waves. 0.35 is a lake on a breezy day.
     pub surf_amplitude: f32 = 0.35f32
     /// Distance (m) that an average wave runs up the sand. 0 turns the film off.
@@ -56,7 +67,50 @@ pub struct WaterLook {
     pub scenery_distance: f32 = 60.0f32
     /// Grain on `MAT_SHORE` ground, 0..1.
     pub sand_grain: f32 = 1.0f32
+    /// Steady rain, 0..1: rings on the water and wet ground.
+    pub rain: f32 = 0.0f32
+    /// Short chop that covers the water whatever the wind, 0..1.
+    pub chop: f32 = 0.0f32
+    /// How much a cat's paw on glassy water shimmers in the colour of the sky, 0..1.
+    pub paw_shimmer: f32 = 1.0f32
+    /// Clear tropical water, 0..1: the bed keeps its light and loses its red first.
+    pub clarity: f32 = 0.0f32
+    /// Light in the churn of a wake at night.
+    pub wake_glow: f32 = 0.0f32
+    pub glow: u32 = 0x4fd8c8u32
+    /// Share of the longest range that the rings round a hexagon travel, 0.1..1.
+    pub ring_life: f32 = 0.35f32
 }
+
+/// What the renderer spends on the water. The look stays the same, the detail in it changes.
+@derive(Copy)
+pub struct WaterQuality {
+    /// Resolution of the mirror image, 0..1. At 0 the water reflects the sky and what the
+    /// screen-space reflections find.
+    pub mirror: f32 = 1.0f32
+    /// Bends what lies below the surface. Otherwise the water blends over it.
+    pub refraction: bool = true
+    /// Foam where the water meets anything that stands in it.
+    pub contact_foam: bool = true
+    /// Foam that drifts with the surf, instead of foam that each wave lights in place.
+    pub drifting_foam: bool = true
+    /// Capillary waves with their own glitter, whatever the look asks for.
+    pub capillaries: bool = false
+    /// Light through the waves and on the bed.
+    pub light_effects: bool = true
+}
+
+pub fn WaterQuality.low() -> WaterQuality {
+    WaterQuality { mirror: 0.0f32, refraction: false, contact_foam: false, drifting_foam: false, light_effects: false }
+}
+
+pub fn WaterQuality.medium() -> WaterQuality {
+    WaterQuality { mirror: 0.6f32, contact_foam: false }
+}
+
+pub fn WaterQuality.high() -> WaterQuality { WaterQuality {} }
+
+pub fn WaterQuality.ultra() -> WaterQuality { WaterQuality { capillaries: true } }
 
 pub fn WaterLook.lake() -> WaterLook {
     WaterLook { calm: 0.82f32, shore_foam: 0.78f32 }
@@ -141,6 +195,9 @@ pub struct CalmDerived {
     pub shininess: f32
     pub swell: f32
     pub glass: f32
+    /// How far waves push the mirror image about, and how much they blur it.
+    pub distort: f32
+    pub blur: f32
 }
 
 pub fn derive_calm(calm: f32) -> CalmDerived {
@@ -152,6 +209,8 @@ pub fn derive_calm(calm: f32) -> CalmDerived {
         shininess: 900.0f32 - 760.0f32 * ramp(0.0f32, 1.0f32, w),
         swell: ramp(0.05f32, 1.0f32, w),
         glass: 1.0f32 - ramp(0.0f32, 0.45f32, w),
+        distort: 0.25f32 + 0.95f32 * ramp(0.0f32, 1.0f32, w),
+        blur: 1.0f32 + 1.8f32 * ramp(0.0f32, 0.6f32, w),
     }
 }
 
@@ -173,5 +232,68 @@ pub fn surf_forcing(look: WaterLook) -> SurfForcing {
         strength,
         frequency: 0.35f32 + 0.65f32 * strength.sqrt(),
         height: 0.05f32 * look.surf_amplitude * strength / 0.35f32,
+    }
+}
+
+fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let from = ((a >> shift) & 0xFFu32).to_f32()
+        let to = ((b >> shift) & 0xFFu32).to_f32()
+        out |= (mix(from, to, t) + 0.5f32).to_u32() << shift
+    }
+    out
+}
+
+/// A look on the way from `a` to `b`. The wind turns the short way round.
+pub fn WaterLook.blend(a: WaterLook, b: WaterLook, t: f32) -> WaterLook {
+    if t <= 0.0f32 { return a }
+    if t >= 1.0f32 { return b }
+    let turn = (b.wind_deg - a.wind_deg + 540.0f32).rem_euclid(360.0f32) - 180.0f32
+    WaterLook {
+        calm: mix(a.calm, b.calm, t),
+        deep: blend_rgb(a.deep, b.deep, t),
+        shallow: blend_rgb(a.shallow, b.shallow, t),
+        sheet: blend_rgb(a.sheet, b.sheet, t),
+        sheet_amount: mix(a.sheet_amount, b.sheet_amount, t),
+        absorb: mix(a.absorb, b.absorb, t),
+        shelf: mix(a.shelf, b.shelf, t),
+        open_depth: mix(a.open_depth, b.open_depth, t),
+        wind: mix(a.wind, b.wind, t),
+        wind_deg: a.wind_deg + turn * t,
+        wind_waves: mix(a.wind_waves, b.wind_waves, t),
+        fetch: mix(a.fetch, b.fetch, t),
+        shelter: mix(a.shelter, b.shelter, t),
+        ripple_scale: mix(a.ripple_scale, b.ripple_scale, t),
+        swell: mix(a.swell, b.swell, t),
+        swell_depth: mix(a.swell_depth, b.swell_depth, t),
+        reflection: mix(a.reflection, b.reflection, t),
+        mirror_boost: mix(a.mirror_boost, b.mirror_boost, t),
+        glitter: mix(a.glitter, b.glitter, t),
+        fine_glitter: mix(a.fine_glitter, b.fine_glitter, t),
+        foam_erosion: mix(a.foam_erosion, b.foam_erosion, t),
+        scatter: mix(a.scatter, b.scatter, t),
+        shore_foam: mix(a.shore_foam, b.shore_foam, t),
+        wake_foam: mix(a.wake_foam, b.wake_foam, t),
+        post_rings: mix(a.post_rings, b.post_rings, t),
+        post_streaks: mix(a.post_streaks, b.post_streaks, t),
+        surf_amplitude: mix(a.surf_amplitude, b.surf_amplitude, t),
+        surf_run: mix(a.surf_run, b.surf_run, t),
+        surf_reach: mix(a.surf_reach, b.surf_reach, t),
+        surf_period: mix(a.surf_period, b.surf_period, t),
+        surf_set_period: mix(a.surf_set_period, b.surf_set_period, t),
+        distant_swell: mix(a.distant_swell, b.distant_swell, t),
+        flow: mix(a.flow, b.flow, t),
+        caustics: mix(a.caustics, b.caustics, t),
+        scenery: mix(a.scenery, b.scenery, t),
+        scenery_distance: mix(a.scenery_distance, b.scenery_distance, t),
+        sand_grain: mix(a.sand_grain, b.sand_grain, t),
+        rain: mix(a.rain, b.rain, t),
+        chop: mix(a.chop, b.chop, t),
+        paw_shimmer: mix(a.paw_shimmer, b.paw_shimmer, t),
+        clarity: mix(a.clarity, b.clarity, t),
+        wake_glow: mix(a.wake_glow, b.wake_glow, t),
+        glow: blend_rgb(a.glow, b.glow, t),
+        ring_life: mix(a.ring_life, b.ring_life, t),
     }
 }

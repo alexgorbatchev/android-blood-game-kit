@@ -43,11 +43,13 @@ extern "C" {
 #define SCENE3D_MAX_INSTANCES    2048u
 #define SCENE3D_MAX_POINT_LIGHTS 4u
 #define SCENE3D_FRAMES           2u
-#define SCENE3D_WATER_PARAMS     128u
-#define SCENE3D_WATER_TEXTURES   3u
+#define SCENE3D_WATER_PARAMS     192u
+#define SCENE3D_WATER_TEXTURES   5u
 #define SCENE3D_WATER_DETAIL     0u
 #define SCENE3D_WATER_MAP        1u
 #define SCENE3D_WATER_FIELD      2u
+#define SCENE3D_WATER_FOAM       3u
+#define SCENE3D_WATER_TRAIL      4u
 
 typedef struct Scene3DVertex {
     float pos[3];
@@ -162,6 +164,10 @@ bool scene3d_vk_on_swapchain(
     VkFormat color_format,
     bool encoded);
 
+// True when `game_render_set_scale` asked for another resolution than the targets have. The caller
+// waits for the device and calls `scene3d_vk_on_swapchain` again.
+bool scene3d_vk_wants_rescale(const Scene3DVk *s);
+
 void scene3d_vk_destroy_swapchain(Scene3DVk *s);
 void scene3d_vk_destroy(Scene3DVk *s);
 
@@ -176,6 +182,7 @@ void scene3d_vk_record(
 void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, size_t count);
 void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
 void game_render_set_atmosphere(const Scene3DAtmosphere *atmo);
+void game_render_set_scale(float scale);
 void game_render_clear(void);
 uint32_t game_render_upload_mesh(
     uint32_t slot,

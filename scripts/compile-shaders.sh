@@ -32,6 +32,7 @@ declare -a NAMES=(
     "bloom_down.frag:k_scene3d_bloom_down_frag_spv"
     "bloom_up.frag:k_scene3d_bloom_up_frag_spv"
     "tonemap.frag:k_scene3d_tonemap_frag_spv"
+    "scene_copy.frag:k_scene3d_scene_copy_frag_spv"
     "water.vert:k_scene3d_water_vert_spv"
     "water.frag:k_scene3d_water_frag_spv"
     "shore.frag:k_scene3d_shore_frag_spv"

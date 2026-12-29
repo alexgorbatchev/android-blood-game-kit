@@ -251,3 +251,208 @@ test "meshes face up and fit their index type" {
     assert ny > 0.0f32
     assert g[40u64].normal[0] < 0.0f32
 }
+
+fn faces_up(v: [game_render.Scene3DVertex], i: [u16]) -> bool {
+    for t in 0u64..(i.len() / 3u64) {
+        let a = v[i[t * 3u64].to_u64()].pos
+        let b = v[i[t * 3u64 + 1u64].to_u64()].pos
+        let c = v[i[t * 3u64 + 2u64].to_u64()].pos
+        if (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]) <= 0.0f32 { return false }
+    }
+    true
+}
+
+test "a strip of ground faces up whichever way its rows run" {
+    let offsets: [f32; 4] = [-3.0f32, -1.0f32, 0.5f32, 4.0f32]
+    for ends in [(0.0f32, 10.0f32), (10.0f32, -10.0f32)] {
+        let (z0, z1) = ends
+        let (v, i) = ground_strip(offsets, 5u64, z0, z1, { z => 0.2f32 * z }, { x, _z => 0.3f32 * x }, { _x, y, _z => [y, 0.0f32] })
+        assert v.len() == 24u64 && i.len() == 90u64
+        assert faces_up(v, i)
+        for p in v { assert p.normal[1] > 0.9f32 && p.normal[0] < 0.0f32 }
+    }
+}
+
+test "surf stays under the share of the depth at which waves break" {
+    let look = WaterLook.sea()
+    let top = surf_forcing(look).height
+    let broke = false
+    for i in 0u32..400u32 {
+        let cycles = i.to_f32() * 0.037f32
+        let s = surf_state(look, top, 0.4f32, 0.1f32, 0.0f32, 0.3f32, 0.2f32, cycles, 0.5f32)
+        assert s.height.abs() <= 0.42f32 * 0.1f32 * 2.0f32
+        assert s.crest >= 0.0f32 && s.crest <= 1.0f32
+        if s.crest > 0.5f32 { broke = true }
+    }
+    assert broke
+    assert surf_state(look, top, look.surf_reach + 1.0f32, 5.0f32, 0.0f32, 0.0f32, 0.0f32, 3.3f32, 0.5f32).height == 0.0f32
+}
+
+test "a bore runs up, turns and drains without a jump" {
+    let run = 1.6f32
+    let (top, peak) = bore_front(0.99999f32 * CROWDING * run, 1.0f32, run)
+    assert near(top, run, 1e-3f32)
+    let last = 0.0f32
+    for i in 0u32..300u32 {
+        let age = i.to_f32() * 0.01f32
+        let (front, _) = bore_front(age, 1.0f32, run)
+        assert front >= 0.0f32 && front <= run + 1e-4f32
+        assert (front - last).abs() < 0.05f32
+        let speed = bore_speed(age, 1.0f32, run, peak)
+        assert if age < peak { speed >= 0.0f32 } else { speed <= 0.0f32 }
+        last = front
+    }
+    assert last == 0.0f32
+}
+
+test "water laps at a post, dies out with distance and needs waves" {
+    let bodies: [Body; 1] = [Body { x: 1.0f32, z: 2.0f32, radius: 0.5f32, reflect: 1.0f32 }]
+    let by_post = 0.0f32
+    for i in 0u32..100u32 {
+        let c = i.to_f32() * 0.05f32
+        let h = lap_height(bodies, 1.6f32, 2.0f32, 2.0f32, 0.1f32, 1.0f32, c, c).abs()
+        if h > by_post { by_post = h }
+        assert lap_height(bodies, 30.0f32, 2.0f32, 2.0f32, 0.1f32, 1.0f32, c, c) == 0.0f32
+        assert lap_height(bodies, 1.6f32, 2.0f32, 2.0f32, 0.0f32, 1.0f32, c, c) == 0.0f32
+        assert lap_height(bodies, 1.6f32, 2.0f32, 0.0f32, 0.1f32, 1.0f32, c, c) == 0.0f32
+    }
+    assert by_post > 0.005f32 && by_post < 0.5f32
+}
+
+test "a hexagon's outline is zero at its corners and sides" {
+    assert near(hexagon_distance(2.0f32, 0.0f32, 2.0f32), 0.0f32, 1e-4f32)
+    assert near(hexagon_distance(0.0f32, 1.7320508f32, 2.0f32), 0.0f32, 1e-4f32)
+    assert near(hexagon_distance(0.0f32, 2.7320508f32, 2.0f32), 1.0f32, 1e-4f32)
+    assert hexagon_distance(0.3f32, -0.2f32, 2.0f32) < 0.0f32
+}
+
+fn straight_run(speed: f32) -> FoamTrail {
+    let t = FoamTrail.new(128u64, 24.0f32, 0.5f32, 1.0f32)
+    for i in 0u32..120u32 {
+        t.sail(0.0f32, i.to_f32() * speed / 60.0f32, 0.0f32, 0.016666668f32)
+    }
+    move t
+}
+
+test "only a fast boat leaves a trail, and it lies behind the boat" {
+    let slow = 0.0f32
+    let s = straight_run(1.0f32)
+    let q = straight_run(5.0f32)
+    let ahead = 0.0f32
+    let behind = 0.0f32
+    for j in 0u64..q.n {
+        let z = q.z0 + (j.to_f32() + 0.5f32) * q.cell
+        for i in 0u64..q.n {
+            let o = (j * q.n + i) * 4u64 + 3u64
+            slow += s.texels[o]
+            if z > 9.92f32 + 1.8f32 { ahead += q.texels[o] } else { behind += q.texels[o] }
+        }
+    }
+    assert slow == 0.0f32
+    assert ahead == 0.0f32
+    assert behind > 10.0f32
+}
+
+test "the trail fades out at its rim, so no line of foam shows there" {
+    let t = straight_run(5.0f32)
+    let row = t.n * 4u64
+    for j in 1u64..(t.n - 1u64) {
+        for i in 1u64..(t.n - 1u64) {
+            let o = j * row + i * 4u64
+            if t.texels[o + 3u64] == 0.0f32 { continue }
+            for q in [o - 4u64, o + 4u64, o - row, o + row] { assert t.texels[q + 2u64] != 0.0f32 }
+        }
+    }
+}
+
+test "drifting foam is born in the surf and stays by the shore" {
+    let look = WaterLook.sea()
+    let m = island_map()
+    let f = FoamMap.new(96u64, 0.0f32, 0.0f32, 24.0f32)
+    let cycles = 0.0f32
+    for _ in 0u32..240u32 {
+        cycles += 0.01f32
+        f.step(m, look, 0.016666668f32, cycles)
+    }
+    let mass = 0.0f32
+    for j in 0u64..f.n {
+        for i in 0u64..f.n {
+            let o = (j * f.n + i) * 4u64
+            let amount = f.texels[o] + f.texels[o + 1u64]
+            assert std.f32.is_finite(amount) && amount >= 0.0f32
+            mass += amount
+            let x = f.x0 + (i.to_f32() + 0.5f32) * f.cell
+            let z = f.z0 + (j.to_f32() + 0.5f32) * f.cell
+            // The dry middle of the island.
+            if (x * x + z * z).sqrt() < 1.5f32 { assert amount == 0.0f32 }
+        }
+    }
+    assert mass > 5.0f32
+}
+
+test "waves throw foam on the seaward side of a post" {
+    let w = Water.new(WaterLook.sea(), island_map(), still_field())
+    w.add_post(0.0f32, 0.0f32, 0.4f32)
+    for _ in 0u32..240u32 { w.step(0.016666668f32) }
+    let foam = 0.0f32
+    for c in w.field.foam { foam += c }
+    assert foam > 0.5f32
+}
+
+test "pressing the water makes a dent" {
+    let f = still_field()
+    f.press(0.0f32, 0.0f32, 0.6f32, 1.0f32, 0.016666668f32)
+    assert f.height_at(0.0f32, 0.0f32) < 0.0f32
+    assert f.height_at(4.0f32, 0.0f32) == 0.0f32
+}
+
+test "a blend starts at one look, ends at the other and turns the wind the short way" {
+    let a = WaterLook.lake()
+    let b = WaterLook.river()
+    a.wind_deg = 350.0f32
+    b.wind_deg = 20.0f32
+    assert a.blend(b, 0.0f32).calm == a.calm
+    assert a.blend(b, 1.0f32).calm == b.calm
+    let half = a.blend(b, 0.5f32)
+    assert near(half.calm, (a.calm + b.calm) * 0.5f32, 1e-5f32)
+    assert near(half.wind_deg, 365.0f32, 1e-3f32)
+    assert near(half.mirror_boost, 0.35f32, 1e-6f32)
+}
+
+test "the look and the quality reach the slots that the shader reads" {
+    let look = WaterLook.lake()
+    look.calm = 1.0f32
+    look.reflection = 0.8f32
+    look.mirror_boost = 0.5f32
+    look.foam_erosion = 0.7f32
+    let w = Water.new(look, island_map(), still_field())
+    let p = w.params()
+    assert near(p[21u64], 0.5f32, 1e-6f32)
+    assert near(p[22u64], 0.8f32, 1e-6f32)
+    assert near(p[42u64 * 4u64 + 2u64], 0.7f32, 1e-6f32)
+    assert p[13u64 * 4u64 + 2u64] == 1.0f32
+    w.quality = WaterQuality.low()
+    let low = w.params()
+    assert low[13u64 * 4u64 + 2u64] == 0.0f32 && low[14u64 * 4u64] == 0.0f32
+    assert low[14u64 * 4u64 + 3u64] == 0.0f32
+    w.quality = WaterQuality.ultra()
+    assert w.params()[42u64 * 4u64 + 1u64] == 1.0f32
+}
+
+test "the water's height includes the lapping at a body" {
+    let w = Water.new(WaterLook.sea(), island_map(), still_field())
+    w.bodies.push(Body { x: 5.8f32, z: 0.0f32, radius: 0.1f32, reflect: 1.0f32 })
+    let most = 0.0f32
+    for _ in 0u32..60u32 {
+        w.step(0.033333335f32)
+        let p = w.map.sample(6.0f32, 0.0f32, w.look.open_depth)
+        let lap = lap_height(w.bodies, 6.0f32, 0.0f32, -p.bed, w.sea, w.look.ring_life, w.cycles, w.time)
+        let with_body = w.height_at(6.0f32, 0.0f32)
+        let body = w.bodies[0]
+        w.bodies.clear()
+        assert near(with_body - w.height_at(6.0f32, 0.0f32), lap, 1e-5f32)
+        w.bodies.push(body)
+        if lap.abs() > most { most = lap.abs() }
+    }
+    assert most > 1e-4f32
+}

@@ -31,11 +31,13 @@
 #define SCENE3D_MAT_MASK         0xFu
 #define SCENE3D_MAT_WATER_SURFACE 10u
 #define SCENE3D_MAT_SHORE        11u
-#define SCENE3D_WATER_PARAMS     128u
+#define SCENE3D_WATER_PARAMS     192u
 #define SCENE3D_WATER_DETAIL     0u
 #define SCENE3D_WATER_MAP        1u
 #define SCENE3D_WATER_FIELD      2u
-#define SCENE3D_WATER_TEXTURES   3u
+#define SCENE3D_WATER_FOAM       3u
+#define SCENE3D_WATER_TRAIL      4u
+#define SCENE3D_WATER_TEXTURES   5u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
 #define SCENE3D_MAX_INSTANCES    2048u
@@ -213,6 +215,10 @@ typedef struct CpuWaterTex {
 static CpuMesh g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
+static float g_render_scale = 1.0f;
+// The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
+#define WATER_PARAM_REFRACTION (13u * 4u + 2u)
+#define WATER_PARAM_MIRROR     (14u * 4u)
 static bool g_water_on = false;
 static CpuTex g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen = 1u;
@@ -373,9 +379,23 @@ static uint16_t half_from_float(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
 }
 
+uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len);
+
+// Share of the screen's resolution at which the scene is drawn. The interface keeps all of it.
+void game_render_set_scale(float scale) {
+    if (!(scale > 0.0f)) return;
+    g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
+}
+
 void game_render_set_water(const float *params, size_t count) {
     g_water_on = params && count == SCENE3D_WATER_PARAMS;
-    if (g_water_on) memcpy(g_water_params, params, sizeof(g_water_params));
+    if (!g_water_on) return;
+    memcpy(g_water_params, params, sizeof(g_water_params));
+    // Drifting foam and boat trails are optional: without an upload they stay blank.
+    static const float blank[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t k = SCENE3D_WATER_FOAM; k < SCENE3D_WATER_TEXTURES; k++) {
+        if (!g_cpu_water_tex[k].half_rgba) (void)game_render_upload_water_texture(k, 1u, 1u, blank, 4u);
+    }
 }
 
 uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h, const float *rgba, size_t len) {
@@ -2559,6 +2579,8 @@ fragment MainFsOut main_fs(
     uint mat_id = (in.flags >> 12u) & 0xFu;
     uint pbr_layer_mask = as_type<uint>(ubo.screen_params.w);
 
+    // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
+    if (is_alpha && is_unlit) alpha *= smoothstep(2.0f, 9.0f, distance(ubo.eye_and_flags.xyz, in.world_pos));
     if (is_alpha && alpha <= 0.001f) {
         discard_fragment();
     }
@@ -2918,7 +2940,7 @@ fragment MainFsOut main_fs(
                     float bounce_k = mix(0.34f, 0.03f, gh_w);
                     lit += ubo.atmo_sun_col_size.rgb * (sun_int * bounce_k)
                          * float3(0.95f, 0.86f, 0.72f) * albedo * (1.0f - metallic) * micro_ao
-                         * (0.40f + 0.60f * down_w) * shadow_boost;
+                         * (0.40f * (1.0f - smoothstep(0.05f, 0.35f, N.y)) + 0.60f * down_w) * shadow_boost;
                 }
 
                 // Midnight cool moonlit rim & sky-hemi fill (subtle physically grounded cool silver moonlight on upper cornice)
@@ -3121,6 +3143,8 @@ fragment float2 gtao_fs(
         occ += max_h;
     }
     float ao = pow(clamp(1.0f - (occ * (1.0f / 8.0f)) * 1.18f, 0.0f, 1.0f), 1.35f);
+    // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
+    ao = mix(ao, 1.0f, smoothstep(60.0f, 140.0f, length(P - eye)));
 
     // 6-tap screen-space contact shadow march (~0.45m along primary directional light)
     float contact_vis = 1.0f;
@@ -3822,7 +3846,7 @@ fragment float4 composite_fs(
 // --- Water: the shared source becomes the methods of WaterFx ---
 static NSString *const kWaterMslPrelude = @R"MSL(
 struct WaterUbo {
-    float4 v[32];
+    float4 v[48];
 };
 
 struct WaterVsOut {
@@ -3838,6 +3862,7 @@ struct WaterVsOut {
 #define vec4 float4
 #define inversesqrt rsqrt
 #define OUT(T) thread T &
+#define INOUT(T) thread T &
 #define DFDX(v) dfdx(v)
 #define DFDY(v) dfdy(v)
 #define WP(i) (uw->v[i])
@@ -3845,6 +3870,12 @@ struct WaterVsOut {
 #define DETAIL_GRAD(uv, gx, gy) t_detail.sample(s_repeat, uv, gradient2d(gx, gy))
 #define MAP_TEX(uv) t_map.sample(s_clamp, uv, level(0.0f))
 #define FIELD_TEX(uv) t_field.sample(s_clamp, uv, level(0.0f))
+#define FOAM_TEX(uv) t_foam.sample(s_clamp, uv, level(0.0f))
+#define TRAIL_TEX(uv) t_trail.sample(s_clamp, uv, level(0.0f))
+#define SCENE_AT(uv) scene_at(uv)
+#define MIRROR_TEX(uv) t_mirror.sample(s_clamp, uv, level(0.0f)).rgb
+#define PROJECT(p) project_uv(p)
+#define PROJECT_FLAT(p) project_uv(p)
 #define SKY_REFLECTION(R, rough) sky_reflection(R, rough)
 #define SCENERY_REFLECTION(dir, lod) t_env.sample(s_env, dir, level(lod)).rgb
 
@@ -3854,6 +3885,10 @@ struct WaterFx {
     texture2d<float> t_detail;
     texture2d<float> t_map;
     texture2d<float> t_field;
+    texture2d<float> t_foam;
+    texture2d<float> t_trail;
+    texture2d<float> t_scene;
+    texture2d<float> t_mirror;
     texturecube<float> t_env;
     sampler s_repeat;
     sampler s_clamp;
@@ -3864,6 +3899,17 @@ struct WaterFx {
         float3 moon_L = safe_normalize(ubo->atmo_moon_dir_int.xyz, -sun_L);
         return eval_sky_reflection(*ubo, R, rough, sun_L, max(ubo->atmo_sun_dir_int.w, 0.0f),
                                    moon_L, max(ubo->atmo_moon_dir_int.w, 0.0f));
+    }
+
+    float2 project_uv(float3 p) {
+        float4 clip = ubo->view_proj * float4(p, 1.0f);
+        return clip.xy / max(clip.w, 1e-3f) * 0.5f + 0.5f;
+    }
+
+    // One texel: a blend across an outline would invent a height that nothing has.
+    float4 scene_at(float2 uv) {
+        int2 size = int2(int(t_scene.get_width()), int(t_scene.get_height()));
+        return t_scene.read(uint2(clamp(int2(uv * float2(size)), int2(0), size - 1)));
     }
 )MSL";
 
@@ -3882,14 +3928,14 @@ vertex WaterVsOut water_vs(
     texturecube<float> t_env [[texture(3)]],
     sampler s_clamp [[sampler(5)]]
 ) {
-    WaterFx fx = { &ubo, &uw, t_map, t_map, t_field, t_env, s_clamp, s_clamp, s_clamp };
+    WaterFx fx = { &ubo, &uw, t_map, t_map, t_field, t_map, t_map, t_map, t_map, t_env, s_clamp, s_clamp, s_clamp };
     VertexIn v = verts[vid];
     InstanceIn ins = insts[iid];
     float3 wp = float3(ins.pos) + float3(v.pos) * float3(ins.scale);
     WaterVsOut o;
-    o.rest_xz = wp.xz;
+    o.rest_xz = wp.xz + fx.w_origin();
     // The mesh stores the distance between its vertices in uv.x.
-    wp.y += fx.w_height(wp.xz, v.uv[0] * ins.scale[0]);
+    wp.y += fx.w_height(o.rest_xz, v.uv[0] * ins.scale[0]);
     o.world_pos = wp;
     o.light_clip = ubo.light_vp * float4(wp + float3(0.0f, 0.014f, 0.0f), 1.0f);
     o.flags = as_type<uint>(ubo.eye_and_flags.w) & 0xFFu;
@@ -3908,12 +3954,16 @@ fragment MainFsOut water_fs(
     texture2d<float> t_detail [[texture(6)]],
     texture2d<float> t_map [[texture(7)]],
     texture2d<float> t_field [[texture(8)]],
+    texture2d<float> t_foam [[texture(9)]],
+    texture2d<float> t_trail [[texture(10)]],
+    texture2d<float> t_scene [[texture(11)]],
+    texture2d<float> t_mirror [[texture(12)]],
     sampler shadow_samp [[sampler(0)]],
     sampler s_env [[sampler(2)]],
     sampler s_repeat [[sampler(3)]],
     sampler s_clamp [[sampler(5)]]
 ) {
-    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_env, s_repeat, s_clamp, s_env };
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env };
     float shadow = sample_shadow_pcss(in.light_clip, 1.0f, in.flags, in.position.xy, shadow_map, shadow_samp);
     float4 color;
     float3 N;
@@ -3923,6 +3973,23 @@ fragment MainFsOut water_fs(
     o.hdr = color;
     o.nr = float4(oct_encode(N), rr.x, rr.y);
     return o;
+}
+
+// Copies the lit opaque scene for the water to look through. The alpha channel takes the world
+// height of each pixel: it says how far below the surface a thing lies, whatever the view.
+fragment float4 scene_copy_fs(
+    FsQuadOut in [[stage_in]],
+    constant FrameUbo &ubo [[buffer(2)]],
+    depth2d<float> t_depth [[texture(0)]],
+    texture2d<float> t_hdr [[texture(1)]]
+) {
+    uint2 at = uint2(in.position.xy);
+    float depth = t_depth.read(at);
+    float3 hdr = t_hdr.read(at).rgb;
+    float2 ndc = in.position.xy * ubo.screen_params.xy * 2.0f - 1.0f;
+    float4 world = ubo.inv_view_proj * float4(ndc, depth, 1.0f);
+    // The sky counts as far above the water, so nothing bends it below the surface.
+    return float4(hdr, depth >= 0.99999f ? 1000.0f : clamp(world.y / world.w, -500.0f, 500.0f));
 }
 
 fragment MainFsOut shore_fs(
@@ -3935,13 +4002,17 @@ fragment MainFsOut shore_fs(
     texture2d<float> t_detail [[texture(6)]],
     texture2d<float> t_map [[texture(7)]],
     texture2d<float> t_field [[texture(8)]],
+    texture2d<float> t_foam [[texture(9)]],
+    texture2d<float> t_trail [[texture(10)]],
+    texture2d<float> t_scene [[texture(11)]],
+    texture2d<float> t_mirror [[texture(12)]],
     sampler shadow_samp [[sampler(0)]],
     sampler linear_samp [[sampler(1)]],
     sampler s_env [[sampler(2)]],
     sampler s_repeat [[sampler(3)]],
     sampler s_clamp [[sampler(5)]]
 ) {
-    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_env, s_repeat, s_clamp, s_env };
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env };
     float3 N = normalize(in.world_normal);
     float shadow = sample_shadow_pcss(in.light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
     float3 albedo = in.base_color.rgb * albedo_tex.sample(linear_samp, in.uv).rgb;
@@ -4185,6 +4256,7 @@ static id<MTLDepthStencilState> g_ds = nil;
 static id<MTLDepthStencilState> g_ds_alpha = nil;
 static id<MTLRenderPipelineState> g_pipe_shore = nil;
 static id<MTLRenderPipelineState> g_pipe_water = nil;
+static id<MTLRenderPipelineState> g_scene_copy_pipe = nil;
 static id<MTLTexture> g_water_tex[SCENE3D_WATER_TEXTURES];
 static uint64_t g_water_tex_gen[SCENE3D_WATER_TEXTURES];
 static id<MTLSamplerState> g_linear_samp = nil;
@@ -4337,6 +4409,7 @@ static bool ensure_metal(void) {
     if (!g_sky_pipe) return false;
 
     g_prefilter_pipe = make_fs_pipe(lib, @"prefilter_fs", MTLPixelFormatRGBA16Float, false);
+    g_scene_copy_pipe = make_fs_pipe(lib, @"scene_copy_fs", MTLPixelFormatRGBA16Float, false);
     g_gtao_pipe = make_fs_pipe(lib, @"gtao_fs", MTLPixelFormatRG16Float, false);
     g_gtao_blur_pipe = make_fs_pipe(lib, @"gtao_blur_fs", MTLPixelFormatRG16Float, false);
     g_ssr_pipe = make_fs_pipe(lib, @"ssr_fs", MTLPixelFormatRGBA16Float, false);
@@ -4545,9 +4618,33 @@ static void sync_metal_resources(void) {
     }
 }
 
-// Uploads changed water textures. Returns true when all three exist and the water can be drawn.
+// What the water shows besides itself: a copy of the scene behind it (rgb, a = world height) and the
+// scene mirrored in it. Made when a scene first has water.
+static id<MTLTexture> g_scene_copy_tex = nil;
+static id<MTLTexture> g_mirror_tex = nil;
+static id<MTLTexture> g_mirror_nr_tex = nil;
+static id<MTLTexture> g_mirror_depth_tex = nil;
+
+static id<MTLTexture> make_target(MTLPixelFormat format, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    return [g_dev newTextureWithDescriptor:td];
+}
+
+static void ensure_water_targets(void) {
+    if (g_scene_copy_tex && g_scene_copy_tex.width == g_rt_w && g_scene_copy_tex.height == g_rt_h) return;
+    NSUInteger mw = g_rt_w > 1u ? g_rt_w / 2u : 1u, mh = g_rt_h > 1u ? g_rt_h / 2u : 1u;
+    g_scene_copy_tex = make_target(MTLPixelFormatRGBA16Float, g_rt_w, g_rt_h);
+    g_mirror_tex = make_target(MTLPixelFormatRGBA16Float, mw, mh);
+    g_mirror_nr_tex = make_target(MTLPixelFormatRGBA16Float, mw, mh);
+    g_mirror_depth_tex = make_target(MTLPixelFormatDepth32Float, mw, mh);
+}
+
+// Uploads changed water textures. Returns true when all exist and the water can be drawn.
 static bool sync_metal_water(id<MTLCommandBuffer> cb) {
     if (!g_water_on) return false;
+    ensure_water_targets();
     for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) {
         CpuWaterTex *c = &g_cpu_water_tex[k];
         if (!c->half_rgba) return false;
@@ -4870,8 +4967,106 @@ static void draw_alpha_runs(id<MTLRenderCommandEncoder> enc, const Scene3DInstan
     }
 }
 
-static void ensure_render_targets(uint32_t width, uint32_t height) {
-    if (width == g_rt_w && height == g_rt_h && g_color_tex && g_hdr_tex && g_gbuf_nr_tex && g_depth_tex &&
+// The camera as the still water at y = 0 mirrors it. `clip_vp` is `flat_vp` with its near plane laid
+// just under the water, so nothing below the surface gets into the reflection.
+static void mac_mirror_matrices(const float vp[16], float flat_vp[16], float clip_vp[16]) {
+    memcpy(flat_vp, vp, sizeof(float) * 16u);
+    for (int r = 0; r < 4; r++) flat_vp[4 + r] = -vp[4 + r];
+    memcpy(clip_vp, flat_vp, sizeof(float) * 16u);
+    float inv[16];
+    if (!mac_invert_mat4(flat_vp, inv)) return;
+    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f };
+    float c[4];  // the plane in clip space
+    for (int k = 0; k < 4; k++) c[k] = plane[1] * inv[k * 4 + 1] + plane[3] * inv[k * 4 + 3];
+    const float corner[4] = { c[0] < 0.0f ? -1.0f : 1.0f, c[1] < 0.0f ? -1.0f : 1.0f, 1.0f, 1.0f };
+    float q[4];  // the far corner of the view on the visible side
+    for (int r = 0; r < 4; r++) {
+        q[r] = inv[r] * corner[0] + inv[4 + r] * corner[1] + inv[8 + r] * corner[2] + inv[12 + r] * corner[3];
+    }
+    const float reach = plane[1] * q[1] + plane[3] * q[3];
+    if (reach <= 1e-6f) return;
+    for (int k = 0; k < 4; k++) clip_vp[k * 4 + 2] = plane[k] / reach;
+}
+
+static void bind_scene_textures(id<MTLRenderCommandEncoder> enc) {
+    [enc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
+    [enc setFragmentTexture:g_shadow_tex atIndex:0];
+    [enc setFragmentTexture:g_pt_shadow_tex atIndex:2];
+    [enc setFragmentTexture:g_env_cube atIndex:3];
+    [enc setFragmentTexture:g_pbr_albedo_arr atIndex:4];
+    [enc setFragmentTexture:g_pbr_ormh_arr atIndex:5];
+    [enc setFragmentSamplerState:g_shadow_samp atIndex:0];
+    [enc setFragmentSamplerState:g_linear_samp atIndex:1];
+    [enc setFragmentSamplerState:g_cube_samp atIndex:2];
+    [enc setFragmentSamplerState:g_pbr_samp atIndex:3];
+}
+
+static void bind_water(id<MTLRenderCommandEncoder> enc) {
+    [enc setVertexBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
+    [enc setFragmentBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
+    [enc setVertexTexture:g_water_tex[SCENE3D_WATER_MAP] atIndex:7];
+    [enc setVertexTexture:g_water_tex[SCENE3D_WATER_FIELD] atIndex:8];
+    [enc setVertexTexture:g_env_cube atIndex:3];
+    [enc setVertexSamplerState:g_clamp_linear_samp atIndex:5];
+    for (uint32_t k = 0u; k < SCENE3D_WATER_TEXTURES; k++) [enc setFragmentTexture:g_water_tex[k] atIndex:6u + k];
+    [enc setFragmentTexture:g_scene_copy_tex atIndex:11];
+    [enc setFragmentTexture:g_mirror_tex atIndex:12];
+    [enc setFragmentSamplerState:g_clamp_linear_samp atIndex:5];
+}
+
+// Draws the scene as the still water at y = 0 mirrors it. The part of the target in use follows
+// the mirror quality, which the water shader reads from the same parameter.
+static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const Scene3DInstance *dst,
+                          const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
+                          const uint32_t opaque_counts[SCENE3D_MAX_MESHES],
+                          uint32_t alpha_base, uint32_t alpha_count) {
+    FrameUbo ubo = *frame;
+    float flat_vp[16];
+    mac_mirror_matrices(g_cam.view_proj, flat_vp, ubo.view_proj);
+    // The sky finds its rays from the plain camera: the laid-over near plane would bend them.
+    (void)mac_invert_mat4(flat_vp, ubo.inv_view_proj);
+    ubo.eye_and_flags[1] = -ubo.eye_and_flags[1];
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = g_mirror_tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0);
+    rp.colorAttachments[1].texture = g_mirror_nr_tex;
+    rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+    rp.depthAttachment.texture = g_mirror_depth_tex;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rp.depthAttachment.clearDepth = 1.0;
+    double quality = (double)fminf(g_water_params[WATER_PARAM_MIRROR], 1.0f);
+    MTLViewport vp = { 0.0, 0.0, (double)g_mirror_tex.width * quality, (double)g_mirror_tex.height * quality, 0.0, 1.0 };
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setViewport:vp];
+    [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
+    [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setRenderPipelineState:g_sky_pipe];
+    [enc setDepthStencilState:g_ds_sky];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc setCullMode:MTLCullModeBack];
+    [enc setFrontFacingWinding:MTLWindingClockwise];
+    bind_scene_textures(enc);
+    [enc setRenderPipelineState:g_pipe];
+    [enc setDepthStencilState:g_ds];
+    draw_opaque_runs(enc, dst, opaque_offsets, opaque_counts, false);
+    if (alpha_count > 0u) {
+        [enc setRenderPipelineState:g_pipe_alpha];
+        [enc setDepthStencilState:g_ds_alpha];
+        draw_alpha_runs(enc, dst, alpha_base, alpha_count);
+    }
+    [enc endEncoding];
+}
+
+// The scene is drawn at width x height and ends up in an image of out_w x out_h.
+static void ensure_render_targets(uint32_t width, uint32_t height, uint32_t out_w, uint32_t out_h) {
+    if (width == g_rt_w && height == g_rt_h && g_color_tex && g_color_tex.width == out_w && g_color_tex.height == out_h && g_hdr_tex && g_gbuf_nr_tex && g_depth_tex &&
         g_ao_raw_tex && g_ao_blur_tex && g_ssr_tex && g_ssr_blur_tex && g_ssgi_tex && g_ssgi_blur_tex && g_bloom_tex[0]) {
         return;
     }
@@ -4913,7 +5108,7 @@ static void ensure_render_targets(uint32_t width, uint32_t height) {
         g_bloom_tex[i] = [g_dev newTextureWithDescriptor:btd];
     }
 
-    MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
+    MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:out_w height:out_h mipmapped:NO];
     ctd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     ctd.storageMode = MTLStorageModeShared;
     g_color_tex = [g_dev newTextureWithDescriptor:ctd];
@@ -4927,7 +5122,9 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         if (!out_rgba || width == 0u || height == 0u || (size_t)width * (size_t)height * 4u > cap) return false;
         if (!ensure_metal()) return false;
         sync_metal_resources();
-        ensure_render_targets(width, height);
+        const uint32_t scene_w = (uint32_t)fmaxf(roundf((float)width * g_render_scale), 1.0f);
+        const uint32_t scene_h = (uint32_t)fmaxf(roundf((float)height * g_render_scale), 1.0f);
+        ensure_render_targets(scene_w, scene_h, width, height);
 
         MacFrustum frustum;
         mac_extract_frustum(g_cam.view_proj, &frustum);
@@ -5060,8 +5257,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         memcpy(ubo.atmo_sky_horiz_exp, g_atmo.sky_horizon_exp, sizeof(float) * 4u);
         memcpy(ubo.atmo_gnd_amb_bloom, g_atmo.ground_ambient_bloom, sizeof(float) * 4u);
         memcpy(ubo.atmo_sky_params, g_atmo.sky_params, sizeof(float) * 4u);
-        ubo.screen_params[0] = 1.0f / (float)width;
-        ubo.screen_params[1] = 1.0f / (float)height;
+        ubo.screen_params[0] = 1.0f / (float)scene_w;
+        ubo.screen_params[1] = 1.0f / (float)scene_h;
         ubo.screen_params[2] = (float)width / (float)height;
         memcpy(&ubo.screen_params[3], &g_pbr_layer_mask, sizeof(uint32_t));
 
@@ -5262,6 +5459,11 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             }
         }
 
+        bool mirror_on = water_on && water_count > 0u && draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f;
+        if (mirror_on) {
+            record_mirror(cb, &ubo, dst, opaque_offsets, total_opaque_counts, opaque_total, total_alpha_count);
+        }
+
         // --- Pass 4: Main RGBA16F HDR + MRT #1 Normal/Roughness/Reflectivity GBuffer ---
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = g_hdr_tex;
@@ -5290,38 +5492,45 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
 
-            if (water_on) {
-                [enc setVertexBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
-                [enc setFragmentBytes:g_water_params length:sizeof(g_water_params) atIndex:3];
-                [enc setVertexTexture:g_water_tex[SCENE3D_WATER_MAP] atIndex:7];
-                [enc setVertexTexture:g_water_tex[SCENE3D_WATER_FIELD] atIndex:8];
-                [enc setVertexTexture:g_env_cube atIndex:3];
-                [enc setVertexSamplerState:g_clamp_linear_samp atIndex:5];
-                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_DETAIL] atIndex:6];
-                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_MAP] atIndex:7];
-                [enc setFragmentTexture:g_water_tex[SCENE3D_WATER_FIELD] atIndex:8];
-                [enc setFragmentSamplerState:g_clamp_linear_samp atIndex:5];
-            }
+            if (water_on) bind_water(enc);
 
             if (vis_opaque_total > 0u || alpha_count > 0u || water_count > 0u) {
                 [enc setCullMode:MTLCullModeBack];
                 [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-                [enc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
-                [enc setFragmentTexture:g_shadow_tex atIndex:0];
-                [enc setFragmentTexture:g_pt_shadow_tex atIndex:2];
-                [enc setFragmentTexture:g_env_cube atIndex:3];
-                [enc setFragmentTexture:g_pbr_albedo_arr atIndex:4];
-                [enc setFragmentTexture:g_pbr_ormh_arr atIndex:5];
-                [enc setFragmentSamplerState:g_shadow_samp atIndex:0];
-                [enc setFragmentSamplerState:g_linear_samp atIndex:1];
-                [enc setFragmentSamplerState:g_cube_samp atIndex:2];
-                [enc setFragmentSamplerState:g_pbr_samp atIndex:3];
+                bind_scene_textures(enc);
             }
 
             if (vis_opaque_total > 0u) {
                 [enc setRenderPipelineState:g_pipe];
                 [enc setDepthStencilState:g_ds];
                 draw_opaque_runs(enc, dst, opaque_offsets, vis_opaque_counts, water_on);
+            }
+
+            if (water_on && water_count > 0u && g_water_params[WATER_PARAM_REFRACTION] > 0.0f) {
+                // The water bends what lies behind it, so take a copy of that and go on.
+                [enc endEncoding];
+                MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
+                crp.colorAttachments[0].texture = g_scene_copy_tex;
+                crp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                crp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:crp];
+                [cenc setRenderPipelineState:g_scene_copy_pipe];
+                [cenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [cenc setFragmentTexture:g_depth_tex atIndex:0];
+                [cenc setFragmentTexture:g_hdr_tex atIndex:1];
+                [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [cenc endEncoding];
+
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
+                rp.depthAttachment.loadAction = MTLLoadActionLoad;
+                enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [enc setCullMode:MTLCullModeBack];
+                [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+                bind_water(enc);
+                bind_scene_textures(enc);
             }
 
             if (water_on && water_count > 0u) {

@@ -2611,6 +2611,7 @@ static uint64_t blood_vk_present(
             }
         }
     }
+    if (r->scene3d != NULL && scene3d_vk_wants_rescale(r->scene3d)) r->swapchain_dirty = true;
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 

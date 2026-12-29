@@ -1,0 +1,92 @@
+namespace game_water
+
+// The CPU copy of the surf in water_shared.glsl.
+
+const DRAIN: f32 = 1.3f32
+
+/// Along-shore delay (cycles), phase of the wave groups and patch noise at a place.
+fn surf_place(x: f32, z: f32) -> (f32, f32, f32) {
+    let noise = (x * 0.213f32 - z * 0.161f32 + 0.7f32 * (0.155f32 * x + 0.31f32 * z).sin()).sin()
+    (0.4f32 * (0.037f32 * x + 0.053f32 * z + 0.12f32 * noise), 0.29f32 * x + 0.19f32 * z + noise, noise)
+}
+
+@derive(Copy)
+struct SurfState {
+    /// Height over the still water (m).
+    height: f32 = 0.0f32
+    /// Whitewater on the breaking crest, and what it leaves behind it.
+    crest: f32 = 0.0f32
+    trail: f32 = 0.0f32
+    /// Waves that have passed here.
+    psi: f32 = 0.0f32
+}
+
+fn surf_state(
+    look: WaterLook, top: f32, shore: f32, depth: f32, along: f32, group: f32, noise: f32, cycles: f32, sets: f32,
+) -> SurfState {
+    let clock = cycles + along + 0.2f32 * (sets * cycles + group).sin()
+    let root = ((if shore > 0.0f32 { shore } else { 0.0f32 }) + 1.0f32).sqrt()
+    let psi = clock + CROWDING * (root - 1.0f32)
+    let shoal = 1.0f32 - ramp(0.0f32, look.surf_reach, shore)
+    if top <= 0.0f32 || shoal <= 0.0f32 || depth <= 0.0f32 { return SurfState { psi } }
+    let n = psi.floor()
+    let g = psi - n
+    let a = bore_energy(n, group, noise, sets)
+    let b = bore_energy(n + 1.0f32, group, noise, sets)
+    let local = mix(a, b, g)
+    let raw = top * shoal * local * 0.7f32
+    let cap = 0.42f32 * depth
+    let breaking = ramp(0.4f32, 0.9f32, raw / cap)
+    let front = 0.5f32 - 0.36f32 * breaking
+    let profile = if g < 1.0f32 - front {
+        let u = 1.0f32 - g / (1.0f32 - front)
+        a * u * u * (3.0f32 - 2.0f32 * u)
+    } else {
+        let u = (g - 1.0f32 + front) / front
+        b * u * u * (3.0f32 - 2.0f32 * u)
+    }
+    let scale = if raw > cap { cap / raw } else { 1.0f32 }
+    let lip = ramp(1.0f32 - front * 0.6f32, 1.0f32, g) * b + (1.0f32 - ramp(0.0f32, 0.1f32, g)) * a
+    SurfState {
+        height: top * shoal * scale * (profile - 0.5f32 * local),
+        crest: breaking * (if lip < 1.0f32 { lip } else { 1.0f32 }),
+        trail: breaking * a * (-1.3f32 * g).exp(),
+        psi,
+    }
+}
+
+fn bore_energy(n: f32, group: f32, noise: f32, rate: f32) -> f32 {
+    let set = 0.8f32 + 0.27f32 * (rate * n + group - 1.1f32).sin() + 0.08f32 * noise
+    let v = n * 0.618034f32
+    set * (0.8f32 + 0.4f32 * (v - v.floor()))
+}
+
+/// Run-up of a bore that reached the waterline `age` cycles ago: its front (m inland) and the age at
+/// which it turns.
+fn bore_front(age: f32, energy: f32, run: f32) -> (f32, f32) {
+    let reach = run * energy
+    let peak = reach * CROWDING
+    if reach <= 0.0f32 || age < 0.0f32 { return (0.0f32, peak) }
+    if age < peak {
+        let u = 1.0f32 - age / peak
+        return (reach * (1.0f32 - u * u), peak)
+    }
+    let u = (age - peak) / (DRAIN * peak)
+    (if u < 1.0f32 { reach * (1.0f32 - u * u) } else { 0.0f32 }, peak)
+}
+
+/// Speed of that front in metres per cycle, positive inland.
+fn bore_speed(age: f32, energy: f32, run: f32, peak: f32) -> f32 {
+    if peak <= 0.0f32 || age < 0.0f32 { return 0.0f32 }
+    let reach = run * energy
+    if age < peak { return 2.0f32 * reach * (1.0f32 - age / peak) / peak }
+    let u = (age - peak) / (DRAIN * peak)
+    if u < 1.0f32 { -2.0f32 * reach * u / (DRAIN * peak) } else { 0.0f32 }
+}
+
+/// Foam at a running front: strongest as it lands, gone when the bore has turned.
+fn run_foam(age: f32, peak: f32) -> f32 {
+    if age < 0.0f32 || peak <= 0.0f32 { return 0.0f32 }
+    let u = age / peak
+    (1.0f32 - 0.7f32 * (if u < 1.0f32 { u } else { 1.0f32 })) * (1.0f32 - ramp(0.6f32, 1.05f32, u))
+}

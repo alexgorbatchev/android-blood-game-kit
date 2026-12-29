@@ -980,6 +980,8 @@ void main() {
     uint mat_id          = (v_flags >> 12u) & 0xFu;
     uint pbr_layer_mask  = floatBitsToUint(ubo.screen_params.w);
 
+    // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
+    if (is_alpha && is_unlit) alpha *= smoothstep(2.0, 9.0, distance(ubo.eye_and_flags.xyz, v_world_pos));
     if (is_alpha && alpha <= 0.001) {
         discard;
     }
@@ -1337,7 +1339,7 @@ void main() {
                     float bounce_k = mix(0.34, 0.03, gh_w);
                     lit += ubo.atmo_sun_col_size.rgb * (sun_int * bounce_k)
                          * vec3(0.95, 0.86, 0.72) * albedo * (1.0 - metallic) * micro_ao
-                         * (0.40 + 0.60 * down_w) * shadow_boost;
+                         * (0.40 * (1.0 - smoothstep(0.05, 0.35, N.y)) + 0.60 * down_w) * shadow_boost;
                 }
 
                 // Midnight cool moonlit rim & sky-hemi fill (exact 1:1 parity with Metal)

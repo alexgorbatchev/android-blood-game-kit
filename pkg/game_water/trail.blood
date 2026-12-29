@@ -1,0 +1,200 @@
+namespace game_water
+
+// Foam trail of a fast boat, ported from Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)).
+// See LICENSES/cozywater.txt.
+
+/// Two ribbons of white water that leave the sides of a hull and drift apart. Call `sail` once a
+/// frame with the pose of the boat. The shader draws the foam; this keeps the path.
+pub struct FoamTrail {
+    pub n: u64
+    pub x0: f32 = 0.0f32
+    pub z0: f32 = 0.0f32
+    pub cell: f32
+    pub half_w: f32
+    pub half_l: f32
+    /// How white the foam gets, 0..1.
+    pub strength: f32 = 1.0f32
+    /// Speeds (m/s) at which the foam begins to show and reaches its full strength.
+    pub start_speed: f32 = 1.8f32
+    pub full_speed: f32 = 4.4f32
+    /// Seconds until the foam is gone.
+    pub lifetime: f32 = 2.25f32
+    /// Per cell: distance along the path, distance across it, age 0..1, strength.
+    pub texels: Vec<f32>
+    /// Metres sailed.
+    pub way: f32 = 0.0f32
+    clock: f32 = 0.0f32
+    pace: f32 = 0.0f32
+    /// Oldest point first.
+    path: Vec<TrailPoint> = []
+}
+
+@derive(Copy)
+struct TrailPoint {
+    x: f32
+    z: f32
+    dx: f32
+    dz: f32
+    way: f32
+    time: f32
+    pace: f32
+    turned: f32
+}
+
+/// `size` is the width of the window that moves with the boat. It must hold the whole trail.
+pub fn FoamTrail.new(n: u64, size: f32, half_w: f32, half_l: f32) -> FoamTrail requires n >= 16u64 {
+    FoamTrail { n, cell: size / n.to_f32(), half_w, half_l, texels: Vec.filled(n * n * 4u64, 0.0f32) }
+}
+
+pub fn FoamTrail.size(t: FoamTrail) -> f32 { t.cell * t.n.to_f32() }
+
+pub fn FoamTrail.clear(mut t: FoamTrail) {
+    t.path.clear()
+    t.pace = 0.0f32
+    for i in 0u64..t.texels.len() { t.texels[i] = 0.0f32 }
+}
+
+/// Moves the boat to (x, z), with its bow along `yaw` (0 is +z).
+pub fn FoamTrail.sail(mut t: FoamTrail, x: f32, z: f32, yaw: f32, dt: f32) {
+    if dt <= 0.0f32 { return }
+    t.clock += dt
+    let (dx, dz) = std.f32.sin_cos(yaw)
+    let turned = 0.0f32
+    if t.path.len() > 0u64 {
+        let last = t.path[t.path.len() - 1u64]
+        let step = ((x - last.x) * (x - last.x) + (z - last.z) * (z - last.z)).sqrt()
+        if step > 3.0f32 {
+            t.clear()
+        } else {
+            t.way = last.way + step
+            let speed = step / (t.clock - last.time)
+            t.pace = speed + (t.pace - speed) * (-dt / 0.35f32).exp()
+            turned = last.turned + std.f32.atan2(last.dx * dz - last.dz * dx, last.dx * dx + last.dz * dz)
+        }
+    }
+    t.path.push(TrailPoint { x, z, dx, dz, way: t.way, time: t.clock, pace: t.pace, turned })
+    let old = 0u64
+    while old + 2u64 < t.path.len() && t.clock - t.path[old + 1u64].time > t.lifetime { old += 1u64 }
+    if old > 24u64 { t.path = t.path.slice(old, t.path.len()) }
+    t.draw()
+}
+
+/// Radians the boat had turned when it had sailed `way` metres.
+fn FoamTrail.turned_at(t: FoamTrail, way: f32) -> f32 {
+    let last = t.path.len() - 1u64
+    if way <= t.path[0].way { return t.path[0].turned }
+    if way >= t.path[last].way { return t.path[last].turned }
+    let lo = 0u64
+    let hi = last
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if t.path[mid].way <= way { lo = mid } else { hi = mid }
+    }
+    let a = t.path[lo]
+    let b = t.path[hi]
+    let gap = b.way - a.way
+    if gap < 1e-5f32 { return b.turned }
+    a.turned + (b.turned - a.turned) * (way - a.way) / gap
+}
+
+fn FoamTrail.draw(mut t: FoamTrail) {
+    for i in 0u64..t.texels.len() { t.texels[i] = 0.0f32 }
+    let count = t.path.len()
+    if count < 2u64 { return }
+    let live = t.path[count - 1u64]
+    // Whole cells, so that standing foam keeps its texels.
+    let half = t.size() * 0.5f32
+    let tail = t.path[0]
+    t.x0 = ((live.x * 0.65f32 + tail.x * 0.35f32 - half) / t.cell).round() * t.cell
+    t.z0 = ((live.z * 0.65f32 + tail.z * 0.35f32 - half) / t.cell).round() * t.cell
+    let push = ramp(t.start_speed, t.full_speed, live.pace) * t.strength
+    if push > 0.0f32 {
+        // The water along the front half of the hull.
+        let bow = live
+        bow.x += live.dx * (t.half_l + 0.6f32)
+        bow.z += live.dz * (t.half_l + 0.6f32)
+        bow.way += t.half_l + 0.6f32
+        t.strip(live, bow, 0.0f32, 0.0f32, push, push)
+    }
+    let first = t.path[0].time
+    for k in 1u64..count {
+        let i = count - k
+        let a = t.path[i]
+        let b = t.path[i - 1u64]
+        let age_a = t.clock - a.time
+        let age_b = t.clock - b.time
+        if age_a > t.lifetime { break }
+        let force = ramp(t.start_speed, t.full_speed, a.pace) * ramp(0.0f32, 0.8f32, a.time - first + 0.02f32) * t.strength
+        let force_b = ramp(t.start_speed, t.full_speed, b.pace) * ramp(0.0f32, 0.8f32, b.time - first + 0.02f32) * t.strength
+        t.strip(b, a, age_b, age_a, force_b, force)
+    }
+    t.part_strands()
+}
+
+/// Fills the cells beside the path from `b` to `a`, unless a newer piece has them.
+fn FoamTrail.strip(mut t: FoamTrail, b: TrailPoint, a: TrailPoint, age_b: f32, age_a: f32, force_b: f32, force_a: f32) {
+    if force_a <= 0.0f32 && force_b <= 0.0f32 { return }
+    let behind = t.way - b.way
+    let drift = 0.115f32 * (if behind > 0.0f32 { behind } else { 0.0f32 }) + 0.13f32 * age_b
+    let reach = t.half_w * 2.1f32 + drift + t.cell * 2.0f32
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let max_x = if a.x > b.x { a.x } else { b.x }
+    let min_z = if a.z < b.z { a.z } else { b.z }
+    let max_z = if a.z > b.z { a.z } else { b.z }
+    let (i0, i1) = span(t.x0, t.cell, t.n, (min_x + max_x) * 0.5f32, (max_x - min_x) * 0.5f32 + reach)
+    let (j0, j1) = span(t.z0, t.cell, t.n, (min_z + max_z) * 0.5f32, (max_z - min_z) * 0.5f32 + reach)
+    let bend = (t.turned_at(b.way + 2.5f32) - t.turned_at(b.way - 2.5f32)) / 5.0f32
+    for j in j0..=j1 {
+        let z = t.z0 + (j.to_f32() + 0.5f32) * t.cell
+        for i in i0..=i1 {
+            let o = (j * t.n + i) * 4u64
+            if t.texels[o + 2u64] != 0.0f32 { continue }
+            let x = t.x0 + (i.to_f32() + 0.5f32) * t.cell
+            // The piece owns what lies ahead of the line across b and behind the line across a.
+            let da = (x - a.x) * a.dx + (z - a.z) * a.dz
+            let db = (x - b.x) * b.dx + (z - b.z) * b.dz
+            if da > 0.0f32 || db < 0.0f32 { continue }
+            let h = if db - da > 1e-6f32 { db / (db - da) } else { 0.0f32 }
+            let sa = (x - a.x) * -a.dz + (z - a.z) * a.dx
+            let sb = (x - b.x) * -b.dz + (z - b.z) * b.dx
+            let across = mix(sb, sa, h)
+            if across.abs() > reach { continue }
+            // On the inside of a tight bend a ribbon has no room to drift out.
+            let side = if across > 0.0f32 { 1.0f32 } else { -1.0f32 }
+            let tight = side * bend
+            if tight > 0.0f32 {
+                let room = 1.0f32 / (1.0f32 + 3.0f32 * tight)
+                across += side * drift * (1.0f32 - room) * ramp(0.0f32, t.half_w * 0.6f32, across.abs())
+            }
+            let force = mix(force_b, force_a, h)
+            t.texels[o] = mix(b.way, a.way, h)
+            t.texels[o + 1u64] = across
+            // Never exactly 0, which marks a free cell.
+            t.texels[o + 2u64] = mix(age_b, age_a, h) / t.lifetime + 1e-4f32
+            t.texels[o + 3u64] = if across.abs() > reach - t.cell * 1.5f32 { 0.0f32 } else { force }
+        }
+    }
+}
+
+/// Fades the cells where one stretch of the trail crosses another, and those at its rim. Their
+/// neighbours hold nothing to blend with, so a line of foam would show there.
+fn FoamTrail.part_strands(mut t: FoamTrail) {
+    let row = t.n * 4u64
+    for j in 1u64..(t.n - 1u64) {
+        for i in 1u64..(t.n - 1u64) {
+            let o = j * row + i * 4u64
+            if t.texels[o + 2u64] == 0.0f32 { continue }
+            for di in [0u64, 4u64, 8u64] {
+                for dj in [0u64, row, row * 2u64] {
+                    if t.texels[o - row - 4u64 + di + dj + 2u64] == 0.0f32 { t.texels[o + 3u64] = 0.0f32 }
+                }
+            }
+            for q in [o + 4u64, o + row] {
+                if t.texels[q + 2u64] != 0.0f32 && (t.texels[o] - t.texels[q]).abs() > 1.6f32 {
+                    t.texels[o + 3u64] = 0.0f32
+                    t.texels[q + 3u64] = 0.0f32
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,229 @@
+namespace game_water
+
+// Foam that breaking waves leave and the water carries, ported from Cozywater
+// (MIT, Copyright (c) 2026 Ohad Barzilay (Civax)). See LICENSES/cozywater.txt.
+
+/// Foam is born where a crest breaks and at the front of a bore. From there it rides up the sand
+/// and back with the water, and fades. The map holds fresh foam, what is left of older foam, and
+/// how far the water has carried it.
+pub struct FoamMap {
+    pub n: u64
+    pub x0: f32
+    pub z0: f32
+    pub cell: f32
+    /// Per cell: fresh, residue, carried x, carried z.
+    pub texels: Vec<f32>
+    next: Vec<f32>
+    /// Cells near enough to the waterline to hold foam, and what the waves do there.
+    active: Vec<u32> = []
+    places: Vec<FoamPlace> = []
+    cycles: f32 = 0.0f32
+    pending: f32 = 0.0f32
+    live: bool = false
+    laid: bool = false
+}
+
+/// What never changes about a cell while the window stands still.
+@derive(Copy)
+struct FoamPlace {
+    x: f32
+    z: f32
+    shore: f32
+    depth: f32
+    sea_x: f32
+    sea_z: f32
+    along: f32
+    group: f32
+    noise: f32
+}
+
+pub fn FoamMap.new(n: u64, center_x: f32, center_z: f32, size: f32) -> FoamMap requires n >= 16u64 {
+    FoamMap {
+        n,
+        x0: center_x - size * 0.5f32,
+        z0: center_z - size * 0.5f32,
+        cell: size / n.to_f32(),
+        texels: Vec.filled(n * n * 4u64, 0.0f32),
+        next: Vec.filled(n * n * 4u64, 0.0f32),
+    }
+}
+
+pub fn FoamMap.size(f: FoamMap) -> f32 { f.cell * f.n.to_f32() }
+
+/// Moves the window so that (x, z) is near its middle. Foam stays where it is in the world.
+pub fn FoamMap.follow(mut f: FoamMap, x: f32, z: f32) {
+    let half = f.size() * 0.5f32
+    let di = ((x - half - f.x0) / f.cell).round().to_i32()
+    let dj = ((z - half - f.z0) / f.cell).round().to_i32()
+    let slack = f.n.to_i32() / 8
+    if di.abs() < slack && dj.abs() < slack { return }
+    let side = f.n.to_i32()
+    for j in 0i32..side {
+        for i in 0i32..side {
+            let si = i + di
+            let sj = j + dj
+            let to = ((j * side + i) * 4).to_u64()
+            let inside = si >= 0 && sj >= 0 && si < side && sj < side
+            for k in 0u64..4u64 {
+                f.next[to + k] = if inside { f.texels[((sj * side + si) * 4).to_u64() + k] } else { 0.0f32 }
+            }
+        }
+    }
+    std.mem.swap(mut f.texels, mut f.next)
+    f.x0 += di.to_f32() * f.cell
+    f.z0 += dj.to_f32() * f.cell
+    f.laid = false
+}
+
+fn FoamMap.lay(mut f: FoamMap, map: WaterMap, look: WaterLook) {
+    f.laid = true
+    f.active.clear()
+    f.places.clear()
+    let low = -1.6f32 * look.surf_run - 0.3f32
+    for j in 1u64..(f.n - 1u64) {
+        for i in 1u64..(f.n - 1u64) {
+            let x = f.x0 + (i.to_f32() + 0.5f32) * f.cell
+            let z = f.z0 + (j.to_f32() + 0.5f32) * f.cell
+            let p = map.sample(x, z, look.open_depth)
+            if p.shore >= look.surf_reach || p.shore < low { continue }
+            let e = 0.35f32
+            let gx = map.sample(x + e, z, look.open_depth).shore - map.sample(x - e, z, look.open_depth).shore
+            let gz = map.sample(x, z + e, look.open_depth).shore - map.sample(x, z - e, look.open_depth).shore
+            let l = (gx * gx + gz * gz).sqrt()
+            let g = if l > 1e-3f32 { l } else { 1e-3f32 }
+            let (along, group, noise) = surf_place(x, z)
+            f.active.push((j * f.n + i).to_u32())
+            f.places.push(FoamPlace { x, z, shore: p.shore, depth: -p.bed, sea_x: gx / g, sea_z: gz / g, along, group, noise })
+        }
+    }
+    for i in 0u64..f.texels.len() { f.next[i] = 0.0f32 }
+}
+
+/// How much of the wash the map draws, 0..1. Calm water keeps its quiet shoreline.
+pub fn foam_carry(look: WaterLook) -> f32 {
+    if look.surf_run <= 0.0f32 { return 0.0f32 }
+    ramp(0.25f32, 0.5f32, surf_forcing(look).strength)
+}
+
+/// Brings the foam to the waves of `cycles`. After a long gap it starts again from those waves.
+pub fn FoamMap.step(mut f: FoamMap, map: WaterMap, look: WaterLook, dt: f32, cycles: f32) {
+    f.pending += dt
+    if f.live && f.pending < 0.008f32 { return }
+    if !f.laid { f.lay(map, look) }
+    let span = f.pending
+    let turned = cycles - f.cycles
+    let seed = !f.live || span > 0.25f32 || turned < 0.0f32 || turned > 1.0f32
+    let steps = if seed { 1u64 } else { (span / 0.05f32 - 1e-4f32).ceil().to_u64() }
+    let parts = if steps == 0u64 { 1.0f32 } else { steps.to_f32() }
+    let k = 0.0f32
+    while k < parts {
+        k += 1.0f32
+        f.solve(look, if seed { 0.0f32 } else { span / parts }, cycles - turned * (parts - k) / parts,
+            if seed || span <= 0.0f32 { 0.0f32 } else { turned / span }, seed)
+    }
+    f.cycles = cycles
+    f.pending = 0.0f32
+    f.live = true
+}
+
+fn clamp_to(v: f32, limit: f32) -> f32 { if v > limit { limit } else if v < -limit { -limit } else { v } }
+
+fn FoamMap.solve(mut f: FoamMap, look: WaterLook, dt: f32, cycles: f32, rate: f32, seed: bool) {
+    let forcing = surf_forcing(look)
+    let run = look.surf_run * forcing.strength.sqrt()
+    let sets = std.f32.TAU * look.surf_period / look.surf_set_period
+    let fresh_keep = (-dt / 0.3f32).exp()
+    let hold_slow = (-dt * 14.0f32).exp()
+    let hold_fast = (-dt * 40.0f32).exp()
+    let stranded_keep = (-dt / 0.5f32).exp()
+    let residue_keep = (-dt / 1.3f32).exp()
+    let rest_shown = (-dt / 1.6f32).exp()
+    let rest_bare = (-dt / 0.6f32).exp()
+    let n = f.n
+    let inv = 1.0f32 / f.cell
+    for a in 0u64..f.active.len() {
+        let c = f.active[a].to_u64() * 4u64
+        let p = f.places[a]
+        let s = surf_state(look, forcing.height, p.shore, p.depth, p.along, p.group, p.noise, cycles, sets)
+        let count = s.psi.floor()
+        let g = s.psi - count
+        // The sheet: the newest bore over this point sets its speed and its new foam.
+        let inland = if p.shore < 0.0f32 { -p.shore } else { 0.0f32 }
+        let sea = p.shore >= 0.0f32
+        let speed = 0.0f32
+        let wet = if sea { 1.0f32 } else { 0.0f32 }
+        let born = 0.0f32
+        let ahead = 0.0f32
+        for back in 0u64..3u64 {
+            let j = (2u64 - back).to_f32()
+            let age = g + j
+            let energy = bore_energy(count - j, p.group, p.noise, sets)
+            let (front, peak) = bore_front(age, energy, run)
+            let ins = front - inland
+            let over = if sea { 1.0f32 } else if front > 1e-4f32 { ramp(-0.05f32, 0.12f32, ins) } else { 0.0f32 }
+            speed = mix(speed, bore_speed(age, energy, run, peak) * rate, over)
+            if over > wet { wet = over }
+            if age <= peak {
+                let near = ramp(-0.8f32, -0.3f32, ins)
+                if near > ahead { ahead = near }
+            }
+            let news = over * ramp(-0.3f32, 0.0f32, inland) * (1.0f32 - ramp(0.06f32, 0.34f32, ins)) * run_foam(age, peak)
+            if news > born { born = news }
+        }
+        // Offshore the water only sways under each wave: forward below the crest, back in the trough.
+        let shallow = if p.depth > 0.06f32 { p.depth } else { 0.06f32 }
+        let sway = if p.shore > 0.0f32 { s.height * (GRAVITY / shallow).sqrt() } else { 0.0f32 }
+        let going = -clamp_to(mix(speed, sway, ramp(0.0f32, 4.5f32, p.shore)), 2.5f32) * dt
+        let mx = p.sea_x * going
+        let mz = p.sea_z * going
+        let fresh = if sea && s.crest > born { s.crest } else { born }
+        let was = [0.0f32, (if sea { s.trail * 0.45f32 } else { 0.0f32 }) + (if p.shore <= 0.0f32 { 0.22f32 * wet } else { 0.0f32 }), 0.0f32, 0.0f32]
+        if !seed {
+            let gx = (p.x - mx - f.x0) * inv - 0.5f32
+            let gz = (p.z - mz - f.z0) * inv - 0.5f32
+            was = sample4(f.texels, n, gx, gz)
+            // The lace hangs together up and down the beach, so it is never squeezed into streaks.
+            let px = p.sea_x * 0.4f32 * inv
+            let pz = p.sea_z * 0.4f32 * inv
+            let below = sample4(f.texels, n, gx + px, gz + pz)
+            let above = sample4(f.texels, n, gx - px, gz - pz)
+            // Bare sand just ahead of an uprush takes over the offset of the water about to cover it.
+            let soon = ahead * (1.0f32 - wet)
+            let hold = mix(hold_slow, hold_fast, soon)
+            for k in 2u64..4u64 {
+                let around = (below[k] + above[k]) * 0.5f32
+                was[k] = mix(mix(around, below[k], soon), was[k], hold)
+            }
+        }
+        let left = was[0] * fresh_keep
+        let residue = was[1] * mix(stranded_keep, residue_keep, wet) + 0.5f32 * (was[0] - left)
+        if residue > 1.0f32 { residue = 1.0f32 }
+        let rest = mix(rest_bare, rest_shown, ramp(0.02f32, 0.2f32, left + residue))
+        f.next[c] = if left > fresh { left } else { fresh }
+        f.next[c + 1u64] = residue
+        f.next[c + 2u64] = (was[2] + mx) * rest
+        f.next[c + 3u64] = (was[3] + mz) * rest
+    }
+    std.mem.swap(mut f.texels, mut f.next)
+}
+
+fn sample4(v: [f32], n: u64, gx: f32, gz: f32) -> [f32; 4] {
+    let top = (n - 2u64).to_f32()
+    if gx < 0.0f32 || gz < 0.0f32 || gx > top || gz > top { return [0.0f32; 4] }
+    let i = gx.to_u64()
+    let j = gz.to_u64()
+    let fx = gx - i.to_f32()
+    let fz = gz - j.to_f32()
+    let o = (j * n + i) * 4u64
+    let d = o + n * 4u64
+    let w0 = (1.0f32 - fx) * (1.0f32 - fz)
+    let w1 = fx * (1.0f32 - fz)
+    let w2 = (1.0f32 - fx) * fz
+    let w3 = fx * fz
+    [
+        v[o] * w0 + v[o + 4u64] * w1 + v[d] * w2 + v[d + 4u64] * w3,
+        v[o + 1u64] * w0 + v[o + 5u64] * w1 + v[d + 1u64] * w2 + v[d + 5u64] * w3,
+        v[o + 2u64] * w0 + v[o + 6u64] * w1 + v[d + 2u64] * w2 + v[d + 6u64] * w3,
+        v[o + 3u64] * w0 + v[o + 7u64] * w1 + v[d + 3u64] * w2 + v[d + 7u64] * w3,
+    ]
+}

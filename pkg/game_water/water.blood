@@ -5,6 +5,8 @@ const SWELL_SLOT: u64 = 22u64
 const WIND_COUNT: u64 = 6u64
 const SWELL_COUNT: u64 = 4u64
 const GRAVITY: f32 = 9.81f32
+/// Waves per root metre: how much closer together waves run as they come in.
+const CROWDING: f32 = 0.625f32
 
 /// A sine wave: wave vector (rad/m), height (m) and phase (rad) at the current time.
 @derive(Copy)
@@ -26,6 +28,23 @@ pub struct Water {
     pub cycles: f32 = 0.0f32
     pub wind: [WaveTrain; 6] = [WaveTrain {}; 6]
     pub swell: [WaveTrain; 4] = [WaveTrain {}; 4]
+    pub quality: WaterQuality = WaterQuality {}
+    /// Bodies that water laps at. At most `MAX_BODIES` show.
+    pub bodies: Vec<Body> = []
+    /// Drifting foam and the trail of a boat, for scenes that have a beach or a boat.
+    pub foam: Option<FoamMap> = .None
+    pub trail: Option<FoamTrail> = .None
+    /// Share of the arriving waves that solid cells of the field throw back.
+    pub rebound: f32 = 0.55f32
+    /// Distance (m) at which the surface has faded into the sky's own horizon. Give `surface_mesh`
+    /// the same reach, and the camera a far plane beyond it.
+    pub view_range: f32 = 400.0f32
+    /// World position that the scene draws at its own origin. Subtract it from every instance and
+    /// from the camera, so that shadows and reflections follow a journey.
+    pub origin_x: f32 = 0.0f32
+    pub origin_z: f32 = 0.0f32
+    /// Size (m) of the waves that reach the bodies.
+    sea: f32 = -1.0f32
 }
 
 pub fn Water.new(look: WaterLook, move map: WaterMap, move field: WakeField) -> Water {
@@ -108,47 +127,83 @@ pub fn Water.step(mut w: Water, dt: f32) {
     let forcing = surf_forcing(w.look)
     w.cycles += dt * forcing.frequency / w.look.surf_period
     w.update_waves()
+    let sea = w.sea_at_bodies()
+    let most = 0.01f32 * dt
+    // Slow, so that the rings keep moving out while the waves change.
+    w.sea = if w.sea < 0.0f32 { sea } else if sea > w.sea + most { w.sea + most } else if sea < w.sea - most { w.sea - most } else { sea }
+    if w.quality.drifting_foam && foam_carry(w.look) > 0.0f32 {
+        match move std.mem.replace(mut w.foam, .None) {
+            .Some(foam) => {
+                foam.step(w.map, w.look, dt, w.cycles)
+                w.foam = .Some(move foam)
+            }
+            .None => {}
+        }
+    }
     let wind = w.wind
-    let strength = 0.55f32
+    let strength = w.rebound
     w.field.step(dt, w.look.wake_foam) { x, z => sum_waves(wind, x, z) * strength }
+}
+
+/// Size (significant amplitude, m) of the waves in the open water beside the bodies.
+fn Water.sea_at_bodies(w: Water) -> f32 {
+    let l = w.look
+    let count = w.bodies.len()
+    if count == 0u64 { return 0.0f32 }
+    let sum = 0.0f32
+    for b in w.bodies {
+        let depth = 0.0f32
+        let shore = 0.0f32
+        for i in 0u64..8u64 {
+            let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 4.0f32)
+            let p = w.map.sample(b.x + (b.radius + 0.5f32) * c, b.z + (b.radius + 0.5f32) * s, l.open_depth)
+            if -p.bed > depth {
+                depth = -p.bed
+                shore = p.shore
+            }
+        }
+        let wind = 0.2f32 * l.wind * l.fetch.pow(0.25f32) * l.wind_waves * wind_shelter(l, depth)
+        let swell = 0.4f32 * l.swell * derive_calm(l.calm).swell * ramp(l.swell_depth * 0.15f32, l.swell_depth, depth)
+        let top = surf_forcing(l).height * (1.0f32 - ramp(0.0f32, l.surf_reach, shore))
+        let surf = 0.5f32 * (if top < 0.42f32 * depth { top } else { 0.42f32 * depth })
+        sum += (wind * wind + swell * swell + surf * surf).sqrt()
+    }
+    sum / count.to_f32()
+}
+
+/// Stands a round post or rock in the water. Waves break on its seaward side.
+pub fn Water.add_post(mut w: Water, x: f32, z: f32, radius: f32) {
+    let l = w.look
+    let gx = w.map.sample(x + 1.0f32, z, l.open_depth).shore - w.map.sample(x - 1.0f32, z, l.open_depth).shore
+    let gz = w.map.sample(x, z + 1.0f32, l.open_depth).shore - w.map.sample(x, z - 1.0f32, l.open_depth).shore
+    let g = (gx * gx + gz * gz).sqrt()
+    let clear = g > 0.1f32
+    w.field.add_post(Post {
+        x, z, radius,
+        sea_x: if clear { gx / g } else { 0.6f32 },
+        sea_z: if clear { gz / g } else { 0.8f32 },
+        rings: l.post_rings,
+        streaks: l.post_streaks,
+    })
+}
+
+/// Keeps the window of wakes and the window of drifting foam round (x, z), for scenes that travel.
+pub fn Water.follow(mut w: Water, x: f32, z: f32) {
+    if w.field.follow(x, z) && w.field.flows { w.field.set_flow(w.map, 1.0f32) }
+    match move std.mem.replace(mut w.foam, .None) {
+        .Some(foam) => {
+            foam.follow(x, z)
+            w.foam = .Some(move foam)
+        }
+        .None => {}
+    }
 }
 
 /// Height of the travelling surf over the still water, the CPU copy of the shader's `w_surf`.
 pub fn Water.surf_height(w: Water, x: f32, z: f32, shore: f32, depth: f32) -> f32 {
-    let l = w.look
-    let forcing = surf_forcing(l)
-    let shoal = 1.0f32 - ramp(0.0f32, l.surf_reach, shore)
-    if forcing.height <= 0.0f32 || shoal <= 0.0f32 || depth <= 0.0f32 { return 0.0f32 }
-    let rate = std.f32.TAU * l.surf_period / l.surf_set_period
-    let noise = (x * 0.213f32 - z * 0.161f32 + 0.7f32 * (0.155f32 * x + 0.31f32 * z).sin()).sin()
-    let along = 0.4f32 * (0.037f32 * x + 0.053f32 * z + 0.12f32 * noise)
-    let group = 0.29f32 * x + 0.19f32 * z + noise
-    let clock = w.cycles + along + 0.2f32 * (rate * w.cycles + group).sin()
-    let root = ((if shore > 0.0f32 { shore } else { 0.0f32 }) + 1.0f32).sqrt()
-    let psi = clock + 0.625f32 * (root - 1.0f32)
-    let n = psi.floor()
-    let g = psi - n
-    let a = bore_energy(n, group, noise, rate)
-    let b = bore_energy(n + 1.0f32, group, noise, rate)
-    let local = mix(a, b, g)
-    let raw = forcing.height * shoal * local * 0.7f32
-    let cap = 0.42f32 * depth
-    let front = 0.5f32 - 0.36f32 * ramp(0.4f32, 0.9f32, raw / cap)
-    let profile = if g < 1.0f32 - front {
-        let u = 1.0f32 - g / (1.0f32 - front)
-        a * u * u * (3.0f32 - 2.0f32 * u)
-    } else {
-        let u = (g - 1.0f32 + front) / front
-        b * u * u * (3.0f32 - 2.0f32 * u)
-    }
-    let scale = if raw > cap { cap / raw } else { 1.0f32 }
-    forcing.height * shoal * scale * (profile - 0.5f32 * local)
-}
-
-fn bore_energy(n: f32, group: f32, noise: f32, rate: f32) -> f32 {
-    let set = 0.8f32 + 0.27f32 * (rate * n + group - 1.1f32).sin() + 0.08f32 * noise
-    let v = n * 0.618034f32
-    set * (0.8f32 + 0.4f32 * (v - v.floor()))
+    let (along, group, noise) = surf_place(x, z)
+    let sets = std.f32.TAU * w.look.surf_period / w.look.surf_set_period
+    surf_state(w.look, surf_forcing(w.look).height, shore, depth, along, group, noise, w.cycles, sets).height
 }
 
 /// Height of the water at (x, z), the same sum that the vertex shader draws.
@@ -157,7 +212,8 @@ pub fn Water.height_at(w: Water, x: f32, z: f32) -> f32 {
     let depth = -p.bed
     let deep = ramp(w.look.swell_depth * 0.15f32, w.look.swell_depth, depth)
     sum_waves(w.wind, x, z) * wind_shelter(w.look, depth) + sum_waves(w.swell, x, z) * deep +
-        w.surf_height(x, z, p.shore, depth) + w.field.height_at(x, z)
+        w.surf_height(x, z, p.shore, depth) + w.field.height_at(x, z) +
+        lap_height(w.bodies, x, z, depth, w.sea, w.look.ring_life, w.cycles, w.time)
 }
 
 fn put(mut out: Vec<f32>, slot: u64, a: f32, b: f32, c: f32, d: f32) {
@@ -182,19 +238,20 @@ pub fn Water.params(w: Water) -> Vec<f32> {
     put(mut out, 2u64, sheet[0], sheet[1], sheet[2], l.sheet_amount)
     put(mut out, 3u64, wx, wz, l.wind, calm.ripple * (0.35f32 + 0.65f32 * clamp01(l.wind)))
     put(mut out, 4u64, l.ripple_scale, calm.paws, calm.shininess, l.glitter * calm.glitter)
-    put(mut out, 5u64, l.shelter, calm.glass, l.reflection, l.scatter)
-    put(mut out, 6u64, l.swell_depth * 0.15f32, l.swell_depth, 0.0f32, w.time)
+    let q = w.quality
+    put(mut out, 5u64, l.shelter, calm.glass * l.mirror_boost, l.reflection, if q.light_effects { l.scatter } else { 0.0f32 })
+    put(mut out, 6u64, l.swell_depth * 0.15f32, l.swell_depth, l.rain, w.time)
     put(mut out, 7u64, w.cycles, std.f32.TAU * l.surf_period / l.surf_set_period, 1.0f32, 1.0f32)
-    put(mut out, 8u64, forcing.height, l.surf_reach, l.surf_run * forcing.strength.sqrt(), 0.625f32)
+    put(mut out, 8u64, forcing.height, l.surf_reach, l.surf_run * forcing.strength.sqrt(), CROWDING)
     let lift = 0.041f32 * l.surf_amplitude / 0.35f32
     put(mut out, 9u64, l.shore_foam, l.shelf, l.wake_foam, if lift > 0.085f32 { 0.085f32 } else { lift })
     put(mut out, 10u64, w.map.x0, w.map.z0, 1.0f32 / w.map.size, 1.0f32 / w.map.size)
     let reach = w.field.size()
     put(mut out, 11u64, w.field.x0, w.field.z0, 1.0f32 / reach, 1.0f32 / reach)
     put(mut out, 12u64, 1.0f32, 1.0f32, l.flow, if w.map.extend { 1.0f32 } else { 0.0f32 })
-    put(mut out, 13u64, 0.0f32, 0.0f32, 0.0f32, l.sand_grain)
-    put(mut out, 14u64, 0.0f32, 0.0f32, 0.0f32, l.caustics)
-    put(mut out, 15u64, 95.0f32, 148.0f32, 0.0f32, 0.0f32)
+    put(mut out, 13u64, w.origin_x, w.origin_z, if q.refraction { 1.0f32 } else { 0.0f32 }, l.sand_grain)
+    put(mut out, 14u64, q.mirror, l.wake_glow, 0.0f32, if q.light_effects { l.caustics } else { 0.0f32 })
+    put(mut out, 15u64, 0.55f32 * w.view_range, 0.985f32 * w.view_range, calm.distort, calm.blur)
     for i in 0u64..WIND_COUNT {
         let t = w.wind[i]
         put(mut out, WIND_SLOT + i, t.kx, t.kz, t.height, t.phase)
@@ -203,37 +260,103 @@ pub fn Water.params(w: Water) -> Vec<f32> {
         let t = w.swell[i]
         put(mut out, SWELL_SLOT + i, t.kx, t.kz, t.height, t.phase)
     }
-    put(mut out, 26u64, 0.80f32, 0.84f32, 0.85f32, 0.0f32)
-    put(mut out, 27u64, l.calm, l.scenery, l.scenery_distance, 0.0f32)
+    put(mut out, 26u64, 0.80f32, 0.84f32, 0.85f32, l.paw_shimmer)
+    put(mut out, 27u64, l.calm, l.scenery, l.scenery_distance, l.chop)
+    out[28u64 * 4u64 + 3u64] = if q.contact_foam && q.refraction { 1.0f32 } else { 0.0f32 }
+    if w.foam is .Some(f) {
+        let inv = 1.0f32 / f.size()
+        out[28u64 * 4u64] = f.x0
+        out[28u64 * 4u64 + 1u64] = f.z0
+        out[28u64 * 4u64 + 2u64] = inv
+        if q.drifting_foam { out[14u64 * 4u64 + 2u64] = foam_carry(l) }
+    }
+    let glow = linear_rgb(l.glow)
+    put(mut out, 30u64, glow[0], glow[1], glow[2], 0.0f32)
+    if w.trail is .Some(t) {
+        put(mut out, 29u64, t.x0, t.z0, 1.0f32 / t.size(), 1.0f32)
+        out[30u64 * 4u64 + 3u64] = t.way
+        put(mut out, 31u64, t.half_w, t.half_l, t.lifetime, 0.0f32)
+    }
+    let (grow, wide) = lap_growth(if w.sea > 0.0f32 { w.sea } else { 0.0f32 })
+    let bodies = if w.bodies.len() < MAX_BODIES { w.bodies.len() } else { MAX_BODIES }
+    put(mut out, 32u64, grow, wide, w.cycles, bodies.to_f32())
+    put(mut out, 33u64, l.ring_life, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0u64..bodies {
+        let b = w.bodies[i]
+        put(mut out, 34u64 + i, b.x, b.z, if b.hexagon { -b.radius } else { b.radius }, b.reflect)
+    }
+    put(mut out, 42u64, l.clarity, if q.capillaries { 1.0f32 } else { l.fine_glitter }, l.foam_erosion, 0.0f32)
     move out
 }
 
-/// Something that rides on the water. It probes the surface at four points, so a long raft takes
-/// a wave more gently than a small crate.
+/// Something that rides on the water, bow along +z at yaw 0. It probes the surface at nine points
+/// under its hull and follows them on a damped spring, so waves climb a long raft before it lifts.
 @derive(Copy)
 pub struct Floater {
     pub x: f32 = 0.0f32
     pub z: f32 = 0.0f32
     pub yaw: f32 = 0.0f32
-    pub radius: f32 = 0.6f32
-    /// Share of the distance to the surface that it covers in a sixtieth of a second.
-    pub ease: f32 = 0.22f32
+    pub half_w: f32 = 0.6f32
+    pub half_l: f32 = 0.6f32
+    /// Seconds for one bob. Heavier things take longer.
+    pub period: f32 = 1.3f32
+    /// Share of the damping at which bobbing stops.
+    pub damping: f32 = 0.45f32
     pub y: f32 = 0.0f32
     pub pitch: f32 = 0.0f32
     pub roll: f32 = 0.0f32
+    /// Rates of the three above.
+    rise: f32 = 0.0f32
+    pitching: f32 = 0.0f32
+    rolling: f32 = 0.0f32
+}
+
+/// Height, pitch and roll of the water under the hull.
+fn Floater.rest_pose(f: Floater, w: Water) -> (f32, f32, f32) {
+    let (s, c) = std.f32.sin_cos(f.yaw)
+    let hw = f.half_w * 0.85f32
+    let hl = f.half_l * 0.85f32
+    let sum = 0.0f32
+    let along = 0.0f32
+    let across = 0.0f32
+    for u in [-1.0f32, 0.0f32, 1.0f32] {
+        for v in [-1.0f32, 0.0f32, 1.0f32] {
+            let h = w.height_at(f.x + u * hw * c + v * hl * s, f.z - u * hw * s + v * hl * c)
+            sum += h
+            across += h * u
+            along += h * v
+        }
+    }
+    (sum / 9.0f32, (-along / (6.0f32 * hl)).atan(), (across / (6.0f32 * hw)).atan())
+}
+
+/// Sets the hull down on the water where it is, without a bounce.
+pub fn Floater.settle(mut f: Floater, w: Water) {
+    let (y, pitch, roll) = f.rest_pose(w)
+    f.y = y
+    f.pitch = pitch
+    f.roll = roll
+    f.rise = 0.0f32
+    f.pitching = 0.0f32
+    f.rolling = 0.0f32
 }
 
 pub fn Floater.step(mut f: Floater, w: Water, dt: f32) {
-    let (s, c) = std.f32.sin_cos(f.yaw)
-    let r = f.radius
-    let bow = w.height_at(f.x + s * r, f.z + c * r)
-    let stern = w.height_at(f.x - s * r, f.z - c * r)
-    let right = w.height_at(f.x + c * r, f.z - s * r)
-    let left = w.height_at(f.x - c * r, f.z + s * r)
-    let k = 1.0f32 - (1.0f32 - f.ease).pow(dt * 60.0f32)
-    f.y = mix(f.y, (bow + stern + right + left) * 0.25f32, k)
-    f.pitch = mix(f.pitch, std.f32.atan2(stern - bow, 2.0f32 * r), k)
-    f.roll = mix(f.roll, std.f32.atan2(right - left, 2.0f32 * r), k)
+    let (y, pitch, roll) = f.rest_pose(w)
+    let omega = std.f32.TAU / f.period
+    let drag = 2.0f32 * f.damping * omega
+    // Short steps keep a light, quick hull stable when frames are slow.
+    let left = if dt > 0.25f32 { 0.25f32 } else { dt }
+    while left > 0.0f32 {
+        let h = if left > 0.017f32 { 0.017f32 } else { left }
+        left -= h
+        f.rise += (omega * omega * (y - f.y) - drag * f.rise) * h
+        f.y += f.rise * h
+        f.pitching += (omega * omega * (pitch - f.pitch) - drag * f.pitching) * h
+        f.pitch += f.pitching * h
+        f.rolling += (omega * omega * (roll - f.roll) - drag * f.rolling) * h
+        f.roll += f.rolling * h
+    }
 }
 
 pub fn Floater.rotation(f: Floater) -> math.Quat {

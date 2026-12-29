@@ -1,0 +1,92 @@
+namespace game_water
+
+// Water lapping at solid bodies, ported from Cozywater (MIT, Copyright (c) 2026 Ohad Barzilay
+// (Civax)). See LICENSES/cozywater.txt. `w_laps` in water_shared.glsl is the same sum.
+
+/// A post, a rock or a block that stands in the water. Rings leave its sides at the pace of the
+/// waves that reach the shore, and the water at its sides swings up and down.
+@derive(Copy)
+pub struct Body {
+    pub x: f32
+    pub z: f32
+    /// For a hexagon, the distance from the middle to a corner. One corner points along +x.
+    pub radius: f32
+    /// Strength of the lapping, 0..1.
+    pub reflect: f32 = 0.5f32
+    pub hexagon: bool = false
+}
+
+/// The shader takes this many bodies.
+pub const MAX_BODIES: u64 = 8u64
+const RIDGE_MEAN: f32 = 0.4461490f32
+
+/// How tall and how wide waves of this size (m) make the lapping, both 0..1.
+fn lap_growth(sea: f32) -> (f32, f32) {
+    let wide = sea / 0.1f32
+    (1.0f32 - (-sea / 0.06f32).exp(), 1.0f32 - (-wide * wide).exp())
+}
+
+fn lap_ridge(u: f32) -> f32 {
+    (1.0f32 + RIDGE_MEAN) * (2.0f32 * ((std.f32.TAU * u).cos() - 1.0f32)).exp() - RIDGE_MEAN
+}
+
+fn lap_clock(u: f32) -> f32 {
+    u + 0.07f32 * (std.f32.TAU / 3.0f32 * u).sin() + 0.045f32 * (std.f32.TAU / 5.0f32 * u).sin()
+}
+
+/// Distance from the outline of a hexagon with corners `r` away from its middle. Negative inside.
+pub fn hexagon_distance(x: f32, z: f32, r: f32) -> f32 {
+    let side = r * 0.8660254f32
+    let qx = x.abs()
+    let qz = z.abs()
+    let fold = 2.0f32 * (if qx * -0.8660254f32 + qz * 0.5f32 < 0.0f32 { qx * -0.8660254f32 + qz * 0.5f32 } else { 0.0f32 })
+    qx += 0.8660254f32 * fold
+    qz -= 0.5f32 * fold
+    let edge = 0.57735027f32 * side
+    qx -= if qx > edge { edge } else if qx < -edge { -edge } else { qx }
+    qz -= side
+    let l = (qx * qx + qz * qz).sqrt()
+    if qz > 0.0f32 { l } else { -l }
+}
+
+/// Height (m) that the lapping round `bodies` adds at (x, z).
+fn lap_height(bodies: [Body], x: f32, z: f32, depth: f32, sea: f32, ring_life: f32, cycles: f32, time: f32) -> f32 {
+    let (grow, wide) = lap_growth(sea)
+    if grow <= 0.0f32 { return 0.0f32 }
+    let way = 1e9f32
+    let spacing = 1.0f32
+    let share = 0.0f32
+    let range = 1.0f32
+    for b in bodies {
+        let dx = x - b.x
+        let dz = z - b.z
+        let l = (dx * dx + dz * dz).sqrt()
+        let r = b.radius
+        let natural = 0.42f32 * r.sqrt()
+        let most = if natural < 0.25f32 { 0.25f32 } else if natural > 1.5f32 { 1.5f32 } else { natural }
+        let gap = 0.18f32 + (most - 0.18f32) * wide
+        if l - r > gap * 6.8f32 { continue }
+        let outline = if b.hexagon { hexagon_distance(dx, dz, r) } else { l - r }
+        let d = if outline > 0.0f32 { outline } else { 0.0f32 }
+        let oval = if b.hexagon { l - 0.9129f32 * r } else { l - r }
+        if oval < 0.45f32 * d { oval = 0.45f32 * d }
+        let q = (d + (oval - d) * ramp(0.0f32, 3.3f32, d / gap)) / gap
+        let s = q / (1.0f32 + 0.07f32 * (if q > 0.0f32 { q } else { 0.0f32 }))
+        let mine = if way > 1e8f32 { 1.0f32 } else { clamp01(0.5f32 + way - s) }
+        way = if mine == 1.0f32 { s } else { mix(way, s, mine) - 0.5f32 * mine * (1.0f32 - mine) }
+        spacing = mix(spacing, gap, mine)
+        share = mix(share, b.reflect * grow, mine)
+        range = mix(range, (if b.hexagon { ring_life } else { 1.0f32 }) * (1.6f32 + 3.0f32 * wide), mine)
+    }
+    share *= ramp(0.02f32, 0.2f32, depth)
+    if way >= range || share <= 0.0f32 { return 0.0f32 }
+    let bend = 0.025f32 * (2.3f32 * x + 1.1f32 * z + 0.35f32 * time).sin() +
+        0.015f32 * (-1.9f32 * x + 3.1f32 * z - 0.5f32 * time + 1.7f32).sin()
+    let beat = bend - cycles
+    let force = 0.74f32 + 0.26f32 * (0.83f32 * x - 1.12f32 * z + 2.1f32 * (way + beat) + 0.9f32).sin()
+    let fade = 1.0f32 - way / range
+    let leaving = force * fade * fade * lap_ridge(lap_clock(way + beat))
+    let left = range - way
+    let swing = 1.2f32 * (-0.55f32 * way).exp() * lap_ridge(lap_clock(beat - way / 2.2f32))
+    0.23f32 * spacing * share * (leaving + swing * (if left < 1.0f32 { left } else { 1.0f32 }))
+}
