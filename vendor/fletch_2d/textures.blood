@@ -1548,7 +1548,7 @@ priv fn png_push_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
     let start = out.len()
     out.push_bytes(tag)
     out.push_bytes(data)
-    let crc = image.png.crc32_from(0u32, out.view_of()[start..out.len()])
+    let crc = std.hash.crc32_from(0u32, out.view_of()[start..out.len()])
     png_push_u32_be(mut out, crc)
 }
 

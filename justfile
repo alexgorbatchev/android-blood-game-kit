@@ -1,7 +1,5 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-export PATH := env_var("HOME") + "/.blood/bin:" + env_var("PATH")
-
 default:
     @just --list
 

@@ -21,7 +21,7 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 6 Showcase scenes (including Golden Hour, Noon, and Midnight World 3D renders) into `.tmp/screenshots/`. |
 | `examples/showcase_android` | Thin Android entrypoint, `android.env`, and custom adaptive launcher icon overlay (`io.github.alexgorbatchev.bloodkitshowcase`) for `showcase`. |
 | `examples/showcase_mac` | Thin macOS desktop runner for `showcase` (keys `1`–`6` switch scenes, `WASD` simulates tilt/movement, `J` jumps, `T`/`C` cycle Time-of-Day, `F`/`E` fire/dash). |
-| `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` for Blood `0.0.25`). |
+| `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` and a `std.hash` CRC-32 call in `fletch_2d` for Blood `0.0.26`). |
 
 ## Commands
 

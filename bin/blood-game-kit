@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.blood/bin:$PATH"
-
 KIT_ROOT=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")
 KIT_GIT_URL="${BLOOD_GAME_KIT_URL:-https://github.com/alexgorbatchev/android-blood-game-kit.git}"
 UPDATER_GIT_URL="${ANDROID_UPDATER_KIT_URL:-https://github.com/alexgorbatchev/android-updater-kit.git}"
@@ -381,7 +379,7 @@ EOF
     cat > "$dir/workspace.blood" <<EOF
 Workspace {
     members: ["app", "android", "mac"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
 }
 EOF
 
@@ -392,8 +390,6 @@ EOF
 
     cat > "$dir/justfile" <<EOF
 set shell := ["bash", "-euo", "pipefail", "-c"]
-
-export PATH := env_var("HOME") + "/.blood/bin:" + env_var("PATH")
 
 default:
     @just --list
