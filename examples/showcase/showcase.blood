@@ -53,6 +53,14 @@ pub enum Msg {
     ArenaKeyFire,
     ArenaKeyDash,
 
+    // World 3D (Time-of-Day PBR + Skeleton + Character + Triggers) controls
+    WorldSetHour(f32),
+    WorldSetPreset(game_core.TimePreset),
+    WorldCyclePreset,
+    WorldToggleAutoCycle,
+    WorldSetClouds(f32),
+    WorldJump,
+
     // Kit Lab controls
     LabSelectTab(LabTab),
     LabHaptic(game_platform.HapticKind),
@@ -63,6 +71,8 @@ pub enum Msg {
     LabPlayBlast,
     LabPlayChime,
     LabTestQoa,
+    LabTestStream,
+    LabTestSpatial(i32),
     LabSetChimePitch(f32),
     LabMusicToggle,
     LabMusicStop,
@@ -72,8 +82,16 @@ pub enum Msg {
     LabSaveReload,
     LabSaveDelete,
     LabTestSnapshot,
+    LabTestBackup,
     LabToggleKeepScreenOn,
     LabToggleBackIntercept,
+    LabToggleLocale,
+    LabPushToast,
+    LabListSelect(u64),
+    LabListScroll(f32),
+    LabTextTap,
+    LabTextType,
+    LabTextBackspace,
     LabOpenModal(ModalPreview),
     LabWriteCrashTest,
     LabClearCrashLog,
@@ -92,6 +110,7 @@ pub struct Model {
     pub tilt: TiltDemo
     pub ortho: OrthoDemo
     pub arena: ArenaDemo
+    pub world: WorldDemo
     pub lab: LabDemo
 
     pub insts: Vec<game_render.Scene3DInstance>
@@ -107,6 +126,7 @@ pub struct Model {
     pub clock: game_core.FixedClock = game_core.FixedClock { fixed_dt: 0.016666668f32, pace: 1.0f32 }
     pub particles: game_core.ParticlePool
     pub callouts: game_core.CalloutPool
+    pub toasts: game_hud.ToastQueue
     pub shake: game_core.ScreenShake = game_core.ScreenShake {}
 
     pub vp_w: f32 = 412.0f32
@@ -140,6 +160,9 @@ pub struct Model {
     pub lab_dragging: bool = false
     pub lab_last_x: f32 = 0.0f32
     pub lab_last_y: f32 = 0.0f32
+    pub world_dragging: bool = false
+    pub world_last_x: f32 = 0.0f32
+    pub world_last_y: f32 = 0.0f32
 
     pub stats: game_core.NerdStats
     pub chip: str = ""
@@ -158,6 +181,7 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         tilt: TiltDemo.new(0i64),
         ortho: OrthoDemo.new(0i64),
         arena: ArenaDemo.new(0i64),
+        world: WorldDemo.new(),
         lab: LabDemo.new(),
         insts: move insts,
         mixer: game_audio.SfxMixer.new(),
@@ -165,6 +189,7 @@ pub fn Model.new(safe_area: game_hud.SafeArea) -> Model {
         audio_buf: move audio_buf,
         particles: game_core.ParticlePool.new(192u64),
         callouts: game_core.CalloutPool.new(),
+        toasts: game_hud.ToastQueue.new(),
         safe_area,
         stats: game_core.NerdStats.new(),
         updates: game_hud.Updates.new(),
@@ -400,6 +425,17 @@ priv fn load_assets_once(mut m: Model) needs { game_platform.PlatformHost } {
         ofl_bytes = raw.len()
     }
 
+    let level_bytes: u64 = 0u64
+    let level_entities: u64 = 0u64
+    if game_platform.load_asset_bytes("levels/plaza.lvl") is .Some(raw) {
+        level_bytes = raw.len()
+        let txt = std.text.from_utf8(raw) ?? ""
+        if txt.len() > 0u64 {
+            m.world.load_level_text(txt)
+            level_entities = m.world.level.entities.len()
+        }
+    }
+
     m.lab.record_assets(
         crate_bytes,
         crate_w,
@@ -411,6 +447,7 @@ priv fn load_assets_once(mut m: Model) needs { game_platform.PlatformHost } {
         ofl_bytes,
     )
     m.lab.record_v2_assets(sprites_bytes, star_bytes, star_verts)
+    m.lab.record_v3_level(level_bytes, level_entities)
 }
 
 priv fn load_saved_state(mut m: Model) needs { game_platform.PlatformHost } {
@@ -516,9 +553,10 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
         fire_haptic_code(code, m.lab.haptic_strength)
     }
 
-    let focused = game_platform.has_audio_focus()
-    m.lab.audio_focus = focused
-    m.mixer.music.set_audio_focus(focused)
+    let focus_lvl = game_platform.audio_focus_level()
+    m.lab.audio_focus_level = focus_lvl
+    m.lab.audio_focus = focus_lvl > 0.5f32
+    m.mixer.music.set_focus_level(focus_lvl)
     m.lab.music_playing = m.mixer.music.playing
 
     let want_awake = m.lab.keep_screen_on && !m.paused && (m.modal_preview is .None)
@@ -598,6 +636,17 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) needs { game_p
                 m.ortho.set_zoom(m.ortho.cam.zoom * inp.pinch_scale)
             }
         }
+        .World => {
+            if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
+                m.world.orbit_drag(inp.pan_x, inp.pan_y)
+            }
+            if (inp.pinch_scale - 1.0f32).abs() > 0.001f32 {
+                m.world.zoom_delta(inp.pinch_scale)
+            }
+            if (inp.buttons & game_render.BTN_A) != 0u32 {
+                m.world.queue_jump()
+            }
+        }
         .Lab => {
             if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
                 m.lab.orbit.turn(inp.pan_x, inp.pan_y)
@@ -617,8 +666,9 @@ pub fn Model.needs_continuous_frames(m: Model) -> bool {
     if !m.paused { return true }
     if m.particles.active_count() > 0u64 { return true }
     if m.callouts.active_count() > 0u64 { return true }
+    if m.toasts.active_count() > 0u64 { return true }
     if m.shake.is_active() { return true }
-    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging || m.arena.stick.active { return true }
+    if !(m.pile.hold is .None) || m.tilt.drag_active || m.lab_dragging || m.world_dragging || m.arena.stick.active { return true }
     match m.updates.state {
         .Checking | .Downloading { .. } | .Installing(_) => true
         _ => false
@@ -676,12 +726,31 @@ pub fn step_physics(mut m: Model, now_ns: u64) {
                 )
                 if h != 0u32 { m.pending_haptic = h }
             }
+            .World => {
+                let kx = m.stick_x + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_x } else { 0.0f32 })
+                let ky = m.stick_y + (if m.sim_key_timer > 0.0f32 { m.sim_tilt_y } else { 0.0f32 })
+                let (h, zone) = m.world.step(dt, kx, ky)
+                if h != 0u32 { m.pending_haptic = h }
+                if zone.len() > 0u64 {
+                    m.toasts.push("Checkpoint: ${zone}", 0x4fd1a5u32, 2.2f32)
+                    if m.chime_clip is .Some(cid) {
+                        m.mixer.trigger_clip(cid, 0.55f32, 1.15f32, 0.0f32)
+                    }
+                    m.callouts.spawn(
+                        m.world.ctrl.pos.add(math.Vec3.new(0.0f32, 2.2f32, 0.0f32)),
+                        zone,
+                        0x4fd1a5u32,
+                        1.4f32,
+                    )
+                }
+            }
             .Lab => {
                 m.lab.step(dt, m.last_sensors)
             }
         }
         m.particles.step(dt)
         m.callouts.step(dt)
+        m.toasts.step(dt)
         m.shake.step(dt)
     }
     let t1 = std.perf.now_ns()
@@ -749,6 +818,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
     ensure_gpu_assets(mut m)
 
     let lights: Vec<game_render.PointLight> = []
+    let atmo = game_render.Scene3DAtmosphere.studio_default()
     let (cam, vp) = match m.scene {
         .Pile => {
             lights = m.pile.point_lights()
@@ -767,6 +837,12 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             lights = move al
             (ac, avp)
         }
+        .World => {
+            let (wc, wvp, wa, wl) = m.world.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
+            atmo = wa
+            lights = move wl
+            (wc, wvp)
+        }
         .Lab => {
             lights = m.lab.point_lights()
             m.lab.build_scene(m.vp_w, m.vp_h, m.shadows, mut m.insts)
@@ -774,7 +850,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
     }
     m.last_vp = vp
 
-    // Append active particles from the shared ParticlePool across all 5 scenes.
+    // Append active particles from the shared ParticlePool across all 6 scenes.
     let p_count = m.particles.particles.len()
     for i in 0u64..p_count {
         let pt = m.particles.particles[i]
@@ -791,6 +867,8 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             material: [0.2f32, 0.0f32, 0.85f32, 1.0f32],
         })
     }
+
+    game_render.Scene3D.set_atmosphere(atmo)
 
     if m.lights_enabled {
         game_render.Scene3D.set_lights(lights.view_of())
@@ -812,6 +890,7 @@ pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game
         .Tilt => (m.insts.len().to_u32(), 1u32, 0u64, 0u64, 1u32)
         .Ortho => (m.ortho.targets.len().to_u32(), m.ortho.targets.len().to_u32(), 0u64, 0u64, 1u32)
         .Arena => (m.arena.world.bodies.len().to_u32(), m.arena.world.bodies.len().to_u32(), 0u64, 0u64, 1u32)
+        .World => (m.insts.len().to_u32(), m.world.skel.len().to_u32(), 0u64, m.world.skel.len(), 1u32)
         .Lab => (m.insts.len().to_u32(), 5u32, 0u64, 0u64, 1u32)
     }
     let ui_ms = if tel.is_shared_route != 0u32 { tel.ui_ms } else { ui_ms_override }
@@ -894,11 +973,22 @@ pub fn prepare_headless_scene(mut m: Model, scene: DemoScene) {
             let _ = m.arena.trigger_dash(mut m.mixer, mut m.particles, mut m.shake)
             let _ = m.arena.trigger_fire(mut m.mixer, m.chime_clip, mut m.particles, mut m.shake)
         }
+        .World => {
+            m.world.reset()
+            m.world.set_preset(.GoldenHour)
+        }
         .Lab => {
             m.lab.tab = .Feel
             m.lab.trigger_pulse()
         }
     }
+}
+
+/// Configures a deterministic World 3D scene at the requested Time-of-Day preset for headless renders.
+pub fn prepare_headless_world(mut m: Model, preset: game_core.TimePreset) {
+    prepare_headless_scene(mut m, .World)
+    m.world.set_preset(preset)
+    m.world.tod.cloud_time = 2.4f32
 }
 
 priv fn switch_scene(mut m: Model, next: DemoScene) {
@@ -908,6 +998,7 @@ priv fn switch_scene(mut m: Model, next: DemoScene) {
     m.menu_open = false
     m.modal_preview = .None
     m.lab_dragging = false
+    m.world_dragging = false
     m.mouse_touch_down = false
     m.pile.ptr_up()
     m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
@@ -949,6 +1040,71 @@ priv fn run_qoa_roundtrip_demo(mut m: Model) {
             m.lab.qoa_status = "QOA decode failed"
         }
     }
+}
+
+priv fn run_stream_adpcm_demo(mut m: Model) needs { game_platform.PlatformHost } {
+    if game_platform.load_asset_bytes("sfx/ambience.wav") is .Some(raw) {
+        if game_audio.ImaAdpcmStream.open(move raw) is .Some(st) {
+            let tmp: Vec<f32> = Vec.filled(512u64, 0.0f32)
+            let got = st.read_stereo(mut tmp.view_of_mut(), 256u64, true)
+            let comp = st.compressed_bytes()
+            let cache = st.cache_bytes()
+            m.lab.stream_status = "Stream OK (${got}f · ${comp}B / ${cache}B RAM)"
+            m.lab.last_audio = m.lab.stream_status.clone()
+            m.lab.trigger_pulse()
+            if m.chime_clip is .Some(cid) {
+                m.mixer.trigger_clip(cid, 0.70f32, 1.05f32, 0.0f32)
+            }
+            return
+        }
+    }
+    m.lab.stream_status = "Stream unavailable (missing ambience.wav)"
+}
+
+priv fn run_spatial_audio_demo(mut m: Model, dir_i: i32) {
+    let sx = if dir_i < 0i32 { -4.5f32 } else if dir_i > 0i32 { 4.5f32 } else { 0.0f32 }
+    let sz = if dir_i == 0i32 { -2.0f32 } else { -3.5f32 }
+    let res = game_audio.spatial_gain_pan(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [sx, 0.0f32, sz],
+        2.0f32,
+        14.0f32,
+    )
+    let dir_lbl = if dir_i < 0i32 { "Left" } else if dir_i > 0i32 { "Right" } else { "Center" }
+    m.lab.spatial_status = "3D ${dir_lbl}: g=${game_core.fmt_2(res.gain)} pan=${game_core.fmt_2(res.pan)}"
+    m.lab.last_audio = m.lab.spatial_status.clone()
+    m.lab.trigger_pulse()
+    if m.chime_clip is .Some(cid) {
+        m.mixer.trigger_clip(cid, 0.90f32 * res.gain, 1.0f32, res.pan)
+    } else {
+        m.mixer.trigger_thud(0.85f32 * res.gain, 1.0f32, res.pan)
+    }
+}
+
+priv fn run_backup_roundtrip_demo(mut m: Model) {
+    let bundle = game_platform.BackupBundle.new("blood-kit-showcase")
+    bundle.add_slot(SAVE_SLOT, build_state_store(m))
+    let hex = bundle.export_hex()
+    let hex_len = hex.len()
+    let ok = match game_platform.BackupBundle.import_hex(hex) {
+        .Some(restored) => {
+            if restored.get_slot(SAVE_SLOT) is .Some(st) {
+                (st.get_i64("lab_counter") ?? -1i64) == m.lab.lab_counter
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    if ok {
+        m.lab.backup_status = "CRC32 Backup OK (${hex_len} hex)"
+        m.lab.save_status = "Backup verified"
+        m.toasts.push("Backup CRC32 verified (${hex_len} chars)", 0x4fd1a5u32, 2.2f32)
+    } else {
+        m.lab.backup_status = "Backup verify failed"
+    }
+    m.lab.trigger_pulse()
 }
 
 pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {
@@ -995,6 +1151,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 .Arena => {
                     m.arena.reset()
                     m.arena.layout_controls(m.vp_w, m.vp_h, m.safe_area)
+                }
+                .World => {
+                    m.world.reset()
+                    m.toasts.push("Plaza reset · Golden Hour", 0xffc857u32, 1.8f32)
                 }
                 .Lab => {
                     m.lab.orbit = game_core.Orbit {
@@ -1164,6 +1324,45 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
 
+        // World 3D Time-of-Day PBR controls
+        .WorldSetHour(h) => {
+            m.world.tod.auto_cycle = false
+            m.world.set_hour(h)
+        }
+        .WorldSetPreset(p) => {
+            m.world.set_preset(p)
+            m.toasts.push("${p.label()} · ${m.world.tod.formatted_clock()}", 0x5fd4f0u32, 1.8f32)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.55f32)
+        }
+        .WorldCyclePreset => {
+            let h = m.world.tod.hour
+            let next = if h < 8.0f32 {
+                game_core.TimePreset.Noon
+            } else if h < 15.0f32 {
+                game_core.TimePreset.GoldenHour
+            } else if h < 20.0f32 {
+                game_core.TimePreset.Midnight
+            } else {
+                game_core.TimePreset.Dawn
+            }
+            m.world.set_preset(next)
+            m.toasts.push("${next.label()} · ${m.world.tod.formatted_clock()}", 0x5fd4f0u32, 1.8f32)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.55f32)
+        }
+        .WorldToggleAutoCycle => {
+            m.world.toggle_auto_cycle()
+            let lbl = if m.world.tod.auto_cycle { "24h Cycle: On" } else { "24h Cycle: Paused" }
+            m.toasts.push(lbl, 0xffc857u32, 1.6f32)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .WorldSetClouds(cov) => {
+            m.world.set_clouds(cov)
+        }
+        .WorldJump => {
+            m.world.queue_jump()
+            game_platform.haptic(.Light, m.lab.haptic_strength * 0.6f32)
+        }
+
         // Kit Lab controls
         .LabSelectTab(tab) => {
             m.lab.tab = tab
@@ -1226,6 +1425,14 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .LabTestQoa => {
             run_qoa_roundtrip_demo(mut m)
             game_platform.haptic(.Light, m.lab.haptic_strength * 0.65f32)
+        }
+        .LabTestStream => {
+            run_stream_adpcm_demo(mut m)
+            game_platform.haptic(.Light, m.lab.haptic_strength * 0.6f32)
+        }
+        .LabTestSpatial(dir_i) => {
+            run_spatial_audio_demo(mut m, dir_i)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
         }
         .LabSetChimePitch(p) => {
             m.lab.set_chime_pitch(p)
@@ -1295,6 +1502,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             m.lab.snapshot_status = m.lab.save_status.clone()
             game_platform.haptic(.Success, m.lab.haptic_strength * 0.65f32)
         }
+        .LabTestBackup => {
+            run_backup_roundtrip_demo(mut m)
+            game_platform.haptic(.Success, m.lab.haptic_strength * 0.7f32)
+        }
         .LabToggleKeepScreenOn => {
             m.lab.keep_screen_on = !m.lab.keep_screen_on
             m.settings_dirty = true
@@ -1304,6 +1515,41 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             m.lab.back_intercept = !m.lab.back_intercept
             m.settings_dirty = true
             game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .LabToggleLocale => {
+            m.lab.locale_es = !m.lab.locale_es
+            let msg_txt = m.lab.tr_1("toast_msg", m.lab.name_input.value)
+            m.toasts.push(msg_txt, 0x5fd4f0u32, 2.2f32)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .LabPushToast => {
+            let msg_txt = m.lab.tr_1("toast_msg", m.lab.name_input.value)
+            m.toasts.push(msg_txt, 0x4fd1a5u32, 2.4f32)
+            game_platform.haptic(.Light, m.lab.haptic_strength * 0.6f32)
+        }
+        .LabListSelect(idx) => {
+            m.lab.list_state.selected = idx.to_i64()
+            let names: [str; 6] = ["PBR Atmosphere", "ADPCM Stream", "Skeleton Anim", "Level Loader", "Scroll + Toast", "CRC32 Backup"]
+            let picked = if idx < 6u64 { names[idx] } else { "Item" }
+            m.toasts.push("Selected: ${picked}", 0xffc857u32, 1.8f32)
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .LabListScroll(dy) => {
+            m.lab.list_state.scroll_by(dy, 6u64)
+        }
+        .LabTextTap => {
+            m.lab.name_input.focused = !m.lab.name_input.focused
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.45f32)
+        }
+        .LabTextType => {
+            m.lab.name_input.focused = true
+            m.lab.name_input.push_char("*")
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.45f32)
+        }
+        .LabTextBackspace => {
+            m.lab.name_input.focused = true
+            m.lab.name_input.backspace()
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.45f32)
         }
         .LabOpenModal(mp) => {
             m.modal_preview = mp
@@ -1375,6 +1621,11 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     m.mouse_touch_x = x
                     m.mouse_touch_y = y
                 }
+                .World => {
+                    m.world_dragging = true
+                    m.world_last_x = x
+                    m.world_last_y = y
+                }
                 .Lab => {
                     m.lab_dragging = true
                     m.lab_last_x = x
@@ -1398,6 +1649,15 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         m.mouse_touch_y = y
                     }
                 }
+                .World => {
+                    if m.world_dragging {
+                        let dx = x - m.world_last_x
+                        let dy = y - m.world_last_y
+                        m.world.orbit_drag(dx, dy)
+                        m.world_last_x = x
+                        m.world_last_y = y
+                    }
+                }
                 .Lab => {
                     if m.lab_dragging {
                         let dx = x - m.lab_last_x
@@ -1415,11 +1675,13 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)
             m.mouse_touch_down = false
             m.lab_dragging = false
+            m.world_dragging = false
         }
         .ZoomDelta(factor) => {
             match m.scene {
                 .Pile => m.pile.zoom_delta(factor)
                 .Ortho => m.ortho.set_zoom(m.ortho.cam.zoom * factor)
+                .World => m.world.zoom_delta(factor)
                 .Lab => {
                     let d = m.lab.orbit.distance / factor
                     m.lab.orbit.distance = if d < 6.0f32 { 6.0f32 } else if d > 18.0f32 { 18.0f32 } else { d }
@@ -1466,7 +1728,7 @@ priv fn hug_btn<Msg>(
 priv fn scene_switcher(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
     let active_idx = m.scene.to_index()
     v.row("scene_bar", ui.Box { w: .Fill, gap: 2.0f32, align: .Center, style: st.seg_track }) { mut v =>
-        for i in 0u64..5u64 {
+        for i in 0u64..6u64 {
             let sc = DemoScene.from_index(i)
             let active = i == active_idx
             let cell_st = if active { st.seg_on } else { st.seg_off }
@@ -1488,6 +1750,7 @@ priv fn scene_subtitle(m: Model) -> str {
         .Tilt => "Score ${m.tilt.score} · Best ${m.tilt.flow.best_score}"
         .Ortho => m.ortho.subtitle()
         .Arena => m.arena.subtitle()
+        .World => "${m.world.tod.formatted_clock()} · ${fps_s}"
         .Lab => "${m.lab.tab.title()} · ${fps_s}"
     }
 }
@@ -1511,6 +1774,12 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                 Msg.PileSetPaint(game_core.PaintMode.from_index(i))
             }
             game_hud.toggle_row(mut v, st, "row_sleep", "Allow sleeping", m.pile.sleeping, .PileToggleSleep)
+        } else if m.scene is .World {
+            let cl_pct = (m.world.tod.cloud_coverage * 100.0f32).round().to_u32()
+            game_hud.slider_row(mut v, st, "row_clouds", "Clouds: ${cl_pct}%",
+                m.world.tod.cloud_coverage, 0.0f32, 1.0f32, 0.05f32) { val => Msg.WorldSetClouds(val) }
+            game_hud.toggle_row(mut v, st, "row_cycle", "Auto 24h cycle", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
+            game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
         } else {
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
             game_hud.toggle_row(mut v, st, "row_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
@@ -1750,6 +2019,12 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                     compact_btn(mut v, st, "a_chime", "Chime", false, .LabPlayChime)
                     compact_btn(mut v, st, "a_qoa", "QOA", false, .LabTestQoa)
                 }
+                v.row("v3_aud_row", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
+                    compact_btn(mut v, st, "a_stream", "Stream", false, .LabTestStream)
+                    compact_btn(mut v, st, "a_sp_l", "3D L", false, .LabTestSpatial(-1i32))
+                    compact_btn(mut v, st, "a_sp_c", "3D C", false, .LabTestSpatial(0i32))
+                    compact_btn(mut v, st, "a_sp_r", "3D R", false, .LabTestSpatial(1i32))
+                }
                 game_hud.slider_row(mut v, st, "sl_pitch", "Pitch: ${game_core.fmt_2(m.lab.chime_pitch)}x",
                     m.lab.chime_pitch, 0.6f32, 1.6f32, 0.05f32) { val => Msg.LabSetChimePitch(val) }
                 v.row("mus_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
@@ -1771,38 +2046,63 @@ priv fn draw_lab_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
                     }
                     v.text("st", m.lab.save_status, st.sub)
                 }
-                v.row("sav_btns", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
+                v.row("sav_btns", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
                     compact_btn(mut v, st, "s_inc", "+1", true, .LabCounterInc)
                     compact_btn(mut v, st, "s_save", "Save", false, .LabSaveWrite)
-                    compact_btn(mut v, st, "s_load", "Reload", false, .LabSaveReload)
+                    compact_btn(mut v, st, "s_load", "Load", false, .LabSaveReload)
                     compact_btn(mut v, st, "s_snap", "Snap", false, .LabTestSnapshot)
-                    compact_btn(mut v, st, "s_del", "Delete", false, .LabSaveDelete)
+                    compact_btn(mut v, st, "s_bkp", "Backup", false, .LabTestBackup)
+                    compact_btn(mut v, st, "s_del", "Del", false, .LabSaveDelete)
                 }
                 v.col("asset_box", ui.Box { w: .Fill, gap: 1.0f32 }) { mut v =>
-                    v.text("a1", m.lab.crate_asset_line(), mono_st)
-                    v.text("a2", m.lab.sprites_asset_line(), mono_st)
-                    v.text("a3", m.lab.star_asset_line(), mono_st)
-                    v.text("a4", m.lab.chime_asset_line(), mono_st)
+                    v.text("a0", m.lab.backup_status, mono_st)
+                    v.text("a1", m.lab.level_asset_line(), mono_st)
+                    v.text("a2", m.lab.crate_asset_line(), mono_st)
+                    v.text("a3", m.lab.sprites_asset_line(), mono_st)
+                    v.text("a4", m.lab.star_asset_line(), mono_st)
                     v.text("a5", m.lab.ambience_asset_line(), mono_st)
                 }
             }
             .System => {
-                game_hud.toggle_row(mut v, st, "sys_awake", "Keep screen on", m.lab.keep_screen_on, .LabToggleKeepScreenOn)
-                game_hud.toggle_row(mut v, st, "sys_back", "Back intercept (hits: ${m.lab.back_press_count})", m.lab.back_intercept, .LabToggleBackIntercept)
-                v.row("sys_modals", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
-                    compact_btn(mut v, st, "m_title", "Title UI", false, .LabOpenModal(.Title))
-                    compact_btn(mut v, st, "m_pause", "Pause UI", false, .LabOpenModal(.Pause))
-                    compact_btn(mut v, st, "m_over", "Game Over UI", false, .LabOpenModal(.GameOver))
-                }
-                v.row("sys_crash", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
-                    v.col("cr_lbl", ui.Box { w: .Fill, gap: 1.0f32 }) { mut v =>
-                        let vp_cls = viewport_class_label(game_hud.viewport_class(m.vp_w))
-                        v.text("lc", "${vp_cls} (${m.vp_w.round().to_u32()}dp) · ${m.lab.lifecycle_last} (${m.lab.lifecycle_count})", mono_st)
-                        v.text("cr", m.lab.crash_preview, mono_st)
+                game_hud.toggle_row(mut v, st, "sys_awake", m.lab.tr("keep_awake"), m.lab.keep_screen_on, .LabToggleKeepScreenOn)
+                game_hud.toggle_row(mut v, st, "sys_back", "${m.lab.tr("back_int")} (${m.lab.back_press_count})", m.lab.back_intercept, .LabToggleBackIntercept)
+                v.row("sys_txt_row", ui.Box { w: .Fill, gap: 5.0f32, align: .Center }) { mut v =>
+                    v.col("txt_wrap", ui.Box { w: .Fill }) { mut v =>
+                        game_hud.text_field(mut v, st, "lab_name", m.lab.name_input, .LabTextTap)
                     }
-                    hug_btn(mut v, st, "cr_test", "Log", false, .LabWriteCrashTest)
-                    hug_btn(mut v, st, "cr_clr", "Clear", false, .LabClearCrashLog)
+                    hug_btn(mut v, st, "t_add", "+", false, .LabTextType)
+                    hug_btn(mut v, st, "t_del", "Del", false, .LabTextBackspace)
                 }
+                v.row("sys_i18n_row", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
+                    compact_btn(mut v, st, "t_lang", m.lab.tr("lang_btn"), m.lab.locale_es, .LabToggleLocale)
+                    compact_btn(mut v, st, "t_toast", m.lab.tr("toast_btn"), false, .LabPushToast)
+                }
+                let list_items: [str; 6] = [
+                    "1. Time-of-Day PBR Sky",
+                    "2. IMA-ADPCM + 3D Spatial",
+                    "3. Skeleton + Crossfade",
+                    "4. Plaza Level + Triggers",
+                    "5. ScrollList + Toast + i18n",
+                    "6. CRC32 Save Backup",
+                ]
+                game_hud.scroll_list(
+                    mut v,
+                    st,
+                    "sys_list",
+                    m.lab.list_state,
+                    list_items,
+                    { idx => Msg.LabListSelect(idx) },
+                    { dy => Msg.LabListScroll(dy) },
+                )
+                v.row("sys_modals", ui.Box { w: .Fill, gap: 5.0f32 }) { mut v =>
+                    compact_btn(mut v, st, "m_title", "Title", false, .LabOpenModal(.Title))
+                    compact_btn(mut v, st, "m_pause", "Pause", false, .LabOpenModal(.Pause))
+                    compact_btn(mut v, st, "m_over", "Over", false, .LabOpenModal(.GameOver))
+                    compact_btn(mut v, st, "cr_test", "Log", false, .LabWriteCrashTest)
+                    compact_btn(mut v, st, "cr_clr", "Clr", false, .LabClearCrashLog)
+                }
+                let vp_cls = viewport_class_label(game_hud.viewport_class(m.vp_w))
+                v.text("lc", "${vp_cls} (${m.vp_w.round().to_u32()}dp) · ${m.lab.lifecycle_last} · ${m.lab.crash_preview}", mono_st)
                 game_hud.update_about_row(mut v, st, m.app_version, m.updates, .UpdateCheck)
             }
         }
@@ -1840,6 +2140,33 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
         }
         .Arena => {
             // Arena 2D leaves the bottom area clear for the multi-touch VirtualStick and ActionPad!
+        }
+        .World => {
+            let h = m.world.tod.hour
+            let is_dawn = h >= 5.0f32 && h < 8.0f32
+            let is_noon = h >= 11.0f32 && h < 15.5f32
+            let is_gold = h >= 16.5f32 && h < 19.0f32
+            let is_night = h < 4.5f32 || h >= 21.0f32
+            v.col("world_dock", ui.Box { w: .Fill, gap: 6.0f32, style: st.panel }) { mut v =>
+                v.row("w_presets", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                    compact_btn(mut v, st, "wp_dawn", "Dawn", is_dawn, .WorldSetPreset(.Dawn))
+                    compact_btn(mut v, st, "wp_noon", "Noon", is_noon, .WorldSetPreset(.Noon))
+                    compact_btn(mut v, st, "wp_gold", "Golden", is_gold, .WorldSetPreset(.GoldenHour))
+                    compact_btn(mut v, st, "wp_night", "Night", is_night, .WorldSetPreset(.Midnight))
+                    compact_btn(mut v, st, "wp_auto", if m.world.tod.auto_cycle { "Auto*" } else { "Auto" }, m.world.tod.auto_cycle, .WorldToggleAutoCycle)
+                    compact_btn(mut v, st, "wp_jmp", "Jump", false, .WorldJump)
+                }
+                game_hud.slider_row(
+                    mut v,
+                    st,
+                    "sl_tod",
+                    "Time: ${m.world.tod.formatted_clock()}",
+                    m.world.tod.hour,
+                    0.0f32,
+                    23.75f32,
+                    0.25f32,
+                ) { val => Msg.WorldSetHour(val) }
+            }
         }
         .Lab => {
             draw_lab_dock(m, mut v, st)
@@ -1880,6 +2207,11 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             game_hud.virtual_controls(mut v, m.arena.stick, m.arena.pad, labels, colors)
         }
 
+        // Non-blocking toast notification pills (Checkpoints, Backups, i18n, Time presets).
+        if m.toasts.active_count() > 0u64 {
+            game_hud.toast_overlay(mut v, m.toasts, m.safe_area.top + 114.0f32)
+        }
+
         v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, align: .Center, pad: m.safe_area.to_insets() }) { mut v =>
             let top_box = if is_wide {
                 ui.Box { w: .Fixed { pt: max_panel_w }, gap: 8.0f32 }
@@ -1909,6 +2241,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                         .Tilt => "FollowCamera + Sensors"
                         .Ortho => "OrthoCamera2D + Sprites"
                         .Arena => "World2D + TileMap"
+                        .World => "PBR Sky + Skeleton + Level"
                         .Lab => "Kit Hardware Lab"
                     }
                     game_hud.nerd_stats(mut v, m.stats, m.chip, eng, m.menu_open)

@@ -105,6 +105,29 @@ pub struct LabDemo {
     pub lifecycle_last: str = "Active"
     pub lifecycle_count: u32 = 0u32
     pub crash_preview: str = "Clean (no crash log)"
+
+    // v3 Kit Lab: Audio streaming/spatial/focus, Storage CRC32 backup/level asset, System rich widgets & i18n
+    pub stream_status: str = "Tap Stream (low-RAM ADPCM)"
+    pub spatial_status: str = "Spatial: Center"
+    pub audio_focus_level: f32 = 1.0f32
+    pub backup_status: str = "Tap Backup for CRC32 hex"
+    pub level_bytes: u64 = 0u64
+    pub level_entities: u64 = 0u64
+    pub locale_es: bool = false
+    pub list_state: game_hud.ScrollListState = game_hud.ScrollListState {
+        offset: 0.0f32,
+        row_h: 24.0f32,
+        viewport_h: 72.0f32,
+        selected: 0i64,
+    }
+    pub name_input: game_hud.TextInputState = game_hud.TextInputState {
+        value: "Alex",
+        placeholder: "Player tag",
+        max_len: 14u64,
+        focused: false,
+    }
+    pub i18n_en: game_hud.StringTable
+    pub i18n_es: game_hud.StringTable
 }
 
 priv fn lab_clamp(v: f32, lo: f32, hi: f32) -> f32 {
@@ -123,7 +146,40 @@ priv fn fmt_signed_2(v: f32) -> str {
 }
 
 pub fn LabDemo.new() -> LabDemo {
-    LabDemo {}
+    let i18n_en = game_hud.StringTable.new("en")
+    i18n_en.set("keep_awake", "Keep screen on")
+    i18n_en.set("back_int", "Back intercept")
+    i18n_en.set("toast_msg", "Hello {0}! Locale: EN")
+    i18n_en.set("toast_btn", "Toast")
+    i18n_en.set("lang_btn", "EN -> ES")
+
+    let i18n_es = game_hud.StringTable.new("es")
+    i18n_es.set("keep_awake", "Pantalla activa")
+    i18n_es.set("back_int", "Interceptar Atrás")
+    i18n_es.set("toast_msg", "Hola {0}! Idioma: ES")
+    i18n_es.set("toast_btn", "Aviso")
+    i18n_es.set("lang_btn", "ES -> EN")
+
+    LabDemo {
+        i18n_en: move i18n_en,
+        i18n_es: move i18n_es,
+    }
+}
+
+pub fn LabDemo.tr(l: LabDemo, key: str) -> str {
+    if l.locale_es {
+        l.i18n_es.get(key)
+    } else {
+        l.i18n_en.get(key)
+    }
+}
+
+pub fn LabDemo.tr_1(l: LabDemo, key: str, arg: str) -> str {
+    if l.locale_es {
+        l.i18n_es.format_1(key, arg)
+    } else {
+        l.i18n_en.format_1(key, arg)
+    }
 }
 
 pub fn LabDemo.trigger_pulse(mut l: LabDemo) {
@@ -175,15 +231,22 @@ pub fn LabDemo.record_v2_assets(
     l.star_verts = star_verts
 }
 
+pub fn LabDemo.record_v3_level(mut l: LabDemo, bytes: u64, entities: u64) {
+    l.level_bytes = bytes
+    l.level_entities = entities
+}
+
 pub fn LabDemo.subtitle(l: LabDemo) -> str {
     "${l.tab.title()} · Counter ${l.lab_counter}"
 }
 
 pub fn LabDemo.audio_focus_label(l: LabDemo) -> str {
-    if l.audio_focus {
-        "Audio focus: Active"
+    if l.audio_focus_level >= 0.9f32 {
+        "Focus: 100%"
+    } else if l.audio_focus_level > 0.05f32 {
+        "Focus: Ducked (25%)"
     } else {
-        "Audio focus: Ducked"
+        "Focus: Muted (0%)"
     }
 }
 
@@ -269,6 +332,14 @@ pub fn LabDemo.star_asset_line(l: LabDemo) -> str {
     }
 }
 
+pub fn LabDemo.level_asset_line(l: LabDemo) -> str {
+    if l.level_bytes > 0u64 {
+        "levels/plaza.lvl · ${l.level_entities} ents (${l.level_bytes} B)"
+    } else {
+        "levels/plaza.lvl · not loaded"
+    }
+}
+
 pub fn LabDemo.ofl_asset_line(l: LabDemo) -> str {
     if l.ofl_bytes > 0u64 {
         "fonts/OFL.txt · ${l.ofl_bytes} B"
@@ -279,7 +350,7 @@ pub fn LabDemo.ofl_asset_line(l: LabDemo) -> str {
 
 /// Verified bundled asset summary for the Storage tab.
 pub fn LabDemo.asset_summary(l: LabDemo) -> str {
-    "${l.crate_asset_line()}\n${l.sprites_asset_line()}\n${l.star_asset_line()}\n${l.chime_asset_line()}\n${l.ambience_asset_line()}\n${l.ofl_asset_line()}"
+    "${l.crate_asset_line()}\n${l.sprites_asset_line()}\n${l.star_asset_line()}\n${l.level_asset_line()}\n${l.chime_asset_line()}\n${l.ambience_asset_line()}\n${l.ofl_asset_line()}"
 }
 
 pub fn LabDemo.step(mut l: LabDemo, dt: f32, sensors: game_platform.SensorState) {

@@ -1,0 +1,820 @@
+namespace showcase
+
+const WORLD_CLIP_IDLE: u32 = 0u32
+const WORLD_CLIP_WALK: u32 = 1u32
+const WORLD_CLIP_JUMP: u32 = 2u32
+
+const WORLD_FOUNTAIN_BOUND: f32 = 2.15f32
+
+/// Hyper-Realistic Time-of-Day PBR outdoor courtyard scene showcasing data-driven
+/// `LevelData`, live `TimeOfDay` atmosphere/skybox/clouds/stars/lanterns, hierarchical
+/// 7-joint `Skeleton` + `AnimPlayer` crossfading, `CharacterController3D`, and `TriggerWorld`.
+pub struct WorldDemo {
+    pub level: game_core.LevelData
+    pub level_loaded: bool = false
+
+    pub tod: game_core.TimeOfDay = game_core.TimeOfDay {
+        hour: 17.85f32,
+        cycle_speed: 0.75f32,
+        auto_cycle: false,
+        cloud_coverage: 0.48f32,
+        cloud_time: 0.0f32,
+        exposure: 0.92f32,
+        bloom: 0.42f32,
+    }
+
+    pub skel: game_core.Skeleton
+    pub anim: game_core.AnimPlayer
+
+    pub ctrl: game_core.CharacterController3D = game_core.CharacterController3D {
+        pos: math.Vec3 { x: 1.85f32, y: 0.0f32, z: 3.65f32 },
+        vel: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+        yaw: -0.55f32,
+        radius: 0.45f32,
+        height: 1.6f32,
+        grounded: true,
+        coyote_timer: 0.0f32,
+        jump_buffer: 0.0f32,
+        move_speed: 4.6f32,
+        jump_speed: 6.8f32,
+        gravity: 18.0f32,
+        max_slope_y: 0.5f32,
+        arena_half: 9.5f32,
+    }
+    pub triggers: game_core.TriggerWorld
+    pub checkpoints_hit: u32 = 0u32
+    pub last_zone: str = ""
+    pub auto_patrol: bool = true
+    pub patrol_idx: u32 = 0u32
+    pub patrol_wait: f32 = 0.0f32
+    pub manual_idle_t: f32 = 0.0f32
+
+    pub orbit: game_core.Orbit = game_core.Orbit {
+        yaw: 0.46f32,
+        pitch: 0.16f32,
+        distance: 13.6f32,
+        focus: math.Vec3 { x: 0.0f32, y: 2.15f32, z: -0.4f32 },
+        fov_y: 0.88f32,
+    }
+}
+
+priv fn world_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() || v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn world_pose(pos: math.Vec3, rot: math.Quat) -> game_core.JointPose {
+    game_core.JointPose {
+        pos,
+        rot: rot.normalize_or_identity(),
+        scale: math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 },
+    }
+}
+
+priv fn world_euler_xyz(rx: f32, ry: f32, rz: f32) -> math.Quat {
+    let qy = math.Quat.from_rotation_y(ry)
+    let qx = math.Quat.from_rotation_x(rx)
+    let qz = math.Quat.from_rotation_z(rz)
+    math.Quat.mul(math.Quat.mul(qy, qx), qz).normalize_or_identity()
+}
+
+priv fn world_add_entity(
+    mut lvl: game_core.LevelData,
+    kind: str,
+    name: str,
+    px: f32,
+    py: f32,
+    pz: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    yaw: f32,
+    tag: str,
+) {
+    lvl.entities.push(game_core.LevelEntity {
+        kind: kind.clone(),
+        name: name.clone(),
+        pos: math.Vec3.new(px, py, pz),
+        scale: math.Vec3.new(sx, sy, sz),
+        yaw,
+        tag: tag.clone(),
+    })
+}
+
+/// Embedded fallback matching `android/assets/levels/plaza.lvl` so headless and
+/// pre-load states render the exact same courtyard architecture and checkpoints.
+priv fn world_build_fallback_level() -> game_core.LevelData {
+    let lvl = game_core.LevelData.new()
+    lvl.name = "Sunlit Plaza"
+    lvl.default_hour = 17.85f32
+    lvl.tile_w = 12u32
+    lvl.tile_h = 12u32
+    lvl.tile_size = 2.0f32
+
+    for ry in 0u32..12u32 {
+        for rx in 0u32..12u32 {
+            let edge_x = rx == 0u32 || rx == 11u32
+            let edge_y = ry == 0u32 || ry == 11u32
+            let cell: u8 = if edge_x && edge_y {
+                2u8
+            } else if edge_x || edge_y {
+                1u8
+            } else {
+                0u8
+            }
+            lvl.tiles.push(cell)
+        }
+    }
+
+    // Player spawn point on the south promenade
+    world_add_entity(mut lvl, "spawn", "South Promenade", 0.0f32, 0.0f32, 8.2f32, 1.0f32, 1.0f32, 1.0f32, 3.14159f32, "player")
+
+    // Central Chrome Fountain monument
+    world_add_entity(mut lvl, "pillar", "Fountain Plinth", 0.0f32, 0.45f32, 0.0f32, 1.75f32, 0.45f32, 1.75f32, 0.0f32, "fountain")
+    world_add_entity(mut lvl, "chrome_orb", "Chrome Fountain Orb", 0.0f32, 2.15f32, 0.0f32, 1.1f32, 1.1f32, 1.1f32, 0.0f32, "reflective")
+
+    // North Archway
+    world_add_entity(mut lvl, "pillar", "North Arch West Column", -2.4f32, 2.2f32, -7.6f32, 0.55f32, 2.2f32, 0.55f32, 0.0f32, "arch")
+    world_add_entity(mut lvl, "pillar", "North Arch East Column", 2.4f32, 2.2f32, -7.6f32, 0.55f32, 2.2f32, 0.55f32, 0.0f32, "arch")
+    world_add_entity(mut lvl, "pillar", "North Arch Lintel", 0.0f32, 4.8f32, -7.6f32, 3.05f32, 0.42f32, 0.65f32, 0.0f32, "arch")
+
+    // Colonnade stone pillars
+    world_add_entity(mut lvl, "pillar", "West Colonnade North", -7.6f32, 2.1f32, -4.2f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "pillar", "West Colonnade South", -7.6f32, 2.1f32, 3.4f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "pillar", "East Colonnade North", 7.6f32, 2.1f32, -4.2f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
+    world_add_entity(mut lvl, "pillar", "East Colonnade South", 7.6f32, 2.1f32, 3.4f32, 0.52f32, 2.1f32, 0.52f32, 0.0f32, "colonnade")
+
+    // Reflective gold monuments & pedestal sphere
+    world_add_entity(mut lvl, "gold_pillar", "West Sun Obelisk", -5.4f32, 1.85f32, -0.4f32, 0.48f32, 1.85f32, 0.48f32, 0.3927f32, "monument")
+    world_add_entity(mut lvl, "gold_pillar", "East Sun Obelisk", 5.4f32, 1.85f32, -0.4f32, 0.48f32, 1.85f32, 0.48f32, -0.3927f32, "monument")
+    world_add_entity(mut lvl, "chrome_orb", "North Pedestal Sphere", -5.4f32, 4.25f32, -0.4f32, 0.55f32, 0.55f32, 0.55f32, 0.0f32, "reflective")
+
+    // Textured supply crates
+    world_add_entity(mut lvl, "crate", "Supply Crate A", -4.6f32, 0.55f32, 5.6f32, 0.55f32, 0.55f32, 0.55f32, 0.22f32, "cargo")
+    world_add_entity(mut lvl, "crate", "Supply Crate B", -3.35f32, 0.55f32, 6.1f32, 0.55f32, 0.55f32, 0.55f32, -0.18f32, "cargo")
+    world_add_entity(mut lvl, "crate", "Supply Crate Top", -4.0f32, 1.65f32, 5.85f32, 0.52f32, 0.52f32, 0.52f32, 0.48f32, "cargo")
+    world_add_entity(mut lvl, "crate", "Terrace Crate East", 6.4f32, 0.55f32, 5.8f32, 0.55f32, 0.55f32, 0.55f32, -0.32f32, "cargo")
+
+    // Four courtyard street lanterns
+    world_add_entity(mut lvl, "lantern", "NW Courtyard Lantern", -5.8f32, 0.0f32, -5.8f32, 0.16f32, 3.4f32, 0.16f32, 0.7854f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "NE Courtyard Lantern", 5.8f32, 0.0f32, -5.8f32, 0.16f32, 3.4f32, 0.16f32, -0.7854f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "SW Courtyard Lantern", -5.8f32, 0.0f32, 5.8f32, 0.16f32, 3.4f32, 0.16f32, 2.3562f32, "dusk_light")
+    world_add_entity(mut lvl, "lantern", "SE Courtyard Lantern", 5.8f32, 0.0f32, 5.8f32, 0.16f32, 3.4f32, 0.16f32, -2.3562f32, "dusk_light")
+
+    // Three named checkpoint trigger pads
+    world_add_entity(mut lvl, "checkpoint", "North Arch", 0.0f32, 0.0f32, -7.6f32, 1.9f32, 1.6f32, 1.9f32, 0.0f32, "cp_1")
+    world_add_entity(mut lvl, "checkpoint", "Chrome Fountain", 0.0f32, 0.0f32, 2.8f32, 2.1f32, 1.6f32, 2.1f32, 0.0f32, "cp_2")
+    world_add_entity(mut lvl, "checkpoint", "East Terrace", 7.4f32, 0.0f32, -0.4f32, 1.8f32, 1.6f32, 2.2f32, 0.0f32, "cp_3")
+
+    lvl
+}
+
+priv fn world_build_robot_skeleton() -> game_core.Skeleton {
+    let skel = game_core.Skeleton.new()
+    let pelvis = skel.add_joint("pelvis", game_core.JOINT_NONE, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
+    let torso = skel.add_joint("torso", pelvis, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.IDENTITY))
+    let _head = skel.add_joint("head", torso, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.IDENTITY))
+    let _arm_l = skel.add_joint("arm_l", torso, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), math.Quat.IDENTITY))
+    let _arm_r = skel.add_joint("arm_r", torso, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), math.Quat.IDENTITY))
+    let _leg_l = skel.add_joint("leg_l", pelvis, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.IDENTITY))
+    let _leg_r = skel.add_joint("leg_r", pelvis, world_pose(math.Vec3.new(0.16f32, -0.44f32, 0.0f32), math.Quat.IDENTITY))
+    skel
+}
+
+priv fn world_build_robot_anim() -> game_core.AnimPlayer {
+    let player = game_core.AnimPlayer.new()
+
+    // Clip 0: Idle (2.0s looping) — gentle breathing bob, subtle head scan, relaxed arm sway
+    let idle = game_core.AnimClip.new("Idle", 2.0f32, true)
+    idle.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
+    idle.add_key(1.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.945f32, 0.0f32), math.Quat.IDENTITY))
+    idle.add_key(2.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.92f32, 0.0f32), math.Quat.IDENTITY))
+
+    idle.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(0.02f32)))
+    idle.add_key(1.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.03f32)))
+    idle.add_key(2.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(0.02f32)))
+
+    idle.add_key(0.0f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(0.0f32)))
+    idle.add_key(0.65f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(0.24f32)))
+    idle.add_key(1.35f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(-0.22f32)))
+    idle.add_key(2.0f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_y(0.0f32)))
+
+    idle.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
+    idle.add_key(1.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, -0.11f32)))
+    idle.add_key(2.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, -0.08f32)))
+
+    idle.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
+    idle.add_key(1.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.07f32, 0.0f32, 0.11f32)))
+    idle.add_key(2.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.07f32, 0.0f32, 0.08f32)))
+
+    let _ = player.add_clip(move idle)
+
+    // Clip 1: Walk (0.72s looping) — brisk alternating stride, counter-swinging arms, pelvis bounce & torso twist
+    let walk = game_core.AnimClip.new("Walk", 0.72f32, true)
+    walk.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
+    walk.add_key(0.18f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.97f32, 0.0f32), math.Quat.IDENTITY))
+    walk.add_key(0.36f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(0.04f32)))
+    walk.add_key(0.54f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.97f32, 0.0f32), math.Quat.IDENTITY))
+    walk.add_key(0.72f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.89f32, 0.0f32), math.Quat.from_rotation_z(-0.04f32)))
+
+    walk.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), world_euler_xyz(0.08f32, 0.10f32, 0.0f32)))
+    walk.add_key(0.36f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), world_euler_xyz(0.08f32, -0.10f32, 0.0f32)))
+    walk.add_key(0.72f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), world_euler_xyz(0.08f32, 0.10f32, 0.0f32)))
+
+    walk.add_key(0.0f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), world_euler_xyz(-0.05f32, -0.06f32, 0.0f32)))
+    walk.add_key(0.36f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), world_euler_xyz(-0.05f32, 0.06f32, 0.0f32)))
+    walk.add_key(0.72f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), world_euler_xyz(-0.05f32, -0.06f32, 0.0f32)))
+
+    walk.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
+    walk.add_key(0.36f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, -0.08f32)))
+    walk.add_key(0.72f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.08f32)))
+
+    walk.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
+    walk.add_key(0.36f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.08f32)))
+    walk.add_key(0.72f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(0.55f32, 0.0f32, 0.08f32)))
+
+    walk.add_key(0.0f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(0.62f32)))
+    walk.add_key(0.36f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.62f32)))
+    walk.add_key(0.72f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(0.62f32)))
+
+    walk.add_key(0.0f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.62f32)))
+    walk.add_key(0.36f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(0.62f32)))
+    walk.add_key(0.72f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.62f32)))
+
+    let _ = player.add_clip(move walk)
+
+    // Clip 2: Jump (0.60s non-looping) — arms raised, legs tucked, head tilted up
+    let jump = game_core.AnimClip.new("Jump", 0.60f32, false)
+    jump.add_key(0.0f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.96f32, 0.0f32), math.Quat.IDENTITY))
+    jump.add_key(0.24f32, 0u32, world_pose(math.Vec3.new(0.0f32, 1.02f32, 0.0f32), math.Quat.from_rotation_x(-0.08f32)))
+    jump.add_key(0.60f32, 0u32, world_pose(math.Vec3.new(0.0f32, 0.95f32, 0.0f32), math.Quat.IDENTITY))
+
+    jump.add_key(0.0f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(-0.06f32)))
+    jump.add_key(0.24f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Quat.from_rotation_x(-0.14f32)))
+    jump.add_key(0.60f32, 1u32, world_pose(math.Vec3.new(0.0f32, 0.42f32, 0.0f32), math.Quat.from_rotation_x(-0.04f32)))
+
+    jump.add_key(0.0f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.15f32)))
+    jump.add_key(0.24f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Quat.from_rotation_x(-0.28f32)))
+    jump.add_key(0.60f32, 2u32, world_pose(math.Vec3.new(0.0f32, 0.44f32, 0.0f32), math.Quat.from_rotation_x(-0.14f32)))
+
+    jump.add_key(0.0f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, -0.20f32)))
+    jump.add_key(0.22f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.20f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, -0.28f32)))
+    jump.add_key(0.60f32, 3u32, world_pose(math.Vec3.new(-0.36f32, 0.18f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, -0.22f32)))
+
+    jump.add_key(0.0f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.16f32, 0.0f32), world_euler_xyz(-0.55f32, 0.0f32, 0.20f32)))
+    jump.add_key(0.22f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.20f32, 0.0f32), world_euler_xyz(-0.85f32, 0.0f32, 0.28f32)))
+    jump.add_key(0.60f32, 4u32, world_pose(math.Vec3.new(0.36f32, 0.18f32, 0.0f32), world_euler_xyz(-0.72f32, 0.0f32, 0.22f32)))
+
+    jump.add_key(0.0f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.40f32, 0.0f32), math.Quat.from_rotation_x(-0.32f32)))
+    jump.add_key(0.24f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.34f32, 0.0f32), math.Quat.from_rotation_x(-0.58f32)))
+    jump.add_key(0.60f32, 5u32, world_pose(math.Vec3.new(-0.16f32, -0.38f32, 0.0f32), math.Quat.from_rotation_x(-0.36f32)))
+
+    jump.add_key(0.0f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.40f32, 0.0f32), math.Quat.from_rotation_x(-0.22f32)))
+    jump.add_key(0.24f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.36f32, 0.0f32), math.Quat.from_rotation_x(-0.42f32)))
+    jump.add_key(0.60f32, 6u32, world_pose(math.Vec3.new(0.16f32, -0.40f32, 0.0f32), math.Quat.from_rotation_x(-0.26f32)))
+
+    let _ = player.add_clip(move jump)
+    player
+}
+
+priv fn world_rebuild_triggers(mut w: WorldDemo) {
+    let tw = game_core.TriggerWorld.new()
+    for i in 0u64..w.level.entities.len() {
+        let e = w.level.entities[i]
+        if e.kind == "checkpoint" {
+            let center = e.pos.add(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+            let _ = tw.add_box(e.name, center, e.scale)
+        }
+    }
+    w.triggers = move tw
+}
+
+priv fn world_place_robot_foreground(mut w: WorldDemo) {
+    w.ctrl.pos = math.Vec3.new(1.85f32, 0.0f32, 3.65f32)
+    w.ctrl.vel = math.Vec3.ZERO
+    w.ctrl.yaw = -0.55f32
+    w.ctrl.grounded = true
+    w.ctrl.coyote_timer = 0.0f32
+    w.ctrl.jump_buffer = 0.0f32
+}
+
+priv fn world_patrol_waypoint(idx: u32) -> (f32, f32) {
+    match idx % 4u32 {
+        0u32 => (0.0f32, 2.8f32)
+        1u32 => (7.2f32, -0.4f32)
+        2u32 => (0.0f32, -7.2f32)
+        _ => (-2.5f32, 4.2f32)
+    }
+}
+
+priv fn world_resolve_fountain_plinth(mut c: game_core.CharacterController3D) {
+    if c.pos.y >= 0.92f32 { return }
+    let ax = c.pos.x.abs()
+    let az = c.pos.z.abs()
+    if ax < WORLD_FOUNTAIN_BOUND && az < WORLD_FOUNTAIN_BOUND {
+        let pen_x = WORLD_FOUNTAIN_BOUND - ax
+        let pen_z = WORLD_FOUNTAIN_BOUND - az
+        if pen_x < pen_z {
+            c.pos.x = if c.pos.x >= 0.0f32 { WORLD_FOUNTAIN_BOUND } else { -WORLD_FOUNTAIN_BOUND }
+        } else {
+            c.pos.z = if c.pos.z >= 0.0f32 { WORLD_FOUNTAIN_BOUND } else { -WORLD_FOUNTAIN_BOUND }
+        }
+    }
+}
+
+pub fn WorldDemo.new() -> WorldDemo {
+    let w = WorldDemo {
+        level: world_build_fallback_level(),
+        skel: world_build_robot_skeleton(),
+        anim: world_build_robot_anim(),
+        triggers: game_core.TriggerWorld.new(),
+    }
+    world_rebuild_triggers(mut w)
+    world_place_robot_foreground(mut w)
+    w
+}
+
+pub fn WorldDemo.reset(mut w: WorldDemo) {
+    w.orbit = game_core.Orbit {
+        yaw: 0.46f32,
+        pitch: 0.16f32,
+        distance: 13.6f32,
+        focus: math.Vec3 { x: 0.0f32, y: 2.15f32, z: -0.4f32 },
+        fov_y: 0.88f32,
+    }
+    w.tod.set_hour(w.level.default_hour)
+    w.tod.auto_cycle = false
+    w.tod.cloud_coverage = 0.48f32
+    w.checkpoints_hit = 0u32
+    w.last_zone = ""
+    w.auto_patrol = true
+    w.patrol_idx = 0u32
+    w.patrol_wait = 0.0f32
+    w.manual_idle_t = 0.0f32
+    world_rebuild_triggers(mut w)
+    world_place_robot_foreground(mut w)
+}
+
+pub fn WorldDemo.load_level_text(mut w: WorldDemo, text: str) {
+    let parsed = game_core.LevelData.parse(text)
+    if parsed.entities.len() == 0u64 && parsed.tiles.len() == 0u64 {
+        return
+    }
+    w.level = move parsed
+    w.level_loaded = true
+    w.tod.set_hour(w.level.default_hour)
+    world_rebuild_triggers(mut w)
+    world_place_robot_foreground(mut w)
+}
+
+pub fn WorldDemo.set_hour(mut w: WorldDemo, h: f32) {
+    w.tod.set_hour(h)
+}
+
+pub fn WorldDemo.set_preset(mut w: WorldDemo, p: game_core.TimePreset) {
+    w.tod.set_preset(p)
+    w.tod.auto_cycle = false
+}
+
+pub fn WorldDemo.set_clouds(mut w: WorldDemo, cov: f32) {
+    w.tod.cloud_coverage = world_clamp(cov, 0.0f32, 1.0f32)
+}
+
+pub fn WorldDemo.toggle_auto_cycle(mut w: WorldDemo) {
+    w.tod.auto_cycle = !w.tod.auto_cycle
+}
+
+pub fn WorldDemo.atmosphere(w: WorldDemo) -> game_render.Scene3DAtmosphere {
+    let s = w.tod.sample()
+    let atmo = game_render.Scene3DAtmosphere.outdoor(
+        [s.sun_dir.x, s.sun_dir.y, s.sun_dir.z],
+        s.sun_intensity,
+        s.sun_color,
+        [s.moon_dir.x, s.moon_dir.y, s.moon_dir.z],
+        s.moon_intensity,
+        s.moon_color,
+        s.star_visibility,
+        s.sky_zenith,
+        s.sky_horizon,
+        s.ground_color,
+        s.fog_density,
+        w.tod.exposure,
+        w.tod.bloom,
+        w.tod.cloud_coverage,
+        w.tod.cloud_time,
+        s.ambient_scale,
+    )
+    atmo.with_sky_enabled(true)
+}
+
+pub fn WorldDemo.subtitle(w: WorldDemo) -> str {
+    "${w.tod.formatted_clock()} · ${w.tod.phase_label()}"
+}
+
+pub fn WorldDemo.queue_jump(mut w: WorldDemo) {
+    w.auto_patrol = false
+    w.manual_idle_t = 0.0f32
+    w.ctrl.queue_jump()
+}
+
+pub fn WorldDemo.orbit_drag(mut w: WorldDemo, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() { return }
+    w.orbit.yaw = w.orbit.yaw - dx * 0.008f32
+    w.orbit.pitch = world_clamp(w.orbit.pitch + dy * 0.006f32, 0.04f32, 1.35f32)
+}
+
+pub fn WorldDemo.zoom_delta(mut w: WorldDemo, factor: f32) {
+    if !factor.is_finite() || factor <= 0.01f32 { return }
+    w.orbit.distance = world_clamp(w.orbit.distance / factor, 6.5f32, 22.0f32)
+}
+
+/// Steps time-of-day, robot locomotion (manual or scenic auto-patrol), skeletal animation
+/// crossfading, and checkpoint trigger volumes. Returns `(haptic_code, entered_zone_name)`.
+pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u32, str) {
+    if !dt.is_finite() || dt <= 0.0f32 {
+        return (0u32, "")
+    }
+
+    w.tod.step(dt)
+
+    let mx = if move_x.is_finite() { move_x } else { 0.0f32 }
+    let mz = if move_z.is_finite() { move_z } else { 0.0f32 }
+    let wx = 0.0f32
+    let wz = 0.0f32
+
+    if mx.abs() > 0.05f32 || mz.abs() > 0.05f32 {
+        w.auto_patrol = false
+        w.manual_idle_t = 0.0f32
+        let (sy, cy) = w.orbit.yaw.sin_cos()
+        wx = mx * cy + mz * sy
+        wz = -mx * sy + mz * cy
+    } else {
+        if !w.auto_patrol {
+            w.manual_idle_t = w.manual_idle_t + dt
+            if w.manual_idle_t > 4.0f32 {
+                w.auto_patrol = true
+            }
+        }
+        if w.auto_patrol {
+            if w.patrol_wait > 0.0f32 {
+                w.patrol_wait = w.patrol_wait - dt
+                if w.patrol_wait < 0.0f32 {
+                    w.patrol_wait = 0.0f32
+                }
+            } else {
+                let (tx, tz) = world_patrol_waypoint(w.patrol_idx)
+                let dx = tx - w.ctrl.pos.x
+                let dz = tz - w.ctrl.pos.z
+                let dist = (dx * dx + dz * dz).sqrt()
+                if dist < 0.65f32 {
+                    w.patrol_idx = (w.patrol_idx + 1u32) % 4u32
+                    w.patrol_wait = 1.4f32
+                } else {
+                    let dir_x = dx / dist
+                    let dir_z = dz / dist
+                    // Smoothly deflect around the central fountain plinth when crossing near origin.
+                    let rx = w.ctrl.pos.x
+                    let rz = w.ctrl.pos.z
+                    let r2 = rx * rx + rz * rz
+                    if r2 < 9.5f32 && r2 > 1e-4f32 {
+                        let r = r2.sqrt()
+                        let nx = rx / r
+                        let nz = rz / r
+                        let inward = -(dir_x * nx + dir_z * nz)
+                        if inward > 0.0f32 {
+                            // Tangential slide around the fountain perimeter.
+                            let tang_x = -nz
+                            let tang_z = nx
+                            let sign = if (dir_x * tang_x + dir_z * tang_z) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                            dir_x = dir_x + (nx * inward + tang_x * sign * 0.65f32)
+                            dir_z = dir_z + (nz * inward + tang_z * sign * 0.65f32)
+                            let dlen = (dir_x * dir_x + dir_z * dir_z).sqrt()
+                            if dlen > 1e-4f32 {
+                                dir_x = dir_x / dlen
+                                dir_z = dir_z / dlen
+                            }
+                        }
+                    }
+                    wx = dir_x * 0.78f32
+                    wz = dir_z * 0.78f32
+                }
+            }
+        }
+    }
+
+    let jumped = w.ctrl.step(dt, wx, wz, 0.0f32)
+    world_resolve_fountain_plinth(mut w.ctrl)
+
+    let horiz_speed = (w.ctrl.vel.x * w.ctrl.vel.x + w.ctrl.vel.z * w.ctrl.vel.z).sqrt()
+    let target_clip = if !w.ctrl.grounded {
+        WORLD_CLIP_JUMP
+    } else if horiz_speed > 0.35f32 {
+        WORLD_CLIP_WALK
+    } else {
+        WORLD_CLIP_IDLE
+    }
+    w.anim.play(target_clip, 0.18f32)
+    w.anim.step(dt)
+
+    let probe = w.ctrl.pos.add(math.Vec3.new(0.0f32, 0.9f32, 0.0f32))
+    let events = w.triggers.update_point(probe)
+    for i in 0u64..events.len() {
+        let (zid, ev) = events[i]
+        if ev is .Entered {
+            w.checkpoints_hit += 1u32
+            if zid < w.triggers.zones.len() {
+                let zname = w.triggers.zones[zid].name.clone()
+                w.last_zone = zname.clone()
+                return (4u32, zname)
+            }
+        }
+    }
+
+    if jumped {
+        return (1u32, "")
+    }
+    (0u32, "")
+}
+
+priv fn world_push_joint(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    pose: game_core.JointPose,
+    shape: u32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    rgb: u32,
+    material: [f32; 4],
+) {
+    insts.push(game_render.Scene3DInstance {
+        pos: [pose.pos.x, pose.pos.y, pose.pos.z],
+        shape,
+        quat: [pose.rot.x, pose.rot.y, pose.rot.z, pose.rot.w],
+        scale: [sx * pose.scale.x, sy * pose.scale.y, sz * pose.scale.z],
+        color_rgba: game_core.rgba_from_rgb(rgb),
+        material,
+    })
+}
+
+pub fn WorldDemo.build_scene(
+    w: WorldDemo,
+    shake: game_core.ScreenShake,
+    vp_w: f32,
+    vp_h: f32,
+    shadows: bool,
+    mut insts: Vec<game_render.Scene3DInstance>,
+) -> (game_render.Scene3DCamera, math.Mat4, game_render.Scene3DAtmosphere, Vec<game_render.PointLight>) {
+    insts.clear()
+
+    let s = w.tod.sample()
+    let atmo = w.atmosphere()
+    let lights: Vec<game_render.PointLight> = Vec.with_capacity(4u64)
+    let shadow_flag: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
+
+    // 1. Stone courtyard floor
+    insts.push(game_render.Scene3DInstance {
+        pos: [0.0f32, -0.3f32, 0.0f32],
+        shape: game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID,
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [16.0f32, 0.3f32, 16.0f32],
+        color_rgba: game_core.rgba_from_rgb(0x6b7280u32),
+        material: [0.74f32, 0.04f32, 0.0f32, 1.0f32],
+    })
+
+    // 2. Low courtyard garden parapet walls from level tile grid (never block horizon)
+    if w.level.tile_w > 0u32 && w.level.tile_h > 0u32 {
+        let ts = if w.level.tile_size > 1e-4f32 { w.level.tile_size } else { 2.0f32 }
+        let ox = -0.5f32 * w.level.tile_w.to_f32() * ts
+        let oz = -0.5f32 * w.level.tile_h.to_f32() * ts
+        for ry in 0u32..w.level.tile_h {
+            let row_base = ry.to_u64() * w.level.tile_w.to_u64()
+            for rx in 0u32..w.level.tile_w {
+                let idx = row_base + rx.to_u64()
+                if idx >= w.level.tiles.len() { continue }
+                let tile = w.level.tiles[idx]
+                if tile == 0u8 { continue }
+                let h = if tile == 2u8 { 0.95f32 } else { 0.45f32 }
+                let hh = h * 0.5f32
+                let half_xz = if tile == 2u8 { ts * 0.50f32 } else { ts * 0.48f32 }
+                let px = ox + (rx.to_f32() + 0.5f32) * ts
+                let pz = oz + (ry.to_f32() + 0.5f32) * ts
+                insts.push(game_render.Scene3DInstance {
+                    pos: [px, hh, pz],
+                    shape: game_render.SHAPE_BOX | shadow_flag,
+                    quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    scale: [half_xz, hh, half_xz],
+                    color_rgba: game_core.rgba_from_rgb(0xc6beaeu32),
+                    material: [0.64f32, 0.03f32, 0.0f32, 1.0f32],
+                })
+            }
+        }
+    }
+
+    // 3. Data-driven courtyard entities & twilight lanterns
+    let cp_cursor: u64 = 0u64
+    for i in 0u64..w.level.entities.len() {
+        let e = w.level.entities[i]
+        let q = math.Quat.from_rotation_y(e.yaw)
+        let q_arr = [q.x, q.y, q.z, q.w]
+
+        if e.kind == "pillar" {
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                shape: game_render.SHAPE_BOX | shadow_flag,
+                quat: q_arr,
+                scale: [e.scale.x, e.scale.y, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xdad2c4u32),
+                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "chrome_orb" {
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                shape: game_render.SHAPE_SPHERE | shadow_flag,
+                quat: q_arr,
+                scale: [e.scale.x, e.scale.y, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xf2f7ffu32),
+                material: [0.045f32, 1.0f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "gold_pillar" {
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                shape: MESH_CYLINDER | shadow_flag,
+                quat: q_arr,
+                scale: [e.scale.x, e.scale.y, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xf4c542u32),
+                material: [0.16f32, 0.94f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "crate" {
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y, e.pos.z],
+                shape: game_render.shape_with_tex(game_render.SHAPE_BOX | shadow_flag, TEX_CRATE),
+                quat: q_arr,
+                scale: [e.scale.x, e.scale.y, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0xffffffu32),
+                material: [0.64f32, 0.04f32, 0.0f32, 1.0f32],
+            })
+        } else if e.kind == "lantern" {
+            let post_hh = e.scale.y * 0.5f32
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + post_hh, e.pos.z],
+                shape: MESH_CYLINDER | shadow_flag,
+                quat: q_arr,
+                scale: [e.scale.x, post_hh, e.scale.z],
+                color_rgba: game_core.rgba_from_rgb(0x28303au32),
+                material: [0.35f32, 0.85f32, 0.0f32, 1.0f32],
+            })
+            let globe_y = e.pos.y + e.scale.y + 0.25f32
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, globe_y, e.pos.z],
+                shape: game_render.SHAPE_SPHERE,
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale: [0.28f32, 0.28f32, 0.28f32],
+                color_rgba: game_core.rgba_from_rgb(0xffbc62u32),
+                material: [0.18f32, 0.05f32, 0.12f32 + s.lantern_factor * 2.8f32, 1.0f32],
+            })
+            if lights.len() < 4u64 {
+                lights.push(game_render.PointLight.new(
+                    e.pos.x,
+                    e.pos.y + e.scale.y + 0.15f32,
+                    e.pos.z,
+                    12.0f32,
+                    1.0f32,
+                    0.70f32,
+                    0.34f32,
+                    s.lantern_factor * 5.8f32,
+                ))
+            }
+        } else if e.kind == "checkpoint" {
+            let inside = if cp_cursor < w.triggers.zones.len() {
+                w.triggers.zones[cp_cursor].inside
+            } else {
+                false
+            }
+            cp_cursor += 1u64
+            let em = 0.35f32 + (if inside { 0.8f32 } else { 0.15f32 })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.035f32, e.pos.z],
+                shape: MESH_CYLINDER,
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale: [1.15f32, 0.035f32, 1.15f32],
+                color_rgba: game_core.rgba_from_rgb(0x3de0b0u32),
+                material: [0.22f32, 0.15f32, em, 1.0f32],
+            })
+        }
+    }
+
+    // 4. Articulated 7-joint stylized explorer robot
+    let root_pose = game_core.JointPose {
+        pos: w.ctrl.pos,
+        rot: math.Quat.from_rotation_y(w.ctrl.yaw),
+        scale: math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 },
+    }
+    let poses = w.anim.evaluate_world(w.skel, root_pose)
+    if poses.len() >= 7u64 {
+        // Pelvis (0)
+        world_push_joint(
+            mut insts,
+            poses[0u64],
+            game_render.SHAPE_BOX | shadow_flag,
+            0.24f32,
+            0.14f32,
+            0.18f32,
+            0x364152u32,
+            [0.30f32, 0.72f32, 0.0f32, 1.0f32],
+        )
+        // Torso (1)
+        world_push_joint(
+            mut insts,
+            poses[1u64],
+            game_render.SHAPE_BOX | shadow_flag,
+            0.30f32,
+            0.28f32,
+            0.22f32,
+            0xe0524bu32,
+            [0.24f32, 0.45f32, 0.05f32, 1.0f32],
+        )
+        // Head (2) + glowing cyan visor offset slightly forward (+0.16 local Z)
+        let head = poses[2u64]
+        world_push_joint(
+            mut insts,
+            head,
+            game_render.SHAPE_SPHERE | shadow_flag,
+            0.22f32,
+            0.22f32,
+            0.22f32,
+            0xeef2f7u32,
+            [0.14f32, 0.12f32, 0.05f32, 1.0f32],
+        )
+        let visor_pos = head.pos.add(head.rot.mul_vec3(math.Vec3.new(0.0f32, 0.02f32, 0.16f32)))
+        insts.push(game_render.Scene3DInstance {
+            pos: [visor_pos.x, visor_pos.y, visor_pos.z],
+            shape: game_render.SHAPE_BOX,
+            quat: [head.rot.x, head.rot.y, head.rot.z, head.rot.w],
+            scale: [0.16f32, 0.055f32, 0.08f32],
+            color_rgba: game_core.rgba_from_rgb(0x4ff0ffu32),
+            material: [0.10f32, 0.10f32, 1.4f32, 1.0f32],
+        })
+        // Arms (3, 4)
+        world_push_joint(
+            mut insts,
+            poses[3u64],
+            game_render.SHAPE_CAPSULE | shadow_flag,
+            0.085f32,
+            0.26f32,
+            0.085f32,
+            0x8c9bb0u32,
+            [0.25f32, 0.80f32, 0.0f32, 1.0f32],
+        )
+        world_push_joint(
+            mut insts,
+            poses[4u64],
+            game_render.SHAPE_CAPSULE | shadow_flag,
+            0.085f32,
+            0.26f32,
+            0.085f32,
+            0x8c9bb0u32,
+            [0.25f32, 0.80f32, 0.0f32, 1.0f32],
+        )
+        // Legs (5, 6)
+        world_push_joint(
+            mut insts,
+            poses[5u64],
+            game_render.SHAPE_CAPSULE | shadow_flag,
+            0.10f32,
+            0.30f32,
+            0.10f32,
+            0x4b586eu32,
+            [0.32f32, 0.70f32, 0.0f32, 1.0f32],
+        )
+        world_push_joint(
+            mut insts,
+            poses[6u64],
+            game_render.SHAPE_CAPSULE | shadow_flag,
+            0.10f32,
+            0.30f32,
+            0.10f32,
+            0x4b586eu32,
+            [0.32f32, 0.70f32, 0.0f32, 1.0f32],
+        )
+    }
+
+    // 5. Camera & active directional shadow light
+    let shifted = w.orbit
+    if shake.is_active() {
+        shifted.focus = shifted.focus.add(shake.offset)
+    }
+    let (vp, eye) = game_core.build_view_proj(shifted, 1.0f32, vp_w, vp_h, 0.2f32, 220.0f32)
+    let cam = game_render.Scene3DCamera {
+        view_proj: mat4_to_array(vp),
+        eye: [eye.x, eye.y, eye.z, if shadows { 1.0f32 } else { 0.0f32 }],
+        light_dir: [s.active_light_dir.x, s.active_light_dir.y, s.active_light_dir.z, 1.0f32],
+        backdrop: [s.sky_horizon[0u64], s.sky_horizon[1u64], s.sky_horizon[2u64], 1.0f32],
+    }
+
+    (cam, vp, atmo, move lights)
+}

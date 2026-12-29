@@ -53,6 +53,30 @@ fn capture_scene(
     render_png(mut m, w, h, path)
 }
 
+fn capture_world(
+    mut m: showcase.Model,
+    preset: game_core.TimePreset,
+    steps: u32,
+    mut t_ns: u64,
+    w: u32,
+    h: u32,
+    path: str,
+) -> bool needs {
+    game_render.Scene3D,
+    game_mac.MacHost,
+    game_platform.PlatformHost,
+    std.sys.Fs,
+} {
+    m.vp_w = 430.0f32
+    m.vp_h = 860.0f32
+    showcase.prepare_headless_world(mut m, preset)
+    for _ in 0u32..steps {
+        t_ns += 16_666_667u64
+        showcase.step_physics(mut m, t_ns)
+    }
+    render_png(mut m, w, h, path)
+}
+
 pub fn main() -> u8 needs { std.sys.Fs } {
     provide { game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         defer game_mac.MacHost.shutdown()
@@ -79,6 +103,15 @@ pub fn main() -> u8 needs { std.sys.Fs } {
         }
         if !capture_scene(mut m, .Arena, 60u32, mut t_ns, w, h, "${out_dir}/showcase_arena.png") {
             return 6u8
+        }
+        if !capture_world(mut m, game_core.TimePreset.GoldenHour, 40u32, mut t_ns, w, h, "${out_dir}/showcase_world_golden.png") {
+            return 7u8
+        }
+        if !capture_world(mut m, game_core.TimePreset.Noon, 40u32, mut t_ns, w, h, "${out_dir}/showcase_world_noon.png") {
+            return 8u8
+        }
+        if !capture_world(mut m, game_core.TimePreset.Midnight, 40u32, mut t_ns, w, h, "${out_dir}/showcase_world_night.png") {
+            return 9u8
         }
 
         0u8

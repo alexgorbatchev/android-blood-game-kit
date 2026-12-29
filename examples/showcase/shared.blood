@@ -12,6 +12,7 @@ pub enum DemoScene {
     Tilt,
     Ortho,
     Arena,
+    World,
     Lab,
 }
 
@@ -21,7 +22,8 @@ pub fn DemoScene.to_index(s: DemoScene) -> u64 {
         .Tilt => 1u64
         .Ortho => 2u64
         .Arena => 3u64
-        .Lab => 4u64
+        .World => 4u64
+        .Lab => 5u64
     }
 }
 
@@ -31,6 +33,7 @@ pub fn DemoScene.from_index(i: u64) -> DemoScene {
         1u64 => .Tilt
         2u64 => .Ortho
         3u64 => .Arena
+        4u64 => .World
         _ => .Lab
     }
 }
@@ -41,6 +44,7 @@ pub fn DemoScene.title(s: DemoScene) -> str {
         .Tilt => "Tilt Roll"
         .Ortho => "2D Ortho"
         .Arena => "Arena 2D"
+        .World => "World 3D"
         .Lab => "Kit Lab"
     }
 }
@@ -51,6 +55,7 @@ pub fn DemoScene.tab_label(s: DemoScene) -> str {
         .Tilt => "Tilt"
         .Ortho => "Ortho"
         .Arena => "Arena"
+        .World => "World"
         .Lab => "Lab"
     }
 }
