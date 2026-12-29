@@ -798,6 +798,12 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
     let (cy_verts, cy_inds) = game_render.build_cypress_tree_mesh()
     let _ = game_render.Scene3D.upload_mesh(MESH_CYPRESS, cy_verts.view_of(), cy_inds.view_of())
 
+    let (bal_verts, bal_inds) = game_render.build_baluster_mesh()
+    let _ = game_render.Scene3D.upload_mesh(MESH_BALUSTER, bal_verts.view_of(), bal_inds.view_of())
+
+    let (urn_verts, urn_inds) = game_render.build_amphora_urn_mesh()
+    let _ = game_render.Scene3D.upload_mesh(MESH_AMPHORA_URN, urn_verts.view_of(), urn_inds.view_of())
+
     if game_platform.load_asset_bytes("models/star.obj") is .Some(obj_raw) {
         if game_render.load_model_scene_meshes(obj_raw.view_of()) is .Some(parts) {
             if parts.len() > 0u64 {
@@ -826,6 +832,29 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
             img.height,
             img.rgba.view_of(),
         )
+    }
+
+    // Upload all 8 bundled CC0 Poly Haven photogrammetry PBR texture layers into reserved slots 16..31:
+    // even slot = albedo JPG, odd slot = packed ORMH (R=height, G=roughness, B=AO) PNG.
+    for layer in 0u32..game_render.PBR_LAYER_COUNT {
+        let albedo_slot = game_render.PBR_TEX_SLOT_BASE + layer * 2u32
+        let ormh_slot = albedo_slot + 1u32
+        if game_platform.load_asset_image("textures/pbr_${layer}_albedo.jpg") is .Some(img) {
+            let _ = game_render.Scene3D.upload_texture(
+                albedo_slot,
+                img.width,
+                img.height,
+                img.rgba.view_of(),
+            )
+        }
+        if game_platform.load_asset_image("textures/pbr_${layer}_ormh.png") is .Some(img) {
+            let _ = game_render.Scene3D.upload_texture(
+                ormh_slot,
+                img.width,
+                img.height,
+                img.rgba.view_of(),
+            )
+        }
     }
 }
 

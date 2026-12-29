@@ -180,11 +180,11 @@ priv fn world_build_fallback_level() -> game_core.LevelData {
     world_add_entity(mut lvl, "chrome_orb", "North Obelisk Finial", -5.2f32, 3.36f32, -2.5f32, 0.28f32, 0.28f32, 0.28f32, 0.0f32, "reflective")
     world_add_entity(mut lvl, "chrome_orb", "South Obelisk Finial", -5.2f32, 3.36f32, 2.5f32, 0.28f32, 0.28f32, 0.28f32, 0.0f32, "reflective")
 
-    // Four terracotta planters with sculpted Mediterranean cypress trees
-    world_add_entity(mut lvl, "cypress", "West Cypress N", -9.2f32, 0.0f32, -3.8f32, 1.0f32, 1.0f32, 1.0f32, 0.35f32, "foliage")
-    world_add_entity(mut lvl, "cypress", "West Cypress S", -9.2f32, 0.0f32, 3.8f32, 1.0f32, 1.06f32, 1.0f32, -0.55f32, "foliage")
-    world_add_entity(mut lvl, "cypress", "Courtyard Cypress N", -6.4f32, 0.0f32, -6.4f32, 0.96f32, 0.94f32, 0.96f32, 1.15f32, "foliage")
-    world_add_entity(mut lvl, "cypress", "Courtyard Cypress S", -6.4f32, 0.0f32, 6.4f32, 0.96f32, 0.98f32, 0.96f32, -1.20f32, "foliage")
+    // Four terracotta planters with sculpted Mediterranean cypress trees along the outer North/South colonnade wings
+    world_add_entity(mut lvl, "cypress", "North Wing Cypress W", -6.2f32, 0.0f32, -8.4f32, 1.0f32, 1.0f32, 1.0f32, 0.35f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "South Wing Cypress W", -6.2f32, 0.0f32, 8.4f32, 1.0f32, 1.06f32, 1.0f32, -0.55f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "North Wing Cypress E", 1.5f32, 0.0f32, -8.4f32, 0.96f32, 0.94f32, 0.96f32, 1.15f32, "foliage")
+    world_add_entity(mut lvl, "cypress", "South Wing Cypress E", 1.5f32, 0.0f32, 8.4f32, 0.96f32, 0.98f32, 0.96f32, -1.20f32, "foliage")
 
     // Two carved cedar courtyard benches facing the fountain
     world_add_entity(mut lvl, "bench", "North Courtyard Bench", -1.6f32, 0.0f32, -5.8f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, "seating")
@@ -611,132 +611,516 @@ priv fn world_push_fountain(
 ) {
     let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
     let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TRAVERTINE)
     let gold_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD)
     let water_box = game_render.shape_with_mat(game_render.SHAPE_BOX, game_render.MAT_WATER)
+    let water_cyl = game_render.shape_with_mat(MESH_CYLINDER, game_render.MAT_WATER)
 
     let stone_rgba = game_core.rgba_from_rgb(0xded4c3u32)
-    let rim_rgba = game_core.rgba_from_rgb(0xe4dac9u32)
+    let step_rgba = game_core.rgba_from_rgb(0xd4cab8u32)
+    let rim_rgba = game_core.rgba_from_rgb(0xe5dbcau32)
     let stone_mat: [f32; 4] = [0.58f32, 0.02f32, 0.0f32, 1.0f32]
     let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
 
-    // Wide lower beveled travertine step (spans y in [0.0, 0.28])
+    // Multi-stepped beveled travertine fountain base (spans y in [0.0, 0.28])
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.14f32, cz],
+        pos: [cx, cy + 0.07f32, cz],
         shape: travertine_box,
         quat: id_q,
-        scale: [2.55f32, 0.14f32, 2.55f32],
+        scale: [2.72f32, 0.07f32, 2.72f32],
+        color_rgba: step_rgba,
+        material: [0.62f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.21f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [2.46f32, 0.07f32, 2.46f32],
         color_rgba: stone_rgba,
         material: stone_mat,
     })
 
-    // Four beveled travertine basin rim walls enclosing [-2.15, +2.15] up to y = 0.54
+    // Four beveled travertine basin rim walls enclosing [-2.15, +2.15] up to y = 0.56
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.38f32, cz - 2.03f32],
+        pos: [cx, cy + 0.42f32, cz - 2.03f32],
         shape: travertine_box,
         quat: id_q,
-        scale: [2.15f32, 0.16f32, 0.12f32],
+        scale: [1.86f32, 0.14f32, 0.13f32],
         color_rgba: rim_rgba,
         material: stone_mat,
     })
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.38f32, cz + 2.03f32],
+        pos: [cx, cy + 0.42f32, cz + 2.03f32],
         shape: travertine_box,
         quat: id_q,
-        scale: [2.15f32, 0.16f32, 0.12f32],
+        scale: [1.86f32, 0.14f32, 0.13f32],
         color_rgba: rim_rgba,
         material: stone_mat,
     })
     insts.push(game_render.Scene3DInstance {
-        pos: [cx - 2.03f32, cy + 0.38f32, cz],
+        pos: [cx - 2.03f32, cy + 0.42f32, cz],
         shape: travertine_box,
         quat: id_q,
-        scale: [0.12f32, 0.16f32, 1.92f32],
+        scale: [0.13f32, 0.14f32, 1.86f32],
         color_rgba: rim_rgba,
         material: stone_mat,
     })
     insts.push(game_render.Scene3DInstance {
-        pos: [cx + 2.03f32, cy + 0.38f32, cz],
+        pos: [cx + 2.03f32, cy + 0.42f32, cz],
         shape: travertine_box,
         quat: id_q,
-        scale: [0.12f32, 0.16f32, 1.92f32],
+        scale: [0.13f32, 0.14f32, 1.86f32],
         color_rgba: rim_rgba,
         material: stone_mat,
     })
 
-    // Animated rippling emerald-teal water surface
+    // Four proud carved beveled corner plinth blocks + overhanging coping caps on the basin rim
+    let csigns: [f32; 2] = [-1.0f32, 1.0f32]
+    for ix in 0u64..2u64 {
+        let sx = csigns[ix]
+        for iz in 0u64..2u64 {
+            let sz = csigns[iz]
+            let px = cx + sx * 2.04f32
+            let pz = cz + sz * 2.04f32
+            insts.push(game_render.Scene3DInstance {
+                pos: [px, cy + 0.46f32, pz],
+                shape: travertine_box,
+                quat: id_q,
+                scale: [0.23f32, 0.18f32, 0.23f32],
+                color_rgba: stone_rgba,
+                material: stone_mat,
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [px, cy + 0.665f32, pz],
+                shape: travertine_box,
+                quat: id_q,
+                scale: [0.275f32, 0.032f32, 0.275f32],
+                color_rgba: rim_rgba,
+                material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        }
+    }
+
+    // Animated rippling emerald-teal basin water surface
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.44f32, cz],
+        pos: [cx, cy + 0.45f32, cz],
         shape: water_box,
         quat: id_q,
-        scale: [2.05f32, 0.04f32, 2.05f32],
+        scale: [2.04f32, 0.04f32, 2.04f32],
         color_rgba: game_core.rgba_from_rgb(0x143e48u32),
         material: [0.025f32, 0.02f32, 0.0f32, 1.0f32],
     })
 
+    // Stepped circular pedestal foot emerging from pool water
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 0.49f32, cz],
+        shape: travertine_cyl,
+        quat: id_q,
+        scale: [0.76f32, 0.08f32, 0.76f32],
+        color_rgba: step_rgba,
+        material: [0.56f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+
     // Central sculpted fluted travertine pedestal
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.92f32, cz],
+        pos: [cx, cy + 0.90f32, cz],
         shape: travertine_col,
         quat: id_q,
-        scale: [0.58f32, 0.52f32, 0.58f32],
+        scale: [0.52f32, 0.42f32, 0.52f32],
         color_rgba: rim_rgba,
         material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
     })
 
-    // Brushed gold collar cradling the hero mirror chrome orb
+    // Carved upper circular travertine splash bowl & overhanging collar rim beneath the gold cradle
     insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 1.46f32, cz],
+        pos: [cx, cy + 1.25f32, cz],
+        shape: travertine_cyl,
+        quat: id_q,
+        scale: [0.68f32, 0.055f32, 0.68f32],
+        color_rgba: stone_rgba,
+        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 1.34f32, cz],
+        shape: travertine_cyl,
+        quat: id_q,
+        scale: [0.79f32, 0.055f32, 0.79f32],
+        color_rgba: rim_rgba,
+        material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+    // Shallow shimmering upper water dish inside the splash collar
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 1.395f32, cz],
+        shape: water_cyl,
+        quat: id_q,
+        scale: [0.71f32, 0.018f32, 0.71f32],
+        color_rgba: game_core.rgba_from_rgb(0x1b5260u32),
+        material: [0.022f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+
+    // Brushed gold collar cradling the hero gazing orb
+    insts.push(game_render.Scene3DInstance {
+        pos: [cx, cy + 1.47f32, cz],
         shape: gold_cyl,
         quat: id_q,
-        scale: [0.64f32, 0.06f32, 0.64f32],
+        scale: [0.58f32, 0.06f32, 0.58f32],
         color_rgba: game_core.rgba_from_rgb(0xf5b842u32),
         material: [0.18f32, 0.94f32, 0.0f32, 1.0f32],
     })
+
+    // Four ornamental cardinal brushed-gold spout nozzles on the upper splash collar
+    let cardinal_az: [f32; 4] = [0.0f32, 3.14159265f32, -1.57079633f32, 1.57079633f32]
+    let cardinal_dx: [f32; 4] = [1.0f32, -1.0f32, 0.0f32, 0.0f32]
+    let cardinal_dz: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, -1.0f32]
+    let y0 = cy + 1.34f32
+
+    for k in 0u64..4u64 {
+        let az = cardinal_az[k]
+        let dx = cardinal_dx[k]
+        let dz = cardinal_dz[k]
+
+        // Small projecting brushed-gold spout nozzle at cardinal rim
+        let q_spout = math.Quat.mul(
+            math.Quat.from_rotation_y(az),
+            math.Quat.from_rotation_z(-1.57079633f32),
+        ).normalize_or_identity()
+        insts.push(game_render.Scene3DInstance {
+            pos: [cx + dx * 0.77f32, y0, cz + dz * 0.77f32],
+            shape: gold_cyl,
+            quat: [q_spout.x, q_spout.y, q_spout.z, q_spout.w],
+            scale: [0.036f32, 0.055f32, 0.036f32],
+            color_rgba: game_core.rgba_from_rgb(0xe8ad3au32),
+            material: [0.22f32, 0.92f32, 0.0f32, 1.0f32],
+        })
+    }
 }
 
-priv fn world_push_distant_hills(mut insts: Vec<game_render.Scene3DInstance>) {
-    let ridge_shape = game_render.shape_with_mat(MESH_BEVEL_BOX, game_render.MAT_TRAVERTINE)
-    let ridge_mat: [f32; 4] = [0.90f32, 0.0f32, 0.0f32, 1.0f32]
+/// Multi-tier projecting classical cornice, carved dentil molding blocks, stepped central
+/// attic parapet crest, weathered terracotta coping tiles, and parapet finials breaking
+/// the West Roman Arcade roofline organically against the Mediterranean sky.
+priv fn world_push_arcade_crown(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    ax: f32,
+    cy: f32,
+    cz: f32,
+    shadow_flag: u32,
+) {
+    let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+    let terracotta_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TERRACOTTA)
+    let travertine_bal = game_render.shape_with_mat(MESH_BALUSTER | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_sph = game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_TRAVERTINE)
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
 
-    let q1 = math.Quat.from_rotation_y(0.16f32)
+    let stone_rgba = game_core.rgba_from_rgb(0xe0d6c5u32)
+    let light_stone = game_core.rgba_from_rgb(0xe8decdu32)
+    let warm_stone = game_core.rgba_from_rgb(0xd6cbb8u32)
+    let terra_a = game_core.rgba_from_rgb(0x8e5035u32)
+    let terra_b = game_core.rgba_from_rgb(0x80462du32)
+    let stone_mat: [f32; 4] = [0.56f32, 0.02f32, 0.0f32, 1.0f32]
+    let terra_mat: [f32; 4] = [0.78f32, 0.02f32, 0.0f32, 1.0f32]
+
+    // 1. Lower architrave fascia molding band cleanly crowning the 3 arches
     insts.push(game_render.Scene3DInstance {
-        pos: [-60.0f32, 4.5f32, -34.0f32],
-        shape: ridge_shape,
-        quat: [q1.x, q1.y, q1.z, q1.w],
-        scale: [11.0f32, 5.2f32, 30.0f32],
-        color_rgba: game_core.rgba_from_rgb(0x8e867eu32),
-        material: ridge_mat,
+        pos: [ax, cy - 0.56f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.60f32, 0.065f32, 7.64f32],
+        color_rgba: light_stone,
+        material: stone_mat,
     })
 
-    let q2 = math.Quat.from_rotation_y(-0.09f32)
+    // 2. Row of carved classical dentil molding blocks beneath the cornice overhang (both faces)
+    let num_dentils = 35u32
+    for d in 0u32..num_dentils {
+        let dz = -7.31f32 + d.to_f32() * 0.43f32
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, cy - 0.14f32, cz + dz],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.66f32, 0.068f32, 0.115f32],
+            color_rgba: light_stone,
+            material: stone_mat,
+        })
+    }
+
+    // 3. Multi-tier projecting classical cornice (bed molding + wide overhanging corona)
     insts.push(game_render.Scene3DInstance {
-        pos: [-68.0f32, 3.4f32, -8.0f32],
-        shape: ridge_shape,
-        quat: [q2.x, q2.y, q2.z, q2.w],
-        scale: [13.0f32, 3.8f32, 28.0f32],
-        color_rgba: game_core.rgba_from_rgb(0x857f7au32),
-        material: ridge_mat,
+        pos: [ax, cy - 0.03f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.70f32, 0.055f32, 7.76f32],
+        color_rgba: stone_rgba,
+        material: stone_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [ax, cy + 0.085f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.80f32, 0.075f32, 7.92f32],
+        color_rgba: light_stone,
+        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
     })
 
-    let q3 = math.Quat.from_rotation_y(0.11f32)
+    // 4. Stepped central attic parapet crest over the grand central arch (breaks flat roofline)
     insts.push(game_render.Scene3DInstance {
-        pos: [-64.0f32, 3.0f32, 16.0f32],
-        shape: ridge_shape,
-        quat: [q3.x, q3.y, q3.z, q3.w],
-        scale: [12.0f32, 3.4f32, 26.0f32],
-        color_rgba: game_core.rgba_from_rgb(0x8b837cu32),
-        material: ridge_mat,
+        pos: [ax, cy + 0.25f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.54f32, 0.11f32, 2.48f32],
+        color_rgba: warm_stone,
+        material: stone_mat,
+    })
+    insts.push(game_render.Scene3DInstance {
+        pos: [ax, cy + 0.39f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.58f32, 0.05f32, 2.60f32],
+        color_rgba: light_stone,
+        material: stone_mat,
+    })
+    // Subtle raised center crest pediment block over central keystone
+    insts.push(game_render.Scene3DInstance {
+        pos: [ax, cy + 0.48f32, cz],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.46f32, 0.055f32, 1.05f32],
+        color_rgba: stone_rgba,
+        material: stone_mat,
     })
 
-    let q4 = math.Quat.from_rotation_y(-0.15f32)
+    // 5. Segmented weathered terracotta coping blocks along North, Center, and South roofline
+    for i in 0u32..7u32 {
+        let z_off = -1.95f32 + i.to_f32() * 0.65f32
+        let on_pediment = i >= 2u32 && i <= 4u32
+        let top_y = if on_pediment { cy + 0.565f32 } else { cy + 0.475f32 }
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, top_y, cz + z_off],
+            shape: terracotta_box,
+            quat: id_q,
+            scale: [0.42f32, 0.042f32, 0.27f32],
+            color_rgba: if (i % 2u32) == 0u32 { terra_a } else { terra_b },
+            material: terra_mat,
+        })
+    }
+    let side_signs: [f32; 2] = [-1.0f32, 1.0f32]
+    for s_idx in 0u64..2u64 {
+        let sgn = side_signs[s_idx]
+        // Low side parapet stone wall over the flanking arches
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, cy + 0.21f32, cz + sgn * 5.07f32],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.46f32, 0.07f32, 1.92f32],
+            color_rgba: warm_stone,
+            material: stone_mat,
+        })
+        // Individual weathered terracotta coping blocks with organic height rhythm
+        for c in 0u32..6u32 {
+            let cz_block = sgn * (3.50f32 + c.to_f32() * 0.63f32)
+            let h_var = if (c % 2u32) == 0u32 { 0.042f32 } else { 0.036f32 }
+            insts.push(game_render.Scene3DInstance {
+                pos: [ax, cy + 0.305f32 + (h_var - 0.038f32), cz + cz_block],
+                shape: terracotta_box,
+                quat: id_q,
+                scale: [0.44f32, h_var, 0.27f32],
+                color_rgba: if (c % 2u32) == 0u32 { terra_a } else { terra_b },
+                material: terra_mat,
+            })
+        }
+    }
+
+    // 6. Four structural classical parapet acroteria piers + carved stone urn/ball finials
+    //    aligned directly over the main pilaster and end axes (z = -7.36, -2.78, +2.78, +7.36)
+    let pier_z: [f32; 4] = [-7.36f32, -2.78f32, 2.78f32, 7.36f32]
+    for p in 0u64..4u64 {
+        let pz = cz + pier_z[p]
+        let is_inner = p == 1u64 || p == 2u64
+        let pier_h = if is_inner { 0.24f32 } else { 0.19f32 }
+        let base_y = cy + 0.16f32
+        // Square parapet pedestal pier
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, base_y + pier_h, pz],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.42f32, pier_h, 0.42f32],
+            color_rgba: stone_rgba,
+            material: stone_mat,
+        })
+        // Beveled pier cap cornice
+        let cap_y = base_y + pier_h * 2.0f32 + 0.035f32
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, cap_y, pz],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.49f32, 0.038f32, 0.49f32],
+            color_rgba: light_stone,
+            material: stone_mat,
+        })
+        // Sculpted stone finial neck + classical orb finial breaking the skyline cleanly
+        let neck_y = cap_y + 0.125f32
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, neck_y, pz],
+            shape: travertine_bal,
+            quat: id_q,
+            scale: [0.13f32, 0.10f32, 0.13f32],
+            color_rgba: stone_rgba,
+            material: stone_mat,
+        })
+        insts.push(game_render.Scene3DInstance {
+            pos: [ax, neck_y + 0.16f32, pz],
+            shape: travertine_sph,
+            quat: id_q,
+            scale: [0.145f32, 0.155f32, 0.145f32],
+            color_rgba: light_stone,
+            material: [0.50f32, 0.02f32, 0.0f32, 1.0f32],
+        })
+    }
+}
+
+/// Classical Roman turned-stone seaside balustrade along the West loggia edge (`x = -11.0`,
+/// `z in [-10.0, +10.0]`) replacing the flat parapet wall so the Mediterranean sea peeks
+/// organically through classical turned stone balusters framed by the 3 Roman arches.
+priv fn world_push_seaside_balustrade(
+    mut insts: Vec<game_render.Scene3DInstance>,
+    bx: f32,
+    shadow_flag: u32,
+) {
+    let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+    let travertine_bal = game_render.shape_with_mat(MESH_BALUSTER | shadow_flag, game_render.MAT_TRAVERTINE)
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    let plinth_rgba = game_core.rgba_from_rgb(0xd4cab8u32)
+    let rail_rgba = game_core.rgba_from_rgb(0xe2d8c7u32)
+    let bal_rgba = game_core.rgba_from_rgb(0xdcd2c1u32)
+    let stone_mat: [f32; 4] = [0.58f32, 0.02f32, 0.0f32, 1.0f32]
+
+    // Continuous beveled bottom stone plinth rail (y in [0.0, 0.20], joins into corner bastions)
     insts.push(game_render.Scene3DInstance {
-        pos: [-72.0f32, 5.8f32, 38.0f32],
-        shape: ridge_shape,
-        quat: [q4.x, q4.y, q4.z, q4.w],
-        scale: [14.0f32, 6.2f32, 34.0f32],
-        color_rgba: game_core.rgba_from_rgb(0x7e7a78u32),
-        material: ridge_mat,
+        pos: [bx, 0.10f32, 0.0f32],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.34f32, 0.10f32, 10.12f32],
+        color_rgba: plinth_rgba,
+        material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
     })
+
+    // Continuous beveled top stone handrail (y in [0.85, 0.96], joins into corner bastions)
+    insts.push(game_render.Scene3DInstance {
+        pos: [bx, 0.905f32, 0.0f32],
+        shape: travertine_box,
+        quat: id_q,
+        scale: [0.30f32, 0.055f32, 10.12f32],
+        color_rgba: rail_rgba,
+        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+    })
+
+    // Four intermediate classical square stone piers aligned with the Roman arcade pilasters & outer piers
+    let pier_zs: [f32; 4] = [-7.20f32, -2.75f32, 2.75f32, 7.20f32]
+    for p in 0u64..4u64 {
+        let pz = pier_zs[p]
+        insts.push(game_render.Scene3DInstance {
+            pos: [bx, 0.48f32, pz],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.36f32, 0.48f32, 0.34f32],
+            color_rgba: plinth_rgba,
+            material: stone_mat,
+        })
+        insts.push(game_render.Scene3DInstance {
+            pos: [bx, 1.00f32, pz],
+            shape: travertine_box,
+            quat: id_q,
+            scale: [0.43f32, 0.048f32, 0.41f32],
+            color_rgba: rail_rgba,
+            material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+        })
+    }
+
+    // Evenly spaced turned stone balusters across all 5 bays (y in [0.20, 0.86], open air between balusters)
+    let bay_start: [f32; 5] = [-9.65f32, -6.58f32, -2.18f32,  3.32f32,  7.75f32]
+    let bay_end: [f32; 5]   = [-7.75f32, -3.32f32,  2.18f32,  6.58f32,  9.65f32]
+    let bay_cnt: [u32; 5]   = [5u32, 8u32, 11u32, 8u32, 5u32]
+
+    for b in 0u64..5u64 {
+        let z0 = bay_start[b]
+        let z1 = bay_end[b]
+        let n = bay_cnt[b]
+        let denom = if n > 1u32 { (n - 1u32).to_f32() } else { 1.0f32 }
+        for k in 0u32..n {
+            let z = z0 + (z1 - z0) * (k.to_f32() / denom)
+            insts.push(game_render.Scene3DInstance {
+                pos: [bx, 0.53f32, z],
+                shape: travertine_bal,
+                quat: id_q,
+                scale: [0.105f32, 0.33f32, 0.105f32],
+                color_rgba: bal_rgba,
+                material: [0.56f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+        }
+    }
+}
+
+/// Subtle distant organic rocky Mediterranean coastal headlands far out on the left and right
+/// edges of the sea horizon (`x = -85..-105`, `z = +-36..+-58`), framing the open central
+/// sea arch so the villa overlooks a coastal Italian bay.
+priv fn world_push_coastal_headlands(mut insts: Vec<game_render.Scene3DInstance>) {
+    let rock_shape = game_render.shape_with_mat(MESH_BEVEL_BOX, game_render.MAT_TRAVERTINE)
+    let rock_mat: [f32; 4] = [0.92f32, 0.0f32, 0.0f32, 1.0f32]
+
+    let sides: [f32; 2] = [-1.0f32, 1.0f32]
+    for s_idx in 0u64..2u64 {
+        let sgn = sides[s_idx]
+        // Outer coastal bluff mass (x = -102, z = +-56)
+        let q0 = math.Quat.from_rotation_y(sgn * 0.22f32)
+        insts.push(game_render.Scene3DInstance {
+            pos: [-102.0f32, 2.8f32, sgn * 56.0f32],
+            shape: rock_shape,
+            quat: [q0.x, q0.y, q0.z, q0.w],
+            scale: [12.0f32, 3.8f32, 15.0f32],
+            color_rgba: game_core.rgba_from_rgb(0x6e7378u32),
+            material: rock_mat,
+        })
+        // Mid coastal headland ridge (x = -94, z = +-47)
+        let q1 = math.Quat.from_rotation_y(sgn * -0.16f32)
+        insts.push(game_render.Scene3DInstance {
+            pos: [-94.0f32, 2.1f32, sgn * 47.0f32],
+            shape: rock_shape,
+            quat: [q1.x, q1.y, q1.z, q1.w],
+            scale: [11.0f32, 2.8f32, 13.5f32],
+            color_rgba: game_core.rgba_from_rgb(0x767a7eu32),
+            material: rock_mat,
+        })
+        // Lower stepped limestone terrace promontory (x = -88, z = +-39)
+        let q2 = math.Quat.from_rotation_y(sgn * 0.28f32)
+        insts.push(game_render.Scene3DInstance {
+            pos: [-88.0f32, 1.25f32, sgn * 39.0f32],
+            shape: rock_shape,
+            quat: [q2.x, q2.y, q2.z, q2.w],
+            scale: [9.5f32, 1.75f32, 11.0f32],
+            color_rgba: game_core.rgba_from_rgb(0x7d8082u32),
+            material: rock_mat,
+        })
+        // Seaward rocky point dipping gently into the bay (x = -86, z = +-32)
+        let q3 = math.Quat.from_rotation_y(sgn * -0.24f32)
+        insts.push(game_render.Scene3DInstance {
+            pos: [-86.0f32, 0.52f32, sgn * 32.0f32],
+            shape: rock_shape,
+            quat: [q3.x, q3.y, q3.z, q3.w],
+            scale: [7.5f32, 0.85f32, 8.0f32],
+            color_rgba: game_core.rgba_from_rgb(0x787b7eu32),
+            material: rock_mat,
+        })
+        // Subtle distant upper cypress-darkened ridge crown (x = -105, z = +-52)
+        let q4 = math.Quat.from_rotation_y(sgn * 0.08f32)
+        insts.push(game_render.Scene3DInstance {
+            pos: [-105.0f32, 4.4f32, sgn * 52.0f32],
+            shape: rock_shape,
+            quat: [q4.x, q4.y, q4.z, q4.w],
+            scale: [10.0f32, 2.2f32, 12.5f32],
+            color_rgba: game_core.rgba_from_rgb(0x61696cu32),
+            material: rock_mat,
+        })
+    }
 }
 
 pub fn WorldDemo.build_scene(
@@ -765,14 +1149,16 @@ pub fn WorldDemo.build_scene(
         material: [0.68f32, 0.03f32, 0.0f32, 1.0f32],
     })
 
-    // 2. Low beveled travertine garden parapet walls around North/West/South perimeter
-    //    (skipping East side so camera view is 100% unobstructed)
+    // 2. Perimeter masonry: North/South travertine garden parapet + NW/SW corner bastions;
+    //    the West seaside edge (rx == 0, ry in 1..tile_h-2) uses a classical turned-stone
+    //    balustrade so the Mediterranean sea peeks organically through the 3 Roman arches.
     if w.level.tile_w > 0u32 && w.level.tile_h > 0u32 {
         let ts = if w.level.tile_size > 1e-4f32 { w.level.tile_size } else { 2.0f32 }
         let ox = -0.5f32 * w.level.tile_w.to_f32() * ts
         let oz = -0.5f32 * w.level.tile_h.to_f32() * ts
         let east_col = w.level.tile_w - 1u32
         let parapet_shape = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+        let has_west_edge = false
         for ry in 0u32..w.level.tile_h {
             let row_base = ry.to_u64() * w.level.tile_w.to_u64()
             for rx in 0u32..w.level.tile_w {
@@ -781,9 +1167,14 @@ pub fn WorldDemo.build_scene(
                 if idx >= w.level.tiles.len() { continue }
                 let tile = w.level.tiles[idx]
                 if tile == 0u8 { continue }
-                let h = if tile == 2u8 { 0.96f32 } else { 0.46f32 }
+                // Replace flat West seaside wall tiles with turned-stone classical balustrade
+                if rx == 0u32 && tile == 1u8 {
+                    has_west_edge = true
+                    continue
+                }
+                let h = if tile == 2u8 { 1.04f32 } else { 0.46f32 }
                 let hh = h * 0.5f32
-                let half_xz = if tile == 2u8 { ts * 0.50f32 } else { ts * 0.48f32 }
+                let half_xz = if tile == 2u8 { ts * 0.46f32 } else { ts * 0.48f32 }
                 let px = ox + (rx.to_f32() + 0.5f32) * ts
                 let pz = oz + (ry.to_f32() + 0.5f32) * ts
                 insts.push(game_render.Scene3DInstance {
@@ -794,14 +1185,27 @@ pub fn WorldDemo.build_scene(
                     color_rgba: game_core.rgba_from_rgb(0xd4cab8u32),
                     material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
                 })
+                if tile == 2u8 {
+                    // Projecting beveled cap stone crowning the NW and SW corner bastions
+                    insts.push(game_render.Scene3DInstance {
+                        pos: [px, h + 0.05f32, pz],
+                        shape: parapet_shape,
+                        quat: id_q,
+                        scale: [half_xz * 1.12f32, 0.055f32, half_xz * 1.12f32],
+                        color_rgba: game_core.rgba_from_rgb(0xe2d8c7u32),
+                        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+                    })
+                }
             }
+        }
+        if has_west_edge {
+            world_push_seaside_balustrade(mut insts, ox + 0.5f32 * ts, shadow_flag)
         }
     }
 
-    // 3. Keep West horizon open through the Roman archway so golden sky, clouds & moon frame cleanly.
+    // 3. Keep West horizon cleanly open through all 3 Roman arches over the sparkling Mediterranean sea.
 
     // 4. Data-driven Villa Solis architectural entities, planters, benches & twilight lanterns
-    let cp_cursor: u64 = 0u64
     let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
     let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
     let travertine_arch = game_render.shape_with_mat(MESH_ARCH_VAULT | shadow_flag, game_render.MAT_TRAVERTINE)
@@ -822,68 +1226,244 @@ pub fn WorldDemo.build_scene(
                 color_rgba: game_core.rgba_from_rgb(0xded4c3u32),
                 material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
             })
+            // Protruding carved Roman arch keystone + stepped crown console at arch apex
+            let ks_y = e.pos.y + e.scale.y * 0.815f32
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, ks_y, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 0.135f32, e.scale.y * 0.165f32, e.scale.z * 0.65f32],
+                color_rgba: game_core.rgba_from_rgb(0xe8decdu32),
+                material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + e.scale.y * 0.965f32, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 0.165f32, e.scale.y * 0.042f32, e.scale.z * 0.72f32],
+                color_rgba: game_core.rgba_from_rgb(0xeee4d3u32),
+                material: [0.50f32, 0.02f32, 0.0f32, 1.0f32],
+            })
         } else if e.kind == "col" {
             let base_y = e.pos.y - e.scale.y
             let total_h = e.scale.y * 2.0f32
-            let plinth_h = if total_h * 0.14f32 < 0.36f32 { total_h * 0.14f32 } else { 0.36f32 }
-            let plinth_hh = plinth_h * 0.5f32
-            let shaft_hh = (total_h - plinth_h) * 0.5f32
-            // Beveled square travertine plinth base
+            let travertine_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TRAVERTINE)
+            let lower_plinth_h = if total_h * 0.085f32 < 0.24f32 { total_h * 0.085f32 } else { 0.24f32 }
+            let upper_plinth_h = if total_h * 0.055f32 < 0.14f32 { total_h * 0.055f32 } else { 0.14f32 }
+            let abacus_h = 0.13f32
+            let plinth_total = lower_plinth_h + upper_plinth_h
+            let shaft_h = total_h - plinth_total - abacus_h
+            let shaft_hh = shaft_h * 0.5f32
+            let shaft_top = base_y + plinth_total + shaft_h
+
+            // Stepped Attic base: wider lower square plinth + recessed upper sub-plinth + torus collar
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, base_y + plinth_hh, e.pos.z],
+                pos: [e.pos.x, base_y + lower_plinth_h * 0.5f32, e.pos.z],
                 shape: travertine_box,
                 quat: q_arr,
-                scale: [e.scale.x * 1.44f32, plinth_hh, e.scale.z * 1.44f32],
-                color_rgba: game_core.rgba_from_rgb(0xd5cbb9u32),
-                material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
+                scale: [e.scale.x * 1.56f32, lower_plinth_h * 0.5f32, e.scale.z * 1.56f32],
+                color_rgba: game_core.rgba_from_rgb(0xd2c8b6u32),
+                material: [0.62f32, 0.02f32, 0.0f32, 1.0f32],
             })
-            // Sculpted fluted classical marble column
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, base_y + plinth_h + shaft_hh, e.pos.z],
+                pos: [e.pos.x, base_y + lower_plinth_h + upper_plinth_h * 0.5f32, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 1.38f32, upper_plinth_h * 0.5f32, e.scale.z * 1.38f32],
+                color_rgba: game_core.rgba_from_rgb(0xdcd2c0u32),
+                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+
+            // Sculpted fluted classical marble column (includes Attic torus/scotia base & curved echinus)
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, base_y + plinth_total + shaft_hh, e.pos.z],
                 shape: travertine_col,
                 quat: q_arr,
                 scale: [e.scale.x, shaft_hh, e.scale.z],
                 color_rgba: game_core.rgba_from_rgb(0xe3d9c8u32),
                 material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
             })
-        } else if e.kind == "pillar" {
+
+            // Carved Doric/Tuscan capital: necking astragal ring + curved echinus collar + square abacus
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y, e.pos.z],
+                pos: [e.pos.x, shaft_top - 0.16f32, e.pos.z],
+                shape: travertine_cyl,
+                quat: q_arr,
+                scale: [e.scale.x * 1.08f32, 0.032f32, e.scale.z * 1.08f32],
+                color_rgba: game_core.rgba_from_rgb(0xe8decdu32),
+                material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, shaft_top - 0.05f32, e.pos.z],
+                shape: travertine_cyl,
+                quat: q_arr,
+                scale: [e.scale.x * 1.26f32, 0.055f32, e.scale.z * 1.26f32],
+                color_rgba: game_core.rgba_from_rgb(0xe5dbcau32),
+                material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, shaft_top + abacus_h * 0.5f32, e.pos.z],
                 shape: travertine_box,
                 quat: q_arr,
-                scale: [e.scale.x, e.scale.y, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0xdcd2c1u32),
-                material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+                scale: [e.scale.x * 1.48f32, abacus_h * 0.5f32, e.scale.z * 1.48f32],
+                color_rgba: game_core.rgba_from_rgb(0xe8decdu32),
+                material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
             })
-        } else if e.kind == "chrome_orb" {
-            let is_hero_orb = e.pos.x.abs() < 1.0f32 && e.pos.z.abs() < 1.0f32
-            if is_hero_orb {
+        } else if e.kind == "pillar" {
+            if e.name == "West Arcade Cornice" {
+                world_push_arcade_crown(mut insts, e.pos.x, e.pos.y, e.pos.z, shadow_flag)
+            } else {
                 insts.push(game_render.Scene3DInstance {
                     pos: [e.pos.x, e.pos.y, e.pos.z],
-                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_DEFAULT),
+                    shape: travertine_box,
                     quat: q_arr,
                     scale: [e.scale.x, e.scale.y, e.scale.z],
-                    color_rgba: game_core.rgba_from_rgb(0xf6f8ffu32),
-                    material: [0.035f32, 1.0f32, 0.0f32, 1.0f32],
+                    color_rgba: game_core.rgba_from_rgb(0xdcd2c1u32),
+                    material: [0.58f32, 0.02f32, 0.0f32, 1.0f32],
+                })
+            }
+        } else if e.kind == "chrome_orb" {
+            if e.scale.x > 0.5f32 {
+                // Sculpted classical Roman travertine amphora fountain finial resting cleanly on the brushed-gold collar (y = 1.50)
+                let urn_stone = game_core.rgba_from_rgb(0xe2d8c5u32)
+                let lid_stone = game_core.rgba_from_rgb(0xe4dac8u32)
+                let bronze_ring = game_core.rgba_from_rgb(0xa87e42u32)
+                // Carved travertine pedestal base plinth (y in [1.48, 1.64])
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 1.56f32, e.pos.z],
+                    shape: game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE),
+                    quat: id_q,
+                    scale: [0.42f32, 0.08f32, 0.42f32],
+                    color_rgba: urn_stone,
+                    material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
+                })
+                // Grand sculpted 16-rib classical travertine fountain amphora urn (y in [1.62, 2.34])
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 1.62f32, e.pos.z],
+                    shape: game_render.shape_with_mat(MESH_AMPHORA_URN | shadow_flag, game_render.MAT_TRAVERTINE),
+                    quat: id_q,
+                    scale: [0.68f32, 0.72f32, 0.68f32],
+                    color_rgba: urn_stone,
+                    material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+                })
+                // Subtle patinated antique bronze necking ring hugging the smooth amphora throat (y = 2.21, clear of 0.51m wall)
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 2.21f32, e.pos.z],
+                    shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD),
+                    quat: id_q,
+                    scale: [0.535f32, 0.020f32, 0.535f32],
+                    color_rgba: bronze_ring,
+                    material: [0.26f32, 0.92f32, 0.0f32, 1.0f32],
+                })
+                // Carved travertine domed urn cover closing the rolled amphora lip (y in [2.08, 2.56])
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 2.32f32, e.pos.z],
+                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_TRAVERTINE),
+                    quat: id_q,
+                    scale: [0.56f32, 0.24f32, 0.56f32],
+                    color_rgba: lid_stone,
+                    material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
+                })
+                // Patinated antique bronze finial collar crowning the domed lid (y = 2.55)
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 2.55f32, e.pos.z],
+                    shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD),
+                    quat: id_q,
+                    scale: [0.16f32, 0.025f32, 0.16f32],
+                    color_rgba: bronze_ring,
+                    material: [0.26f32, 0.92f32, 0.0f32, 1.0f32],
+                })
+                // Carved travertine pinecone/acorn finial lid crowning the urn (y in [2.52, 2.96])
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, 2.74f32, e.pos.z],
+                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_TRAVERTINE),
+                    quat: id_q,
+                    scale: [0.16f32, 0.22f32, 0.16f32],
+                    color_rgba: lid_stone,
+                    material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
                 })
             } else {
+                // Warm burnished antique bronze obelisk finial
                 insts.push(game_render.Scene3DInstance {
                     pos: [e.pos.x, e.pos.y, e.pos.z],
                     shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_BRUSHED_GOLD),
                     quat: q_arr,
                     scale: [e.scale.x, e.scale.y, e.scale.z],
-                    color_rgba: game_core.rgba_from_rgb(0xebb446u32),
-                    material: [0.24f32, 0.94f32, 0.0f32, 1.0f32],
+                    color_rgba: game_core.rgba_from_rgb(0xbd8e48u32),
+                    material: [0.22f32, 0.94f32, 0.0f32, 1.0f32],
                 })
             }
         } else if e.kind == "gold_pillar" {
+            let base_y = e.pos.y - e.scale.y
+            let top_y = e.pos.y + e.scale.y
+            let gold_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD)
+            let gold_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_BRUSHED_GOLD)
+            let gold_rgba = game_core.rgba_from_rgb(0xf5b842u32)
+            let gold_mat: [f32; 4] = [0.18f32, 0.94f32, 0.0f32, 1.0f32]
+
+            // Stepped classical Attic base (2-tier travertine plinth + brushed-gold torus collar)
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y, e.pos.z],
+                pos: [e.pos.x, base_y + 0.11f32, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 1.66f32, 0.11f32, e.scale.z * 1.66f32],
+                color_rgba: game_core.rgba_from_rgb(0xd4cab8u32),
+                material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, base_y + 0.27f32, e.pos.z],
+                shape: travertine_box,
+                quat: q_arr,
+                scale: [e.scale.x * 1.40f32, 0.055f32, e.scale.z * 1.40f32],
+                color_rgba: game_core.rgba_from_rgb(0xe0d6c5u32),
+                material: [0.56f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, base_y + 0.365f32, e.pos.z],
+                shape: gold_cyl,
+                quat: q_arr,
+                scale: [e.scale.x * 1.24f32, 0.045f32, e.scale.z * 1.24f32],
+                color_rgba: gold_rgba,
+                material: gold_mat,
+            })
+
+            // Sculpted fluted brushed-gold shaft
+            let shaft_y0 = base_y + 0.40f32
+            let shaft_y1 = top_y - 0.22f32
+            let shaft_hh = 0.5f32 * (shaft_y1 - shaft_y0)
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, shaft_y0 + shaft_hh, e.pos.z],
                 shape: game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_BRUSHED_GOLD),
                 quat: q_arr,
-                scale: [e.scale.x, e.scale.y, e.scale.z],
-                color_rgba: game_core.rgba_from_rgb(0xf5b842u32),
-                material: [0.18f32, 0.94f32, 0.0f32, 1.0f32],
+                scale: [e.scale.x * 0.96f32, shaft_hh, e.scale.z * 0.96f32],
+                color_rgba: gold_rgba,
+                material: gold_mat,
+            })
+
+            // Sculpted Doric/Tuscan gold capital (necking ring + curved echinus + square abacus)
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, shaft_y1 - 0.02f32, e.pos.z],
+                shape: gold_cyl,
+                quat: q_arr,
+                scale: [e.scale.x * 1.08f32, 0.03f32, e.scale.z * 1.08f32],
+                color_rgba: gold_rgba,
+                material: gold_mat,
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, shaft_y1 + 0.055f32, e.pos.z],
+                shape: gold_cyl,
+                quat: q_arr,
+                scale: [e.scale.x * 1.26f32, 0.05f32, e.scale.z * 1.26f32],
+                color_rgba: gold_rgba,
+                material: gold_mat,
+            })
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, top_y - 0.055f32, e.pos.z],
+                shape: gold_box,
+                quat: q_arr,
+                scale: [e.scale.x * 1.44f32, 0.055f32, e.scale.z * 1.44f32],
+                color_rgba: gold_rgba,
+                material: gold_mat,
             })
         } else if e.kind == "lantern" {
             // Beveled travertine stone base
@@ -913,24 +1493,28 @@ pub fn WorldDemo.build_scene(
                 color_rgba: game_core.rgba_from_rgb(0x2e333bu32),
                 material: [0.30f32, 0.88f32, 0.0f32, 1.0f32],
             })
-            // Frosted glass orb: cool clear unlit glass by day, warm blazing amber at dusk/night
-            // (NO FLAG_CAST_SHADOW so it never occludes its own light)
-            let glass_em = s.lantern_factor * 4.2f32
-            let lit_t = world_clamp((s.lantern_factor - 0.05f32) / 0.95f32, 0.0f32, 1.0f32)
-            let gr = (216.0f32 + (255.0f32 - 216.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
-            let gg = (228.0f32 + (188.0f32 - 228.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
-            let gb = (240.0f32 + (88.0f32 - 240.0f32) * lit_t + 0.5f32).to_u32() & 0xFFu32
-            let glass_rgb = (gr << 16u32) | (gg << 8u32) | gb
-            let glass_rough = 0.08f32 + (0.15f32 - 0.08f32) * lit_t
-            let glass_metal = 0.10f32 + (0.02f32 - 0.10f32) * lit_t
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 3.46f32, e.pos.z],
-                shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE, game_render.MAT_FROSTED_GLASS),
-                quat: id_q,
-                scale: [0.19f32, 0.21f32, 0.19f32],
-                color_rgba: game_core.rgba_from_rgb(glass_rgb),
-                material: [glass_rough, glass_metal, glass_em, 1.0f32],
-            })
+            // Daytime: sleek slender dark-bronze interior candle-holder / lamp mantle cylinder;
+            // Dusk/Night: glowing warm tungsten mantle core (NO FLAG_CAST_SHADOW so it never occludes its own light)
+            if s.lantern_factor <= 0.08f32 {
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, e.pos.y + 3.46f32, e.pos.z],
+                    shape: game_render.shape_with_mat(MESH_CYLINDER, game_render.MAT_WROUGHT_IRON),
+                    quat: id_q,
+                    scale: [0.045f32, 0.14f32, 0.045f32],
+                    color_rgba: game_core.rgba_from_rgb(0x2b241du32),
+                    material: [0.36f32, 0.84f32, 0.0f32, 1.0f32],
+                })
+            } else {
+                let glass_em = s.lantern_factor * 4.2f32
+                insts.push(game_render.Scene3DInstance {
+                    pos: [e.pos.x, e.pos.y + 3.46f32, e.pos.z],
+                    shape: game_render.shape_with_mat(game_render.SHAPE_SPHERE, game_render.MAT_FROSTED_GLASS),
+                    quat: id_q,
+                    scale: [0.11f32, 0.11f32, 0.11f32],
+                    color_rgba: game_core.rgba_from_rgb(0xffd28au32),
+                    material: [0.14f32, 0.02f32, glass_em, 1.0f32],
+                })
+            }
             if lights.len() < 4u64 {
                 let is_front = e.pos.x < 0.0f32
                 let radius = if is_front { 6.6f32 } else { 6.2f32 }
@@ -950,50 +1534,84 @@ pub fn WorldDemo.build_scene(
             let sx = if e.scale.x > 0.1f32 { e.scale.x } else { 1.0f32 }
             let sy = if e.scale.y > 0.1f32 { e.scale.y } else { 1.0f32 }
             let sz = if e.scale.z > 0.1f32 { e.scale.z } else { 1.0f32 }
-            let terra_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA)
-            // Weathered aged sienna terracotta planter body
+            let wood_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WOOD)
+
+            // Stepped beveled travertine plinth beneath the classical terracotta amphora urn
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.42f32, e.pos.z],
-                shape: terra_cyl,
+                pos: [e.pos.x, e.pos.y + 0.07f32, e.pos.z],
+                shape: travertine_box,
                 quat: q_arr,
-                scale: [0.58f32, 0.42f32, 0.58f32],
-                color_rgba: game_core.rgba_from_rgb(0x763e26u32),
-                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+                scale: [0.64f32, 0.07f32, 0.64f32],
+                color_rgba: game_core.rgba_from_rgb(0xd4cab8u32),
+                material: [0.60f32, 0.02f32, 0.0f32, 1.0f32],
             })
-            // Aged sienna terracotta top rim lip
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.80f32, e.pos.z],
-                shape: terra_cyl,
+                pos: [e.pos.x, e.pos.y + 0.185f32, e.pos.z],
+                shape: travertine_box,
                 quat: q_arr,
-                scale: [0.65f32, 0.08f32, 0.65f32],
-                color_rgba: game_core.rgba_from_rgb(0x7e442bu32),
-                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+                scale: [0.52f32, 0.048f32, 0.52f32],
+                color_rgba: game_core.rgba_from_rgb(0xe0d6c5u32),
+                material: [0.56f32, 0.02f32, 0.0f32, 1.0f32],
             })
-            // Dark soil disc
+
+            // Classical tiered ribbed terracotta amphora urn with wide rolled lip (y in [0.23, 1.03])
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.83f32, e.pos.z],
+                pos: [e.pos.x, e.pos.y + 0.23f32, e.pos.z],
+                shape: game_render.shape_with_mat(MESH_AMPHORA_URN | shadow_flag, game_render.MAT_TERRACOTTA),
+                quat: q_arr,
+                scale: [0.68f32, 0.80f32, 0.68f32],
+                color_rgba: game_core.rgba_from_rgb(0x88482cu32),
+                material: [0.78f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+
+            // Dark organic soil bed recessed cleanly inside the rolled amphora lip
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 0.96f32, e.pos.z],
                 shape: game_render.shape_with_mat(MESH_CYLINDER, game_render.MAT_DEFAULT),
                 quat: id_q,
-                scale: [0.55f32, 0.03f32, 0.55f32],
-                color_rgba: game_core.rgba_from_rgb(0x2b2018u32),
-                material: [0.92f32, 0.0f32, 0.0f32, 1.0f32],
+                scale: [0.51f32, 0.03f32, 0.51f32],
+                color_rgba: game_core.rgba_from_rgb(0x281e16u32),
+                material: [0.94f32, 0.0f32, 0.0f32, 1.0f32],
             })
-            // Sculpted wooden trunk
+
+            // Exposed gnarled woody Mediterranean trunk + forked upper wood limbs rising into canopy
+            let q_trunk = math.Quat.mul(q, world_euler_xyz(0.06f32, 0.0f32, -0.05f32)).normalize_or_identity()
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 1.05f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WOOD),
-                quat: q_arr,
-                scale: [0.14f32, 0.30f32, 0.14f32],
-                color_rgba: game_core.rgba_from_rgb(0x593d28u32),
-                material: [0.82f32, 0.02f32, 0.0f32, 1.0f32],
+                pos: [e.pos.x, e.pos.y + 1.32f32, e.pos.z],
+                shape: wood_cyl,
+                quat: [q_trunk.x, q_trunk.y, q_trunk.z, q_trunk.w],
+                scale: [0.135f32, 0.39f32, 0.135f32],
+                color_rgba: game_core.rgba_from_rgb(0x523825u32),
+                material: [0.84f32, 0.02f32, 0.0f32, 1.0f32],
             })
-            // Deep natural Mediterranean dark cypress olive-pine canopy
-            let cypress_rgb = if (i % 2u64) == 0u64 { 0x1f2f1au32 } else { 0x25361fu32 }
+            let b1_off = q.mul_vec3(math.Vec3.new(0.11f32, 1.56f32, 0.04f32))
+            let q_b1 = math.Quat.mul(q, world_euler_xyz(0.14f32, 0.0f32, -0.44f32)).normalize_or_identity()
             insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.85f32, e.pos.z],
+                pos: [e.pos.x + b1_off.x, e.pos.y + b1_off.y, e.pos.z + b1_off.z],
+                shape: wood_cyl,
+                quat: [q_b1.x, q_b1.y, q_b1.z, q_b1.w],
+                scale: [0.068f32, 0.24f32, 0.068f32],
+                color_rgba: game_core.rgba_from_rgb(0x4b3321u32),
+                material: [0.86f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+            let b2_off = q.mul_vec3(math.Vec3.new(-0.09f32, 1.60f32, -0.07f32))
+            let q_b2 = math.Quat.mul(q, world_euler_xyz(-0.22f32, 0.0f32, 0.38f32)).normalize_or_identity()
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x + b2_off.x, e.pos.y + b2_off.y, e.pos.z + b2_off.z],
+                shape: wood_cyl,
+                quat: [q_b2.x, q_b2.y, q_b2.z, q_b2.w],
+                scale: [0.060f32, 0.22f32, 0.060f32],
+                color_rgba: game_core.rgba_from_rgb(0x4b3321u32),
+                material: [0.86f32, 0.02f32, 0.0f32, 1.0f32],
+            })
+
+            // Organic tufted multi-clustered Mediterranean cypress/olive canopy
+            let cypress_rgb = if (i % 2u64) == 0u64 { 0x20311bu32 } else { 0x273820u32 }
+            insts.push(game_render.Scene3DInstance {
+                pos: [e.pos.x, e.pos.y + 1.02f32, e.pos.z],
                 shape: game_render.shape_with_mat(MESH_CYPRESS | shadow_flag, game_render.MAT_FOLIAGE),
                 quat: q_arr,
-                scale: [1.15f32 * sx, 2.35f32 * sy, 1.15f32 * sz],
+                scale: [1.18f32 * sx, 2.30f32 * sy, 1.18f32 * sz],
                 color_rgba: game_core.rgba_from_rgb(cypress_rgb),
                 material: [0.78f32, 0.02f32, 0.0f32, 1.0f32],
             })
@@ -1034,59 +1652,6 @@ pub fn WorldDemo.build_scene(
                 scale: [e.scale.x, e.scale.y, e.scale.z],
                 color_rgba: game_core.rgba_from_rgb(0xffffffu32),
                 material: [0.64f32, 0.04f32, 0.0f32, 1.0f32],
-            })
-        } else if e.kind == "checkpoint" {
-            let inside = if cp_cursor < w.triggers.zones.len() {
-                w.triggers.zones[cp_cursor].inside
-            } else {
-                false
-            }
-            cp_cursor += 1u64
-            let em = if inside { 0.45f32 } else { 0.0f32 }
-            // Flush recessed antique bronze outer bezel ring
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.009f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
-                quat: id_q,
-                scale: [0.92f32, 0.009f32, 0.92f32],
-                color_rgba: game_core.rgba_from_rgb(0x5c4a34u32),
-                material: [0.44f32, 0.72f32, 0.0f32, 1.0f32],
-            })
-            // Solid honed dark basalt stone inlay disc (mineral-grained, zero ashlar/flagstone grout lines)
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.010f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA),
-                quat: id_q,
-                scale: [0.85f32, 0.010f32, 0.85f32],
-                color_rgba: game_core.rgba_from_rgb(0x5a544cu32),
-                material: [0.48f32, 0.02f32, 0.0f32, 1.0f32],
-            })
-            // Subtle inner antique bronze compass ring
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.0115f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
-                quat: id_q,
-                scale: [0.54f32, 0.0115f32, 0.54f32],
-                color_rgba: game_core.rgba_from_rgb(if inside { 0xffd166u32 } else { 0x7a6240u32 }),
-                material: [0.40f32, 0.78f32, em, 1.0f32],
-            })
-            // Inner honed dark basalt compass inlay core
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.0125f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TERRACOTTA),
-                quat: id_q,
-                scale: [0.46f32, 0.0125f32, 0.46f32],
-                color_rgba: game_core.rgba_from_rgb(0x5a544cu32),
-                material: [0.48f32, 0.02f32, 0.0f32, 1.0f32],
-            })
-            // Central antique bronze compass boss
-            insts.push(game_render.Scene3DInstance {
-                pos: [e.pos.x, e.pos.y + 0.014f32, e.pos.z],
-                shape: game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_WROUGHT_IRON),
-                quat: id_q,
-                scale: [0.10f32, 0.014f32, 0.10f32],
-                color_rgba: game_core.rgba_from_rgb(if inside { 0xffd166u32 } else { 0x7a6240u32 }),
-                material: [0.38f32, 0.82f32, em, 1.0f32],
             })
         }
     }

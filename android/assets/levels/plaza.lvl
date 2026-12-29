@@ -1,14 +1,15 @@
-# Villa Solis Courtyard — Showcase v4 Photorealistic Mediterranean Courtyard
+# Villa Solis Courtyard — Showcase v5 Classical Mediterranean Courtyard
 # Coordinates: Y-up, floor at y=0, courtyard bounds [-12, 12] in X and Z.
 # Oriented West-East: open East terrace looks West (-X) across the central
-# Mirror Fountain and Grand Triple-Bay West Roman Arcade toward sunset & moon.
+# Mirror Fountain, Grand Triple-Bay West Roman Arcade, and turned-stone seaside
+# balustrade toward distant coastal headlands, sunset & moon.
 # Format: entity=kind|name|x,y,z|sx,sy,sz|yaw|tag
 
 name=Villa Solis Courtyard
 hour=17.85
 grid=12,12,2.0
 
-# 12x12 centered perimeter grid (1=travertine parapet, 2=corner bastion, 0=open)
+# 12x12 centered perimeter grid (1=N/S parapet or West seaside balustrade, 2=corner bastion, 0=open)
 # East side (rx >= 9) is left open for unobstructed West-facing terrace framing.
 row=2,1,1,1,1,1,1,1,1,0,0,0
 row=1,0,0,0,0,0,0,0,0,0,0,0
@@ -69,11 +70,11 @@ entity=gold_pillar|South Gold Obelisk|-5.2,1.55,2.5|0.34,1.55,0.34|-0.3927|monum
 entity=chrome_orb|North Obelisk Finial|-5.2,3.36,-2.5|0.28,0.28,0.28|0|reflective
 entity=chrome_orb|South Obelisk Finial|-5.2,3.36,2.5|0.28,0.28,0.28|0|reflective
 
-# Four terracotta planters with sculpted Mediterranean cypress trees
-entity=cypress|West Cypress N|-9.2,0,-3.8|1.0,1.0,1.0|0.35|foliage
-entity=cypress|West Cypress S|-9.2,0,3.8|1.0,1.06,1.0|-0.55|foliage
-entity=cypress|Courtyard Cypress N|-6.4,0,-6.4|0.96,0.94,0.96|1.15|foliage
-entity=cypress|Courtyard Cypress S|-6.4,0,6.4|0.96,0.98,0.96|-1.20|foliage
+# Four terracotta planters with sculpted Mediterranean cypress trees along the outer North/South colonnade wings
+entity=cypress|North Wing Cypress W|-6.2,0,-8.4|1.0,1.0,1.0|0.35|foliage
+entity=cypress|South Wing Cypress W|-6.2,0,8.4|1.0,1.06,1.0|-0.55|foliage
+entity=cypress|North Wing Cypress E|1.5,0,-8.4|0.96,0.94,0.96|1.15|foliage
+entity=cypress|South Wing Cypress E|1.5,0,8.4|0.96,0.98,0.96|-1.20|foliage
 
 # Two carved cedar courtyard benches facing the fountain
 entity=bench|North Courtyard Bench|-1.6,0,-5.8|1.0,1.0,1.0|0|seating

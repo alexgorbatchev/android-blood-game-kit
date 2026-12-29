@@ -8,6 +8,8 @@ pub const MESH_FLUTED_COL: u32 = game_render.FIRST_CUSTOM_MESH + 4u32
 pub const MESH_ARCH_VAULT: u32 = game_render.FIRST_CUSTOM_MESH + 5u32
 pub const MESH_LANTERN_CAGE: u32 = game_render.FIRST_CUSTOM_MESH + 6u32
 pub const MESH_CYPRESS: u32 = game_render.FIRST_CUSTOM_MESH + 7u32
+pub const MESH_BALUSTER: u32 = game_render.FIRST_CUSTOM_MESH + 8u32
+pub const MESH_AMPHORA_URN: u32 = game_render.FIRST_CUSTOM_MESH + 9u32
 pub const TEX_CRATE: u32 = 1u32
 pub const TEX_SPRITES: u32 = 2u32
 
