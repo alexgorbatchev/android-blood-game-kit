@@ -375,7 +375,8 @@ fn bed_height(bed: game_platform.DecodedImage, x: f32, z: f32, half: f32) -> f32
 fn mini_look(place: WorldPlace) -> game_water.WaterLook {
     game_water.WaterLook {
         calm: if place is .Town { 0.55 } else { 0.62 },
-        wind: 0.5, wind_deg: 35.0, wind_waves: 0.22, fetch: 0.05, shelter: 0.6, swell: 0.0,
+        // Ripples run downwind, faster than the rivers flow: onto the quay of the harbour, down the rivers.
+        wind: 0.5, wind_deg: if place is .Town { 262.0 } else { 90.0 }, wind_waves: 0.22, fetch: 0.05, shelter: 0.6, swell: 0.0,
         shallow: 0x58b0a2u32, deep: 0x14536au32, absorb: 1.5,
         // Small waves break on the quay and the beaches of the harbour.
         surf_amplitude: if place is .Town { 0.12 } else { 0.0 }, surf_reach: 1.6, surf_period: 2.4, surf_run: 0.0,
