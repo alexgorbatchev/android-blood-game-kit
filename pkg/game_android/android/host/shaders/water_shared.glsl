@@ -971,8 +971,8 @@ vec3 w_mirror(vec3 wp, vec3 V, vec2 tilt, float blur) {
     return min(sum * 0.1, vec3(4.0));
 }
 
-// Shades the open water. `color` is premultiplied by its alpha.
-void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec3) out_n, OUT(vec2) rough_refl) {
+// Shades the open water. `rim` rises to 1 at the cut edge of a model. `color` is premultiplied by its alpha.
+void w_surface(vec3 wp, vec2 p, float rim, vec3 eye, float shadow, OUT(vec4) color, OUT(vec3) out_n, OUT(vec2) rough_refl) {
     vec2 dx = DFDX(p);
     vec2 dy = DFDY(p);
     float fp = max(length(dx), length(dy));
@@ -1089,6 +1089,8 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     }
     float cos_t = sqrt(1.0 - (1.0 - V.y * V.y) / 1.777);
     float hit = gap >= 0.0 ? min(max(gap, 0.0), depth) : depth;
+    // What stands close behind the water there is the inside of the model's own cut side.
+    hit = mix(hit, depth, smoothstep(0.0, 0.12, rim));
     float path = hit / max(cos_t, 0.05) + hit;
     float absorb = WP(0).w;
     float T = exp(-absorb * path);

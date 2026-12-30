@@ -4233,6 +4233,7 @@ struct WaterVsOut {
     float4 position [[position]];
     float3 world_pos;
     float2 rest_xz;
+    float rim;
     uint flags [[flat]];
 };
 
@@ -4331,6 +4332,7 @@ vertex WaterVsOut water_vs(
     // is missing.
     wp.y += fx.w_height(o.rest_xz, v.uv[0] * ins.scale[0]) * (1.0 - v.uv[1]);
     o.world_pos = wp;
+    o.rim = v.uv[1];
     o.flags = as_type<uint>(ubo.eye_and_flags.w) & 0xFFu;
     float4 clip = ubo.view_proj * float4(wp, 1.0f);
     clip.y = -clip.y;
@@ -4362,7 +4364,7 @@ fragment MainFsOut water_fs(
     float4 color;
     float3 N;
     float2 rr;
-    fx.w_surface(in.world_pos, in.rest_xz, ubo.eye_and_flags.xyz, shadow, color, N, rr);
+    fx.w_surface(in.world_pos, in.rest_xz, in.rim, ubo.eye_and_flags.xyz, shadow, color, N, rr);
     MainFsOut o;
     o.hdr = color;
     o.nr = float4(oct_encode(N), rr.x, rr.y);
