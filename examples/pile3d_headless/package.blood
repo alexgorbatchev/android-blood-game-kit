@@ -1,6 +1,6 @@
 Package {
     name: "pile3d_headless"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "pile3d_headless.main"
     deps: [
         Dep { name: "pile3d" },
