@@ -256,7 +256,9 @@ fn FoamMap.solve(mut f: FoamMap, look: WaterLook, from: u64, to: u64) {
             if sea {
                 // Water all the way: only the last bore's speed counts, and there is no sand to cover.
                 if back == 2u64 && p.offshore < 1.0f32 { speed = bore_speed(age, energy, run, peak) * rate }
-                let lands = run_foam(age, peak)
+                // Only the last hand's breadth before the sand gets foam from the front of a bore.
+                // Further out, foam comes from crests that break.
+                let lands = if p.shore < 0.3f32 { run_foam(age, peak) * ramp(-0.3f32, 0.0f32, -p.shore) } else { 0.0f32 }
                 if lands > born {
                     let news = lands * (1.0f32 - ramp(0.06f32, 0.34f32, front))
                     if news > born { born = news }

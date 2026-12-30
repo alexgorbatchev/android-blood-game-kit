@@ -390,6 +390,31 @@ test "drifting foam is born in the surf and stays by the shore" {
     assert mass > 5.0f32
 }
 
+test "waves leave no foam over water too deep for them to break" {
+    for look in [WaterLook.lake(), WaterLook.sea()] {
+        let m = island_map()
+        let f = FoamMap.new(96u64, 0.0f32, 0.0f32, 24.0f32)
+        let top = surf_forcing(look).height
+        let cycles = 0.0f32
+        let deep = 0u32
+        for _ in 0u32..240u32 {
+            cycles += 0.01f32
+            f.step(m, look, 0.016666668f32, cycles)
+        }
+        for j in 0u64..f.n {
+            for i in 0u64..f.n {
+                let p = m.sample(f.x0 + (i.to_f32() + 0.5f32) * f.cell, f.z0 + (j.to_f32() + 0.5f32) * f.cell, look.open_depth)
+                // Twice the depth at which even the tallest wave of a set starts to break.
+                if p.shore < 1.0f32 || -p.bed < 2.0f32 * 1.3f32 * top * 0.7f32 / (0.4f32 * 0.42f32) { continue }
+                deep += 1u32
+                let o = (j * f.n + i) * 4u64
+                assert f.texels[o] + f.texels[o + 1u64] < 0.02f32
+            }
+        }
+        assert deep > 50u32
+    }
+}
+
 test "the foam map sees the same waves as the shader's surf" {
     let look = WaterLook.sea()
     let top = surf_forcing(look).height
