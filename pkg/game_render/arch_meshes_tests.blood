@@ -91,6 +91,8 @@ test "shape_with_mat packs material IDs in bits 12..15 without clobbering slot, 
     assert MAT_FROSTED_GLASS == 7u32
     assert MAT_WOOD == 8u32
     assert MAT_TERRACOTTA == 9u32
+    assert MAT_CASTLE_WALL == 12u32
+    assert MAT_COBBLES == 13u32
 
     let base = shape_with_tex(42u32 | FLAG_FLOOR_GRID | FLAG_CAST_SHADOW | FLAG_ALPHA_BLEND | FLAG_UNLIT, 27u32)
     let with_gold = shape_with_mat(base, MAT_BRUSHED_GOLD)
@@ -342,10 +344,10 @@ test "build_amphora_urn_mesh creates ribbed classical vessel with rolled lip spa
     assert (mid_r_max - mid_r_min) > 0.03f32
 }
 
-test "PBR texture slot range 16..31 fits cleanly within SCENE3D_MAX_TEXTURES" {
+test "PBR texture slot range 16..35 fits cleanly within SCENE3D_MAX_TEXTURES" {
     assert PBR_TEX_SLOT_BASE == 16u32
-    assert PBR_LAYER_COUNT == 8u32
+    assert PBR_LAYER_COUNT == 10u32
     let last_slot = PBR_TEX_SLOT_BASE + (PBR_LAYER_COUNT - 1u32) * 2u32 + 1u32
-    assert last_slot == 31u32
+    assert last_slot == 35u32
     assert last_slot < SCENE3D_MAX_TEXTURES
 }

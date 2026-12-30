@@ -51,6 +51,8 @@ const uint MAT_FOLIAGE       = 6u;
 const uint MAT_FROSTED_GLASS = 7u;
 const uint MAT_WOOD          = 8u;
 const uint MAT_TERRACOTTA    = 9u;
+const uint MAT_CASTLE_WALL   = 12u;
+const uint MAT_COBBLES       = 13u;
 
 // Specialization mode: 0 = full (all materials incl. MAT_WATER), 1 = simple lit (MAT_DEFAULT),
 // 2 = unlit, 3 = lit PBR excluding MAT_WATER, 4 = lit scanned-PBR only (strips procedural fallback).
@@ -823,9 +825,15 @@ void eval_pbr_material(
     micro_ao = 1.0;
     float dist_fade = 1.0 / (1.0 + cam_dist * 0.036);
 
-    if (mat_id == MAT_TRAVERTINE && (pbr_layer_mask & (1u << 0u)) != 0u) {
-        // MAT_TRAVERTINE -> Layer 0 (sandstone_blocks_05, scale 0.42 -> ~2.4m per tile)
-        PbrTriSample s = sample_pbr_triplanar(0u, 0.42, wp, N);
+    // Castle walls and cobbles are weathered and wetted as the two stones below, from scans of their own.
+    bool castle = mat_id == MAT_CASTLE_WALL && (pbr_layer_mask & (1u << 8u)) != 0u;
+    bool cobbles = mat_id == MAT_COBBLES && (pbr_layer_mask & (1u << 9u)) != 0u;
+    if (mat_id == MAT_CASTLE_WALL) mat_id = MAT_TRAVERTINE;
+    if (mat_id == MAT_COBBLES) mat_id = MAT_FLAGSTONE;
+
+    if (mat_id == MAT_TRAVERTINE && (castle || (pbr_layer_mask & (1u << 0u)) != 0u)) {
+        // MAT_TRAVERTINE -> Layer 0 (sandstone_blocks_05, scale 0.42 -> ~2.4m per tile) or Layer 8 (castle_wall_varriation, scale 0.50)
+        PbrTriSample s = sample_pbr_triplanar(castle ? 8u : 0u, castle ? 0.50 : 0.42, wp, N);
         float macro_w = fbm3_3d(wp * 0.28 + vec3(5.2, 1.7, 8.9));
         float macro_t = fbm3_3d(wp * 0.17 + vec3(-3.4, 2.1, 6.3));
         vec3 warm_cool = mix(vec3(0.95, 0.98, 1.04), vec3(1.06, 1.00, 0.93), macro_t);
@@ -876,9 +884,9 @@ void eval_pbr_material(
         return;
     }
 
-    if (mat_id == MAT_FLAGSTONE && (pbr_layer_mask & (1u << 1u)) != 0u) {
-        // MAT_FLAGSTONE -> Layer 1 (large_floor_tiles_02, scale 0.36 -> ~2.8m per 4x4 slab tile)
-        PbrTriSample s = sample_pbr_triplanar(1u, 0.36, wp, N);
+    if (mat_id == MAT_FLAGSTONE && (cobbles || (pbr_layer_mask & (1u << 1u)) != 0u)) {
+        // MAT_FLAGSTONE -> Layer 1 (large_floor_tiles_02, scale 0.36 -> ~2.8m per 4x4 slab tile) or Layer 9 (floor_pattern_01, scale 0.62)
+        PbrTriSample s = sample_pbr_triplanar(cobbles ? 9u : 1u, cobbles ? 0.62 : 0.36, wp, N);
         float macro_w = fbm3_2d(wp.xz * 0.19 + vec2(-3.1, 6.4));
         float macro_c = fbm3_2d(wp.xz * 0.13 + vec2(8.7, -4.2));
         vec3 warm_cool = mix(vec3(0.94, 0.98, 1.04), vec3(1.06, 1.00, 0.93), macro_c);
@@ -1305,7 +1313,7 @@ void main() {
             // =========================================================================
             // Opaque / Standard PBR Materials (mat_id 0, 1, 2, 4, 5, 6, 7, 8, 9)
             // =========================================================================
-            float spec_r = (mat_id == MAT_TRAVERTINE || mat_id == MAT_BRUSHED_GOLD || mat_id == MAT_WROUGHT_IRON)
+            float spec_r = (mat_id == MAT_TRAVERTINE || mat_id == MAT_CASTLE_WALL || mat_id == MAT_BRUSHED_GOLD || mat_id == MAT_WROUGHT_IRON)
                 ? max(roughness, 0.065)
                 : max(roughness, 0.045);
             float sun_sh_cached = 1.0;
@@ -1390,7 +1398,7 @@ void main() {
                 if (mat_id == MAT_BRUSHED_GOLD) {
                     float spec_ao = compute_spec_ao(NdotV, mix(0.38, 1.0, dir_sh) * micro_ao, roughness);
                     spec_ibl = min(spec_ibl * spec_ao, vec3(6.5));
-                } else if (mat_id == MAT_TRAVERTINE || mat_id == MAT_FLAGSTONE || mat_id == MAT_WROUGHT_IRON) {
+                } else if (mat_id == MAT_TRAVERTINE || mat_id == MAT_FLAGSTONE || mat_id == MAT_CASTLE_WALL || mat_id == MAT_COBBLES || mat_id == MAT_WROUGHT_IRON) {
                     float spec_ao = compute_spec_ao(NdotV, mix(0.32, 1.0, dir_sh) * micro_ao, roughness);
                     spec_ibl = min(spec_ibl * spec_ao, vec3(5.5));
                 } else {

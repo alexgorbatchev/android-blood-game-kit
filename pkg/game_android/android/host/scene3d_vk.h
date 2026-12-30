@@ -19,7 +19,7 @@ extern "C" {
 #define SCENE3D_SHAPE_CAPSULE    2u
 #define SCENE3D_FIRST_CUSTOM     3u
 #define SCENE3D_MAX_MESHES       64u
-#define SCENE3D_MAX_TEXTURES     32u
+#define SCENE3D_MAX_TEXTURES     36u
 
 #define SCENE3D_FLAG_FLOOR_GRID  0x100u
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
@@ -39,6 +39,8 @@ extern "C" {
 #define SCENE3D_MAT_TERRACOTTA   9u
 #define SCENE3D_MAT_WATER_SURFACE 10u
 #define SCENE3D_MAT_SHORE        11u
+#define SCENE3D_MAT_CASTLE_WALL  12u
+#define SCENE3D_MAT_COBBLES      13u
 #define SCENE3D_TEX_SHIFT        16u
 #define SCENE3D_TEX_MASK         0x1Fu
 

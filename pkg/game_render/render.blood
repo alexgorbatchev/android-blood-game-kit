@@ -6,9 +6,9 @@ pub const SHAPE_CAPSULE: u32 = 2u32
 pub const FIRST_CUSTOM_MESH: u32 = 3u32
 
 pub const SCENE3D_MAX_MESHES: u32 = 64u32
-pub const SCENE3D_MAX_TEXTURES: u32 = 32u32
+pub const SCENE3D_MAX_TEXTURES: u32 = 36u32
 pub const PBR_TEX_SLOT_BASE: u32 = 16u32
-pub const PBR_LAYER_COUNT: u32 = 8u32
+pub const PBR_LAYER_COUNT: u32 = 10u32
 pub const SCENE3D_MAX_INSTANCES: u32 = 2048u32
 pub const SCENE3D_MAX_POINT_LIGHTS: u32 = 4u32
 
@@ -35,6 +35,10 @@ pub const MAT_TERRACOTTA: u32 = 9u32
 pub const MAT_WATER_SURFACE: u32 = 10u32
 /// Ground that meets the water: wet sand, the running film and light on the bed.
 pub const MAT_SHORE: u32 = 11u32
+/// Rubble masonry of a castle wall. Looks like `MAT_TRAVERTINE` until its texture layer is uploaded.
+pub const MAT_CASTLE_WALL: u32 = 12u32
+/// Cobbled yard. Looks like `MAT_FLAGSTONE` until its texture layer is uploaded.
+pub const MAT_COBBLES: u32 = 13u32
 
 /// Number of values that `Scene3D.set_water` takes.
 pub const WATER_PARAM_COUNT: u64 = 208u64

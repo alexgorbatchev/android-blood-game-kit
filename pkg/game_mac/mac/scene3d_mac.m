@@ -27,7 +27,7 @@
 #define SCENE3D_SHAPE_CAPSULE    2u
 #define SCENE3D_FIRST_CUSTOM     3u
 #define SCENE3D_MAX_MESHES       64u
-#define SCENE3D_MAX_TEXTURES     32u
+#define SCENE3D_MAX_TEXTURES     36u
 #define SCENE3D_FLAG_FLOOR_GRID  0x100u
 #define SCENE3D_FLAG_CAST_SHADOW 0x200u
 #define SCENE3D_FLAG_ALPHA_BLEND 0x400u
@@ -55,10 +55,10 @@
 #define ENV_CUBE_MIPS            5u
 #define BLOOM_MIPS               5u
 #define PBR_TEX_DIM              512u
-#define PBR_TEX_LAYERS           8u
+#define PBR_TEX_LAYERS           10u
 #define PBR_TEX_MIPS             10u
 #define PBR_SLOT_BASE            16u
-#define PBR_SLOT_END             32u
+#define PBR_SLOT_END             36u
 
 typedef struct Scene3DVertex {
     float pos[3];
@@ -1985,9 +1985,15 @@ inline void eval_pbr_material(
     micro_ao = 1.0f;
     float dist_fade = 1.0f / (1.0f + cam_dist * 0.036f);
 
-    if (mat_id == 1u && (pbr_layer_mask & (1u << 0u)) != 0u) {
-        // MAT_TRAVERTINE -> Layer 0 (sandstone_blocks_05, scale 0.42 -> ~2.4m per tile)
-        PbrTriSample s = sample_pbr_triplanar(0u, 0.42f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
+    // Castle walls and cobbles are weathered and wetted as the two stones below, from scans of their own.
+    bool castle = mat_id == 12u && (pbr_layer_mask & (1u << 8u)) != 0u;
+    bool cobbles = mat_id == 13u && (pbr_layer_mask & (1u << 9u)) != 0u;
+    if (mat_id == 12u) mat_id = 1u;
+    if (mat_id == 13u) mat_id = 2u;
+
+    if (mat_id == 1u && (castle || (pbr_layer_mask & (1u << 0u)) != 0u)) {
+        // MAT_TRAVERTINE -> Layer 0 (sandstone_blocks_05, scale 0.42 -> ~2.4m per tile) or Layer 8 (castle_wall_varriation, scale 0.50)
+        PbrTriSample s = sample_pbr_triplanar(castle ? 8u : 0u, castle ? 0.50f : 0.42f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float macro_w = fbm3_3d(wp * 0.28f + float3(5.2f, 1.7f, 8.9f));
         float macro_t = fbm3_3d(wp * 0.17f + float3(-3.4f, 2.1f, 6.3f));
         float3 warm_cool = mix(float3(0.95f, 0.98f, 1.04f), float3(1.06f, 1.00f, 0.93f), macro_t);
@@ -2038,9 +2044,9 @@ inline void eval_pbr_material(
         return;
     }
 
-    if (mat_id == 2u && (pbr_layer_mask & (1u << 1u)) != 0u) {
-        // MAT_FLAGSTONE -> Layer 1 (large_floor_tiles_02, scale 0.36 -> ~2.8m per 4x4 slab tile)
-        PbrTriSample s = sample_pbr_triplanar(1u, 0.36f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
+    if (mat_id == 2u && (cobbles || (pbr_layer_mask & (1u << 1u)) != 0u)) {
+        // MAT_FLAGSTONE -> Layer 1 (large_floor_tiles_02, scale 0.36 -> ~2.8m per 4x4 slab tile) or Layer 9 (floor_pattern_01, scale 0.62)
+        PbrTriSample s = sample_pbr_triplanar(cobbles ? 9u : 1u, cobbles ? 0.62f : 0.36f, wp, N, pbr_albedo_arr, pbr_ormh_arr, pbr_samp, simple);
         float macro_w = fbm3_2d(wp.xz * 0.19f + float2(-3.1f, 6.4f));
         float macro_c = fbm3_2d(wp.xz * 0.13f + float2(8.7f, -4.2f));
         float3 warm_cool = mix(float3(0.94f, 0.98f, 1.04f), float3(1.06f, 1.00f, 0.93f), macro_c);
@@ -3092,7 +3098,7 @@ fragment MainFsOut main_fs(
             lit = mix(refracted_rad, water_refl, F_water) + min(water_spec, float3(4.5f));
         } else {
             // Specular anti-aliasing floor on non-mirror collars/metals & stone (prevents blinding bloom laser dots)
-            float spec_r = (mat_id == 1u || mat_id == 4u || mat_id == 5u)
+            float spec_r = (mat_id == 1u || mat_id == 12u || mat_id == 4u || mat_id == 5u)
                 ? max(roughness, 0.065f)
                 : max(roughness, 0.045f);
             float sun_sh_cached = 1.0f;
@@ -3179,7 +3185,7 @@ fragment MainFsOut main_fs(
                 if (mat_id == 4u) {
                     float spec_ao = compute_spec_ao(NdotV, mix(0.38f, 1.0f, dir_sh) * micro_ao, roughness);
                     spec_ibl = min(spec_ibl * spec_ao, float3(6.5f));
-                } else if (mat_id == 1u || mat_id == 2u || mat_id == 5u) {
+                } else if (mat_id == 1u || mat_id == 2u || mat_id == 12u || mat_id == 13u || mat_id == 5u) {
                     float spec_ao = compute_spec_ao(NdotV, mix(0.32f, 1.0f, dir_sh) * micro_ao, roughness);
                     spec_ibl = min(spec_ibl * spec_ao, float3(5.5f));
                 } else {

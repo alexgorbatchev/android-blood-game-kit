@@ -10,3 +10,5 @@ All PBR material layers below are CC0 1.0 Public Domain photogrammetry scans sou
 - Layer 5 (`wood`): [weathered_brown_planks](https://polyhaven.com/a/weathered_brown_planks) — CC0 1.0
 - Layer 6 (`terracotta`): [painted_plaster_wall](https://polyhaven.com/a/painted_plaster_wall) — CC0 1.0
 - Layer 7 (`pool_mosaic`): [stone_tiles_02](https://polyhaven.com/a/stone_tiles_02) — CC0 1.0
+- Layer 8 (`castle_wall`): [castle_wall_varriation](https://polyhaven.com/a/castle_wall_varriation) — CC0 1.0, brightened by a quarter
+- Layer 9 (`cobbles`): [floor_pattern_01](https://polyhaven.com/a/floor_pattern_01) — CC0 1.0

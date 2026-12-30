@@ -55,7 +55,7 @@ priv fn build_minimal_triangle_glb() -> Vec<u8> {
 
 test "renderer v2 caps flags and backwards-compatible instance defaults" {
     assert SCENE3D_MAX_MESHES == 64u32
-    assert SCENE3D_MAX_TEXTURES == 32u32
+    assert SCENE3D_MAX_TEXTURES == 36u32
     assert SCENE3D_MAX_INSTANCES == 2048u32
     assert SCENE3D_TEX_MASK == 0x1Fu32
     assert FLAG_ALPHA_BLEND == 0x400u32

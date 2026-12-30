@@ -892,7 +892,7 @@ priv fn ensure_gpu_assets(mut m: Model) needs { game_render.Scene3D, game_platfo
         )
     }
 
-    // Upload all 8 bundled CC0 Poly Haven photogrammetry PBR texture layers into reserved slots 16..31:
+    // Upload every bundled CC0 Poly Haven photogrammetry PBR texture layers into the reserved slots from 16 on:
     // even slot = albedo JPG, odd slot = packed ORMH (R=height, G=roughness, B=AO) PNG.
     for layer in 0u32..game_render.PBR_LAYER_COUNT {
         let albedo_slot = game_render.PBR_TEX_SLOT_BASE + layer * 2u32

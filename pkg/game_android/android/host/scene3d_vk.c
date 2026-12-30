@@ -48,10 +48,13 @@
 // Six faces, then the blurred mips one by one.
 #define ENV_CUBE_PARTS        (6u + ENV_CUBE_MIPS - 1u)
 #define BLOOM_MIPS            5u
-#define PBR_TEX_LAYERS        8u
+#define PBR_TEX_LAYERS        10u
 #define PBR_SLOT_BASE         16u
-#define PBR_SLOT_END          32u
-#define PBR_STAGE_COUNT       18u
+#define PBR_SLOT_END          36u
+// One staging buffer for each slot, then two for the plain texels every layer starts with.
+#define PBR_STAGE_ALBEDO_INIT (PBR_SLOT_END - PBR_SLOT_BASE)
+#define PBR_STAGE_ORMH_INIT   (PBR_STAGE_ALBEDO_INIT + 1u)
+#define PBR_STAGE_COUNT       (PBR_STAGE_ALBEDO_INIT + 2u)
 #define HDR_COLOR_FORMAT      VK_FORMAT_R16G16B16A16_SFLOAT
 
 typedef struct FrameUbo {
@@ -2357,9 +2360,9 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
 
         void *alb_def = NULL, *ormh_def = NULL;
         bool def_ok = s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          &s->pbr_stage_buf[fi][16u], &s->pbr_stage_mem[fi][16u], &alb_def)
+                          &s->pbr_stage_buf[fi][PBR_STAGE_ALBEDO_INIT], &s->pbr_stage_mem[fi][PBR_STAGE_ALBEDO_INIT], &alb_def)
                    && s3d_create_buffer(s, chain_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          &s->pbr_stage_buf[fi][17u], &s->pbr_stage_mem[fi][17u], &ormh_def);
+                          &s->pbr_stage_buf[fi][PBR_STAGE_ORMH_INIT], &s->pbr_stage_mem[fi][PBR_STAGE_ORMH_INIT], &ormh_def);
         if (def_ok) {
             memset(alb_def, 255, (size_t)chain_bytes);
             uint8_t *op = (uint8_t *)ormh_def;
@@ -2370,17 +2373,17 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
                 op[i * 4u + 2u] = 255u;
                 op[i * 4u + 3u] = 128u;
             }
-            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][16u]);
-            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][17u]);
+            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][PBR_STAGE_ALBEDO_INIT]);
+            s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][PBR_STAGE_ORMH_INIT]);
 
             for (uint32_t layer = 0u; layer < PBR_TEX_LAYERS; layer++) {
                 uint32_t t_alb = PBR_SLOT_BASE + layer * 2u;
                 uint32_t t_orm = t_alb + 1u;
                 if (g_cpu_tex[t_alb].chain == NULL) {
-                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][16u], s->pbr_albedo_image, layer);
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][PBR_STAGE_ALBEDO_INIT], s->pbr_albedo_image, layer);
                 }
                 if (g_cpu_tex[t_orm].chain == NULL) {
-                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][17u], s->pbr_ormh_image, layer);
+                    s3d_record_pbr_layer_copy(s, cmd, s->pbr_stage_buf[fi][PBR_STAGE_ORMH_INIT], s->pbr_ormh_image, layer);
                 }
             }
         }

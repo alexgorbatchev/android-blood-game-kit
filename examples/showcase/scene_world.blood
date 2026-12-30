@@ -625,6 +625,7 @@ priv fn world_push_arcade_crown(
     shadow_flag: u32,
 ) {
     let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+    let castle_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_CASTLE_WALL)
     let terracotta_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TERRACOTTA)
     let travertine_bal = game_render.shape_with_mat(MESH_BALUSTER | shadow_flag, game_render.MAT_TRAVERTINE)
     let travertine_sph = game_render.shape_with_mat(game_render.SHAPE_SPHERE | shadow_flag, game_render.MAT_TRAVERTINE)
@@ -683,7 +684,7 @@ priv fn world_push_arcade_crown(
     // 4. Stepped central attic parapet crest over the grand central arch (breaks flat roofline)
     insts.push(game_render.Scene3DInstance {
         pos: [ax, cy + 0.25f32, cz],
-        shape: travertine_box,
+        shape: castle_box,
         quat: id_q,
         scale: [0.54f32, 0.11f32, 2.48f32],
         color_rgba: warm_stone,
@@ -727,7 +728,7 @@ priv fn world_push_arcade_crown(
         // Low side parapet stone wall over the flanking arches
         insts.push(game_render.Scene3DInstance {
             pos: [ax, cy + 0.21f32, cz + sgn * 5.07f32],
-            shape: travertine_box,
+            shape: castle_box,
             quat: id_q,
             scale: [0.46f32, 0.07f32, 1.92f32],
             color_rgba: warm_stone,
@@ -958,17 +959,17 @@ pub fn WorldDemo.build_scene(
     let shadow_flag: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
     let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
 
-    // 1. Warm sun-baked Mediterranean limestone courtyard floor
+    // 1. Cobbled courtyard floor
     insts.push(game_render.Scene3DInstance {
         pos: [0.0f32, -0.3f32, 0.0f32],
-        shape: game_render.shape_with_mat(game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID, game_render.MAT_FLAGSTONE),
+        shape: game_render.shape_with_mat(game_render.SHAPE_BOX | game_render.FLAG_FLOOR_GRID, game_render.MAT_COBBLES),
         quat: id_q,
         scale: [16.0f32, 0.3f32, 16.0f32],
-        color_rgba: game_core.rgba_from_rgb(0xc2b8a6u32),
+        color_rgba: game_core.rgba_from_rgb(0xb2aea8u32),
         material: [0.68f32, 0.03f32, 0.0f32, 1.0f32],
     })
 
-    // 2. Perimeter masonry: North/South travertine garden parapet + NW/SW corner bastions;
+    // 2. Perimeter masonry: North/South rubble-stone garden parapet + NW/SW corner bastions;
     //    the West seaside edge (rx == 0, ry in 1..tile_h-2) uses a classical turned-stone
     //    balustrade so the Mediterranean sea peeks organically through the 3 Roman arches.
     if w.level.tile_w > 0u32 && w.level.tile_h > 0u32 {
@@ -976,7 +977,8 @@ pub fn WorldDemo.build_scene(
         let ox = -0.5f32 * w.level.tile_w.to_f32() * ts
         let oz = -0.5f32 * w.level.tile_h.to_f32() * ts
         let east_col = w.level.tile_w - 1u32
-        let parapet_shape = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
+        let parapet_shape = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_CASTLE_WALL)
+        let cap_shape = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
         let has_west_edge = false
         for ry in 0u32..w.level.tile_h {
             let row_base = ry.to_u64() * w.level.tile_w.to_u64()
@@ -1008,7 +1010,7 @@ pub fn WorldDemo.build_scene(
                     // Projecting beveled cap stone crowning the NW and SW corner bastions
                     insts.push(game_render.Scene3DInstance {
                         pos: [px, h + 0.05f32, pz],
-                        shape: parapet_shape,
+                        shape: cap_shape,
                         quat: id_q,
                         scale: [half_xz * 1.12f32, 0.055f32, half_xz * 1.12f32],
                         color_rgba: game_core.rgba_from_rgb(0xe2d8c7u32),
@@ -1028,7 +1030,8 @@ pub fn WorldDemo.build_scene(
     // 4. Data-driven Villa Solis architectural entities, planters, benches & twilight lanterns
     let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
     let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
-    let travertine_arch = game_render.shape_with_mat(MESH_ARCH_VAULT | shadow_flag, game_render.MAT_TRAVERTINE)
+    let castle_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_CASTLE_WALL)
+    let castle_arch = game_render.shape_with_mat(MESH_ARCH_VAULT | shadow_flag, game_render.MAT_CASTLE_WALL)
 
     for i in 0u64..w.level.entities.len() {
         let e = w.level.entities[i]
@@ -1040,7 +1043,7 @@ pub fn WorldDemo.build_scene(
         } else if e.kind == "arch" {
             insts.push(game_render.Scene3DInstance {
                 pos: [e.pos.x, e.pos.y, e.pos.z],
-                shape: travertine_arch,
+                shape: castle_arch,
                 quat: q_arr,
                 scale: [e.scale.x, e.scale.y, e.scale.z],
                 color_rgba: game_core.rgba_from_rgb(0xded4c3u32),
@@ -1133,9 +1136,10 @@ pub fn WorldDemo.build_scene(
             if e.name == "West Arcade Cornice" {
                 world_push_arcade_crown(mut insts, e.pos.x, e.pos.y, e.pos.z, shadow_flag)
             } else {
+                // The wall over the arches is rubble; what frames or carries it is dressed stone.
                 insts.push(game_render.Scene3DInstance {
                     pos: [e.pos.x, e.pos.y, e.pos.z],
-                    shape: travertine_box,
+                    shape: if e.name == "West Arcade Entablature" { castle_box } else { travertine_box },
                     quat: q_arr,
                     scale: [e.scale.x, e.scale.y, e.scale.z],
                     color_rgba: game_core.rgba_from_rgb(0xdcd2c1u32),
