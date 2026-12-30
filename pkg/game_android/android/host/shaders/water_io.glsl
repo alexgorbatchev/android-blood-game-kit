@@ -47,6 +47,10 @@ layout(set = 2, binding = 3) uniform sampler2D u_field;
 #define MIRROR_TEX(uv) vec3(0.0)
 #define PROJECT(p) vec2(0.0)
 #define PROJECT_FLAT(p) vec2(0.0)
+#define SHADOW_DEPTH(uv) 1.0
+#define SHADOW_TURN 0.0
+#define SHADOWS_ON false
+#define SIMPLE_SHADING true
 
 #else
 
@@ -67,6 +71,10 @@ layout(set = 2, binding = 7) uniform sampler2D u_mirror;
 #define MIRROR_TEX(uv) textureLod(u_mirror, uv, 0.0).rgb
 #define PROJECT(p) project_uv(p, floatBitsToUint(ubo.eye_and_flags.w) & 3u)
 #define PROJECT_FLAT(p) project_uv(p, 0u)
+#define SHADOW_DEPTH(uv) textureLod(u_shadow_map, uv, 0.0).r
+#define SHADOW_TURN (ign_noise(gl_FragCoord.xy) * 6.2831853)
+#define SHADOWS_ON ((v_flags & 8u) != 0u)
+#define SIMPLE_SHADING simple_shading()
 
 const float PI = 3.14159265359;
 const float GOLDEN_ANGLE = 2.39996322973;

@@ -612,9 +612,102 @@ vec3 w_light_entry(vec3 wp) {
     return vec3(wp.xz + slant * (under / sqrt(max(1.0 - dot(slant, slant), 0.1))), w_level()).xzy;
 }
 
-// Water scatters light into the shadows on its bed, so they grow fainter with depth.
-float w_bed_shadow(vec3 wp, float shadow) {
-    return mix(shadow, 1.0, 0.6 * smoothstep(0.3, 2.5, w_level() - wp.y));
+// Where the shadow map holds a point: xy its place on the map, z its depth. The light is parallel,
+// so what lies between two points lies between their places too.
+vec3 w_shade_place(vec3 at) {
+    vec4 clip = FRAME(light_vp) * vec4(at, 1.0);
+    return vec3(clip.xy * 0.5 + 0.5, clip.z);
+}
+
+// Size of a metre across the light on the shadow map.
+float w_shade_scale() {
+    return 0.5 * length(vec3(FRAME(light_vp)[0].x, FRAME(light_vp)[1].x, FRAME(light_vp)[2].x));
+}
+
+// 1 on the shadow map, fading to 0 at its edge, beyond which nothing casts a shadow.
+float w_shade_known(vec3 place) {
+    vec2 rim = min(place.xy, 1.0 - place.xy);
+    return SHADOWS_ON && place.z >= 0.0 && place.z <= 1.0 ? smoothstep(0.0, 0.03, min(rim.x, rim.y)) : 0.0;
+}
+
+// 0 where something hides the sun from a place on the shadow map, 1 where nothing does.
+float w_sunlit(vec3 place, vec2 offset, float bias) {
+    return place.z - bias <= SHADOW_DEPTH(place.xy + offset) ? 1.0 : 0.0;
+}
+
+// The i-th of n points spread evenly over a disc, turned from pixel to pixel.
+vec2 w_disc(int i, float n, float turn) {
+    float angle = float(i) * 2.39996323 + turn;
+    return vec2(cos(angle), sin(angle)) * sqrt((float(i) + 0.5) / n);
+}
+
+// How much sun reaches the surface.
+float w_surface_shadow(vec3 wp) {
+    vec3 place = w_shade_place(wp + vec3(0.0, 0.014, 0.0));
+    float known = w_shade_known(place);
+    if (known <= 0.0) return 1.0;
+    float radius = 0.03 * w_shade_scale();
+    float turn = SHADOW_TURN;
+    float lit = 0.0;
+    for (int i = 0; i < 4; i++) {
+        lit += w_sunlit(place, w_disc(i, 4.0, turn) * radius, 0.0006);
+    }
+    return mix(1.0, lit / 4.0, known);
+}
+
+// How much sun reaches the bed. Waves spread the light on its way down, so a shadow grows softer and
+// fainter with depth, less so in clear water.
+float w_bed_shadow(vec3 wp, float ndl) {
+    vec3 entry = w_light_entry(wp);
+    vec3 top = w_shade_place(entry);
+    float under = max(w_level() - wp.y, 0.0);
+    float strength = (1.0 - 0.22 * smoothstep(0.0, 0.3, under))
+                   * (1.0 - mix(0.85, 0.4, w_sat(WP(42).x)) * smoothstep(0.3, 2.4, under)) * w_shade_known(top);
+    if (strength <= 0.0) return 1.0;
+    float bias = 0.00055 + 0.0011 * (1.0 - ndl);
+    float scale = w_shade_scale();
+    float turn = SHADOW_TURN;
+    float n = SIMPLE_SHADING ? 4.0 : 11.0;
+    float radius = (0.015 + 0.16 * min(under, 2.0)) * scale;
+    float lit = 0.0;
+    for (int i = 0; i < int(n); i++) {
+        lit += w_sunlit(top, w_disc(i, n, turn) * radius, bias);
+    }
+    // What stands on the bed also hides the sun with the part of it that is under water. Look for it
+    // from close to the bed, but not so far down that a low sun would draw a second shadow.
+    vec3 unused;
+    vec3 L = w_key_dir(unused);
+    float across = length(L.xz);
+    float spread = across / max(L.y, 0.05) - across / sqrt(1.777 - across * across);
+    float share = min(under, 0.5 / max(spread, 0.05)) / max(under, 1e-4);
+    vec3 low = w_shade_place(mix(entry, wp, share));
+    float near_n = SIMPLE_SHADING ? 2.0 : 5.0;
+    radius = (0.015 + 0.06 * min(under, 2.0)) * scale;
+    float foot = 0.0;
+    for (int i = 0; i < int(near_n); i++) {
+        foot += w_sunlit(mix(low, top, 0.45 * (float(i) + 0.5) / near_n), w_disc(i, near_n, turn) * radius, bias);
+    }
+    return mix(1.0, min(lit / n, foot / near_n), strength);
+}
+
+// How much sun reaches the water that one looks through, down to `deep` metres. This joins the
+// shadow on the bed to the thing that floats above it.
+float w_column_shadow(vec3 wp, vec3 V, float deep) {
+    vec3 down = refract(-V, vec3(0.0, 1.0, 0.0), 0.75);
+    vec3 still = vec3(wp.x, w_level(), wp.z);
+    vec3 top = w_shade_place(still);
+    vec3 low = w_shade_place(w_light_entry(still + down * (deep / max(0.2, -down.y))));
+    float known = w_shade_known(top);
+    if (known <= 0.0) return 1.0;
+    float scale = w_shade_scale();
+    float turn = SHADOW_TURN;
+    float n = SIMPLE_SHADING ? 3.0 : 5.0;
+    float lit = 0.0;
+    for (int i = 0; i < int(n); i++) {
+        float part = (float(i) + 0.5) / n;
+        lit += w_sunlit(mix(top, low, part), w_disc(i, n, turn) * ((0.03 + 0.16 * deep * part) * scale), 0.0006);
+    }
+    return mix(1.0, lit / n, known);
 }
 
 vec3 w_sky_fill() {
@@ -866,14 +959,15 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     float T = exp(-absorb * path);
     float deep_k = 1.0 - exp(-absorb * depth * 1.4);
     float open = mix(0.55, 1.0, shadow);
-    vec3 light = w_body_light(key, L.y, open);
+    float within = mix(0.55, 1.0, w_column_shadow(wp, V, min(hit, 1.6)));
+    vec3 light = w_body_light(key, L.y, within);
     vec3 shallow = WP(1).rgb;
     vec3 body = mix(shallow, WP(0).rgb, deep_k) * light;
     // Sun through the wave faces that lean towards the viewer.
     vec2 vh = normalize(V.xz + vec2(1e-5));
     float to_sun = max(dot(vh, -normalize(L.xz + vec2(1e-5))), 0.0);
     float face = clamp(dot(N.xz, vh) * 5.0 + 0.15, 0.0, 1.0);
-    body += key * shallow * (WP(5).w * (0.02 + 0.10 * to_sun * to_sun) * face * open);
+    body += key * shallow * (WP(5).w * (0.02 + 0.10 * to_sun * to_sun) * face * within);
 
     // Grazing flanks catch more skylight, opposite flanks face the bed.
     float facing = dot(field.zw + laps.yz, L.xz * 2.0 - V.xz * 3.2);

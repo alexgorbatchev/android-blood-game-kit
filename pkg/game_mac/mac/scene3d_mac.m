@@ -3889,7 +3889,6 @@ struct WaterVsOut {
     float4 position [[position]];
     float3 world_pos;
     float2 rest_xz;
-    float4 light_clip;
     uint flags [[flat]];
 };
 
@@ -3912,6 +3911,10 @@ struct WaterVsOut {
 #define MIRROR_TEX(uv) t_mirror.sample(s_clamp, uv, level(0.0f)).rgb
 #define PROJECT(p) project_uv(p)
 #define PROJECT_FLAT(p) project_uv(p)
+#define SHADOW_DEPTH(uv) t_shadow.sample(s_shadow, uv)
+#define SHADOW_TURN (ign_noise(pixel) * 6.2831853f)
+#define SHADOWS_ON ((flags & 8u) != 0u)
+#define SIMPLE_SHADING ((flags & 2u) != 0u)
 #define SKY_REFLECTION(R, rough) sky_reflection(R, rough)
 #define SCENERY_REFLECTION(dir, lod) t_env.sample(s_env, dir, level(lod)).rgb
 
@@ -3929,6 +3932,10 @@ struct WaterFx {
     sampler s_repeat;
     sampler s_clamp;
     sampler s_env;
+    depth2d<float> t_shadow;
+    sampler s_shadow;
+    float2 pixel;
+    uint flags;
 
     float3 sky_reflection(float3 R, float rough) {
         float3 sun_L = safe_normalize(ubo->atmo_sun_dir_int.xyz, float3(0.46f, 0.82f, 0.34f));
@@ -3973,7 +3980,6 @@ vertex WaterVsOut water_vs(
     // The mesh stores the distance between its vertices in uv.x.
     wp.y += fx.w_height(o.rest_xz, v.uv[0] * ins.scale[0]);
     o.world_pos = wp;
-    o.light_clip = ubo.light_vp * float4(wp + float3(0.0f, 0.014f, 0.0f), 1.0f);
     o.flags = as_type<uint>(ubo.eye_and_flags.w) & 0xFFu;
     float4 clip = ubo.view_proj * float4(wp, 1.0f);
     clip.y = -clip.y;
@@ -3999,8 +4005,9 @@ fragment MainFsOut water_fs(
     sampler s_repeat [[sampler(3)]],
     sampler s_clamp [[sampler(5)]]
 ) {
-    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env };
-    float shadow = sample_shadow_pcss(in.light_clip, 1.0f, in.flags, in.position.xy, shadow_map, shadow_samp);
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env,
+                   shadow_map, shadow_samp, in.position.xy, in.flags };
+    float shadow = fx.w_surface_shadow(in.world_pos);
     float4 color;
     float3 N;
     float2 rr;
@@ -4048,11 +4055,12 @@ fragment MainFsOut shore_fs(
     sampler s_repeat [[sampler(3)]],
     sampler s_clamp [[sampler(5)]]
 ) {
-    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env };
+    WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env,
+                   shadow_map, shadow_samp, in.position.xy, in.flags };
     float3 N = normalize(in.world_normal);
-    float4 light_clip = in.world_pos.y < fx.w_level()
-        ? ubo.light_vp * float4(fx.w_light_entry(in.world_pos), 1.0f) : in.light_clip;
-    float shadow = fx.w_bed_shadow(in.world_pos, sample_shadow_pcss(light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp));
+    float shadow = in.world_pos.y < fx.w_level()
+        ? fx.w_bed_shadow(in.world_pos, max(N.y, 0.0f))
+        : sample_shadow_pcss(in.light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
     float3 albedo = in.base_color.rgb * albedo_tex.sample(linear_samp, in.uv).rgb;
     float2 rr;
     float3 lit = fx.w_shore(in.world_pos, N, albedo, ubo.eye_and_flags.xyz, shadow, rr);
