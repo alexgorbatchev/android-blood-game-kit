@@ -1,6 +1,6 @@
 Package {
     name: "showcase_mac"
-    version: "0.6.0"
+    version: "0.6.1"
     entry: "showcase_mac.main"
     deps: [
         Dep { name: "showcase" },
