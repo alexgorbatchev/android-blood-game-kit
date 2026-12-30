@@ -36,6 +36,9 @@ vec2 w_origin() { return WP(13).xy; }
 // Height of the still water in the scene. Beds are measured from it.
 float w_level() { return WP(33).y; }
 
+// Waves of full size per wave of the scene: 1, or more for a model of water.
+float w_shrink() { return WP(51).x; }
+
 // x: height of the bed above still water (m), y: distance to the waterline (m, positive at sea),
 // zw: current (m/s).
 vec4 w_map(vec2 p) {
@@ -103,12 +106,14 @@ vec2 w_wave_slope(vec2 p, int first, int count, float amp, float spacing) {
     return slope;
 }
 
-float w_wind_shelter(float depth) {
+float w_wind_shelter(float under) {
+    float depth = under * w_shrink();
     return smoothstep(0.05, 0.5, depth) * mix(1.0, smoothstep(0.2, 3.0, depth), 0.5 * WP(5).x);
 }
 
 // x: arrival clock at the waterline (cycles), y: phase of the wave groups, z: patch noise.
-vec3 w_surf_clock(vec2 p) {
+vec3 w_surf_clock(vec2 at) {
+    vec2 p = at * w_shrink();
     float patch_n = sin(dot(p, vec2(0.213, -0.161)) + 0.7 * sin(dot(p, vec2(0.155, 0.31))));
     float along = 0.4 * (dot(p, vec2(0.037, 0.053)) + 0.12 * patch_n);
     float set_phase = dot(p, vec2(0.29, 0.19)) + patch_n;
@@ -130,7 +135,7 @@ vec4 w_surf(vec2 p, float sd, float depth) {
     if (height <= 0.0 || shoal <= 0.0 || depth <= 0.0) return vec4(0.0);
     vec3 c = w_surf_clock(p);
     float crowd = WP(8).w;
-    float root = sqrt(max(0.0, sd) + SURF_S0);
+    float root = sqrt(max(0.0, sd) * w_shrink() + SURF_S0);
     float psi = c.x + crowd * (root - sqrt(SURF_S0));
     float n = floor(psi);
     float g = psi - n;
@@ -156,7 +161,7 @@ vec4 w_surf(vec2 p, float sd, float depth) {
     float amp = height * shoal * scale;
     float tail = max(0.0, 1.0 - g / 0.6);
     float foam = breaking * min(1.0, 0.75 * (smoothstep(1.0 - front * 0.7, 1.0, g) * b + tail * tail * a));
-    return vec4(amp * (profile - 0.5 * local), amp * rise * crowd / (2.0 * root), foam, shoal * local);
+    return vec4(amp * (profile - 0.5 * local), amp * rise * crowd * w_shrink() / (2.0 * root), foam, shoal * local);
 }
 
 // Run-up of a bore that reached the waterline `age` cycles ago.
@@ -1026,7 +1031,8 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         slope += rings.xy * (rain * 0.19);
         drops = rings.z * rain;
     }
-    slope += wind_slope + seaward * surf.y + field.zw + laps.yz;
+    // The front of a small breaker can stand so steep that all of it would mirror the sky.
+    slope += wind_slope + seaward * clamp(surf.y, -0.5, 0.5) + field.zw + laps.yz;
     vec3 swell_n = normalize(vec3(-swell_slope.x, 1.0, -swell_slope.y));
     vec3 N = normalize(vec3(-slope.x - swell_slope.x, 1.0, -slope.y - swell_slope.y));
     if (WP(42).y > 0.0 && fp < 0.06 && ripple_amt > 0.0) {
@@ -1110,7 +1116,11 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         // Ripples in the body itself, for eyes too high above the water to catch its reflections.
         float lean = dot(ripple + wind_slope * 4.0, sun_h * 0.75 - vh * 0.65);
         body *= 1.0 + WP(33).w * 0.75 * lean / (1.0 + abs(lean));
-        crests = light * mix(shallow, vec3(1.0), 0.6) * (WP(33).w * 0.4 * smoothstep(0.55, 1.5, lean));
+        // Rollers show whichever way they run: light comes through a crest and little out of a trough.
+        float roll = surf.x / max(WP(8).x, 1e-4);
+        body *= 1.0 + WP(33).w * 0.7 * roll;
+        crests = light * mix(shallow, vec3(1.0), 0.6)
+               * (WP(33).w * (0.4 * smoothstep(0.55, 1.5, lean) + 0.12 * smoothstep(0.1, 0.6, roll + 0.12 * lean)));
     }
 
     // Glitter: a normalised lobe on the rippled normal that widens where ripples go below a pixel.
@@ -1219,6 +1229,11 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     d = max(d, field.y * WP(9).z);
     d = max(d, contact);
     d = max(d, w_hull_foam(p, dx, dy));
+    if (WP(51).y > 0.0 && WP(8).x > 0.0) {
+        // Whitecaps on the tallest rollers, with a thin tail of foam behind them.
+        float top = surf.x / WP(8).x + 0.05 * dot(ripple, vec2(0.7));
+        d = max(d, WP(51).y * (0.85 * smoothstep(0.24, 0.52, top) + 0.22 * smoothstep(0.0, 0.3, top) * step(0.0, surf.y)));
+    }
     d *= far * smoothstep(0.0, 0.03, depth);
     if (d > 0.01) {
         if (!foam_light_ready) {

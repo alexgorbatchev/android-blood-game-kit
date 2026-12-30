@@ -3,7 +3,8 @@
 #define WATER_VERTEX
 #include "water_io.glsl"
 
-// Per-vertex (binding 0). in_uv.x is the distance between neighbouring vertices.
+// Per-vertex (binding 0). in_uv.x is the distance between neighbouring vertices, in_uv.y the share of
+// the waves that is missing: 1 where the sheet meets a cut edge.
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec3 in_normal;
 layout(location = 2) in vec2 in_uv;
@@ -20,7 +21,7 @@ layout(location = 2) flat out uint v_flags;
 void main() {
     vec3 wp = in_inst_pos_shape.xyz + in_pos * in_inst_scale_col.xyz;
     v_rest_xz = wp.xz + w_origin();
-    wp.y += w_height(v_rest_xz, in_uv.x * in_inst_scale_col.x);
+    wp.y += w_height(v_rest_xz, in_uv.x * in_inst_scale_col.x) * (1.0 - in_uv.y);
     v_world_pos = wp;
     uint flags = floatBitsToUint(ubo.eye_and_flags.w);
     v_flags = flags & 0xFFu;

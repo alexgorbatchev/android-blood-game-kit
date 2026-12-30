@@ -4327,8 +4327,9 @@ vertex WaterVsOut water_vs(
     float3 wp = float3(ins.pos) + float3(v.pos) * float3(ins.scale);
     WaterVsOut o;
     o.rest_xz = wp.xz + fx.w_origin();
-    // The mesh stores the distance between its vertices in uv.x.
-    wp.y += fx.w_height(o.rest_xz, v.uv[0] * ins.scale[0]);
+    // The mesh stores the distance between its vertices in uv.x, and in uv.y the share of the waves that
+    // is missing.
+    wp.y += fx.w_height(o.rest_xz, v.uv[0] * ins.scale[0]) * (1.0 - v.uv[1]);
     o.world_pos = wp;
     o.flags = as_type<uint>(ubo.eye_and_flags.w) & 0xFFu;
     float4 clip = ubo.view_proj * float4(wp, 1.0f);

@@ -29,6 +29,10 @@ pub struct WaterLook {
     /// How far the banks calm the shallows, 0..1.
     pub shelter: f32 = 0.6f32
     pub ripple_scale: f32 = 1.0f32
+    /// Size of the waves for a model of water: at 0.2, wind waves and swell are a fifth as long and as high
+    /// and surf comes in five times as close, all at the pace of the full-sized ones. The height of the surf
+    /// and every distance and depth here stay those of the scene.
+    pub wave_scale: f32 = 1.0f32
     pub swell: f32 = 0.0f32
     /// Depth (m) at which the swell reaches its full height.
     pub swell_depth: f32 = 8.0f32
@@ -50,6 +54,8 @@ pub struct WaterLook {
     pub post_streaks: f32 = 1.0f32
     /// Height of the breaking waves. 0.35 is a lake on a breezy day.
     pub surf_amplitude: f32 = 0.35f32
+    /// Foam on the tallest of those waves while they are still over deep water, 0..1.
+    pub whitecaps: f32 = 0.0f32
     /// Distance (m) that an average wave runs up the sand. 0 turns the film off.
     pub surf_run: f32 = 0.9f32
     /// Distance (m) from the bank over which waves rise.
@@ -268,6 +274,7 @@ pub fn WaterLook.blend(a: WaterLook, b: WaterLook, t: f32) -> WaterLook {
         fetch: mix(a.fetch, b.fetch, t),
         shelter: mix(a.shelter, b.shelter, t),
         ripple_scale: mix(a.ripple_scale, b.ripple_scale, t),
+        wave_scale: mix(a.wave_scale, b.wave_scale, t),
         swell: mix(a.swell, b.swell, t),
         swell_depth: mix(a.swell_depth, b.swell_depth, t),
         reflection: mix(a.reflection, b.reflection, t),
@@ -281,6 +288,7 @@ pub fn WaterLook.blend(a: WaterLook, b: WaterLook, t: f32) -> WaterLook {
         post_rings: mix(a.post_rings, b.post_rings, t),
         post_streaks: mix(a.post_streaks, b.post_streaks, t),
         surf_amplitude: mix(a.surf_amplitude, b.surf_amplitude, t),
+        whitecaps: mix(a.whitecaps, b.whitecaps, t),
         surf_run: mix(a.surf_run, b.surf_run, t),
         surf_reach: mix(a.surf_reach, b.surf_reach, t),
         surf_period: mix(a.surf_period, b.surf_period, t),

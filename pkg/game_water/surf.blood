@@ -5,9 +5,17 @@ namespace game_water
 const DRAIN: f32 = 1.3f32
 
 /// Along-shore delay (cycles), phase of the wave groups and patch noise at a place.
-fn surf_place(x: f32, z: f32) -> (f32, f32, f32) {
+fn surf_place(look: WaterLook, px: f32, pz: f32) -> (f32, f32, f32) {
+    let x = px / look.wave_scale
+    let z = pz / look.wave_scale
     let noise = (x * 0.213f32 - z * 0.161f32 + 0.7f32 * (0.155f32 * x + 0.31f32 * z).sin()).sin()
     (0.4f32 * (0.037f32 * x + 0.053f32 * z + 0.12f32 * noise), 0.29f32 * x + 0.19f32 * z + noise, noise)
+}
+
+/// Cycles between a wave's passing `shore` metres out and its landing.
+fn surf_delay(look: WaterLook, shore: f32) -> f32 {
+    let out = if shore > 0.0f32 { shore / look.wave_scale } else { 0.0f32 }
+    CROWDING * ((out + 1.0f32).sqrt() - 1.0f32)
 }
 
 @derive(Copy)
@@ -25,8 +33,7 @@ fn surf_state(
     look: WaterLook, top: f32, shore: f32, depth: f32, along: f32, group: f32, noise: f32, cycles: f32, sets: f32,
 ) -> SurfState {
     let clock = cycles + along + 0.2f32 * (sets * cycles + group).sin()
-    let root = ((if shore > 0.0f32 { shore } else { 0.0f32 }) + 1.0f32).sqrt()
-    let psi = clock + CROWDING * (root - 1.0f32)
+    let psi = clock + surf_delay(look, shore)
     let shoal = 1.0f32 - ramp(0.0f32, look.surf_reach, shore)
     if top <= 0.0f32 || shoal <= 0.0f32 || depth <= 0.0f32 { return SurfState { psi } }
     let n = psi.floor()

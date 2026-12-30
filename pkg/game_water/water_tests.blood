@@ -416,23 +416,24 @@ test "waves leave no foam over water too deep for them to break" {
 }
 
 test "the foam map sees the same waves as the shader's surf" {
-    let look = WaterLook.sea()
-    let top = surf_forcing(look).height
-    let rate = 0.5f32
-    for i in 0u64..400u64 {
-        let v = i.to_f32()
-        let cycles = 3.0f32 + v * 0.37f32
-        let x = v * 0.71f32 - 90.0f32
-        let shore = (v % 23.0f32) * 0.3f32 - 1.0f32
-        let depth = 0.1f32 + (v % 7.0f32) * 0.2f32
-        let (along, group, noise) = surf_place(x, -x)
-        let want = surf_state(look, top, shore, depth, along, group, noise, cycles, rate)
-        let p = foam_place(x, -x, shore, depth, 1.0f32, 0.0f32)
-        let clock = cycles + 0.2f32 * (rate * cycles + group).sin()
-        let (got, energy) = foam_waves(p, BoreTable.new(cycles, rate), look, top, clock)
-        assert near(got.height, want.height, 1e-3f32) && near(got.crest, want.crest, 2e-2f32)
-        assert near(got.trail, want.trail, 1e-2f32) && near(got.psi, want.psi, 1e-4f32)
-        assert near(energy, bore_energy(want.psi.floor(), group, noise, rate), 1e-3f32)
+    for look in [WaterLook.sea(), WaterLook { wave_scale: 0.2, ..WaterLook.sea() }] {
+        let top = surf_forcing(look).height
+        let rate = 0.5f32
+        for i in 0u64..400u64 {
+            let v = i.to_f32()
+            let cycles = 3.0f32 + v * 0.37f32
+            let x = v * 0.71f32 - 90.0f32
+            let shore = (v % 23.0f32) * 0.3f32 - 1.0f32
+            let depth = 0.1f32 + (v % 7.0f32) * 0.2f32
+            let (along, group, noise) = surf_place(look, x, -x)
+            let want = surf_state(look, top, shore, depth, along, group, noise, cycles, rate)
+            let p = foam_place(look, x, -x, shore, depth, 1.0f32, 0.0f32)
+            let clock = cycles + 0.2f32 * (rate * cycles + group).sin()
+            let (got, energy) = foam_waves(p, BoreTable.new(cycles, rate), look, top, clock)
+            assert near(got.height, want.height, 1e-3f32) && near(got.crest, want.crest, 2e-2f32)
+            assert near(got.trail, want.trail, 1e-2f32) && near(got.psi, want.psi, 1e-4f32)
+            assert near(energy, bore_energy(want.psi.floor(), group, noise, rate), 1e-3f32)
+        }
     }
 }
 
@@ -568,4 +569,20 @@ test "the level and the hulls reach the slots that the shader reads" {
     assert p[second + 5u64] == -1.5f32
     assert p[second + 6u64] == 0.7f32
     assert p[43u64 * 4u64 + 5u64] == 1.5f32
+}
+
+test "a model's waves are shorter and lower and keep their pace" {
+    let full = Water.new(WaterLook.sea(), island_map(), still_field())
+    let tiny = Water.new(WaterLook { wave_scale: 0.2, ..WaterLook.sea() }, island_map(), still_field())
+    for i in 0u64..6u64 {
+        assert near(tiny.wind[i].kx, full.wind[i].kx * 5.0f32, 1e-3f32)
+        assert near(tiny.wind[i].height, full.wind[i].height * 0.2f32, 1e-6f32)
+    }
+    full.step(0.4f32)
+    tiny.step(0.4f32)
+    for i in 0u64..6u64 { assert near(tiny.wind[i].phase, full.wind[i].phase, 1e-2f32) }
+    // Five times as close to the shore, a wave has as far to go as the full-sized one.
+    assert near(surf_delay(tiny.look, 0.6f32), surf_delay(full.look, 3.0f32), 1e-5f32)
+    assert tiny.params()[51u64 * 4u64] == 5.0f32
+    assert full.params()[51u64 * 4u64] == 1.0f32
 }

@@ -128,9 +128,8 @@ pub fn FoamMap.follow(mut f: FoamMap, x: f32, z: f32) {
     }
 }
 
-fn foam_place(x: f32, z: f32, shore: f32, depth: f32, sea_x: f32, sea_z: f32) -> FoamPlace {
-    let (along, group, noise) = surf_place(x, z)
-    let out = if shore > 0.0f32 { shore } else { 0.0f32 }
+fn foam_place(look: WaterLook, x: f32, z: f32, shore: f32, depth: f32, sea_x: f32, sea_z: f32) -> FoamPlace {
+    let (along, group, noise) = surf_place(look, x, z)
     let shallow = if depth > 0.06f32 { depth } else { 0.06f32 }
     FoamPlace {
         x,
@@ -139,7 +138,7 @@ fn foam_place(x: f32, z: f32, shore: f32, depth: f32, sea_x: f32, sea_z: f32) ->
         depth,
         sea_x,
         sea_z,
-        delay: along + CROWDING * ((out + 1.0f32).sqrt() - 1.0f32),
+        delay: along + surf_delay(look, shore),
         noise,
         sin_group: group.sin(),
         cos_group: group.cos(),
@@ -165,7 +164,7 @@ fn FoamMap.lay(mut f: FoamMap, map: WaterMap, look: WaterLook) {
             let l = (gx * gx + gz * gz).sqrt()
             let g = if l > 1e-3f32 { l } else { 1e-3f32 }
             f.active.push((j * f.n + i).to_u32())
-            f.places.push(foam_place(x, z, p.shore, -p.bed, gx / g, gz / g))
+            f.places.push(foam_place(look, x, z, p.shore, -p.bed, gx / g, gz / g))
         }
     }
     for i in 0u64..f.texels.len() { f.next[i] = 0.0f32 }

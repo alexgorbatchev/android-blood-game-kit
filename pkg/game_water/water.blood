@@ -73,12 +73,13 @@ pub fn Water.set_look(mut w: Water, look: WaterLook) {
     w.update_waves()
 }
 
-fn train(dir_x: f32, dir_z: f32, length: f32, height: f32, offset: f32, time: f32) -> WaveTrain {
-    let k = std.f32.TAU / length
-    let omega = (GRAVITY * k).sqrt()
+/// `scale` shrinks a wave but not its period, as if one watched the full-sized wave from further away.
+fn train(dir_x: f32, dir_z: f32, length: f32, height: f32, offset: f32, time: f32, scale: f32) -> WaveTrain {
+    let k = std.f32.TAU / (length * scale)
+    let omega = (GRAVITY * k * scale).sqrt()
     // Wrapped, so that the shader keeps its precision however long the scene has run.
     let phase = (offset - omega * time).rem_euclid(std.f32.TAU)
-    WaveTrain { kx: dir_x * k, kz: dir_z * k, height, phase }
+    WaveTrain { kx: dir_x * k, kz: dir_z * k, height: height * scale, phase }
 }
 
 fn Water.update_waves(mut w: Water) {
@@ -101,7 +102,7 @@ fn Water.update_waves(mut w: Water) {
         let a = deg * std.f32.PI / 180.0f32
         let dx = wx * a.cos() - wz * a.sin()
         let dz = wx * a.sin() + wz * a.cos()
-        w.wind[i] = train(dx, dz, length, rise * relative, offset, w.time)
+        w.wind[i] = train(dx, dz, length, rise * relative, offset, w.time, l.wave_scale)
     }
     let calm = derive_calm(l.calm)
     let swell_table: [(f32, f32, f32, f32); 4] = [
@@ -113,7 +114,7 @@ fn Water.update_waves(mut w: Water) {
     for i in 0u64..SWELL_COUNT {
         let (deg, length, height, offset) = swell_table[i]
         let a = deg * std.f32.PI / 180.0f32
-        w.swell[i] = train(a.cos(), a.sin(), length, height * l.swell * calm.swell * 1.5f32, offset, w.time)
+        w.swell[i] = train(a.cos(), a.sin(), length, height * l.swell * calm.swell * 1.5f32, offset, w.time, l.wave_scale)
     }
 }
 
@@ -126,7 +127,8 @@ fn sum_waves(waves: [WaveTrain], x: f32, z: f32) -> f32 {
 }
 
 /// How much of the wind waves survives at this depth.
-fn wind_shelter(look: WaterLook, depth: f32) -> f32 {
+fn wind_shelter(look: WaterLook, under: f32) -> f32 {
+    let depth = under / look.wave_scale
     ramp(0.05f32, 0.5f32, depth) * mix(1.0f32, ramp(0.2f32, 3.0f32, depth), 0.5f32 * look.shelter)
 }
 
@@ -174,8 +176,8 @@ fn Water.sea_at_bodies(w: Water) -> f32 {
                 shore = p.shore
             }
         }
-        let wind = 0.2f32 * l.wind * l.fetch.pow(0.25f32) * l.wind_waves * wind_shelter(l, depth)
-        let swell = 0.4f32 * l.swell * derive_calm(l.calm).swell * ramp(l.swell_depth * 0.15f32, l.swell_depth, depth)
+        let wind = 0.2f32 * l.wind * l.fetch.pow(0.25f32) * l.wind_waves * l.wave_scale * wind_shelter(l, depth)
+        let swell = 0.4f32 * l.wave_scale * l.swell * derive_calm(l.calm).swell * ramp(l.swell_depth * 0.15f32, l.swell_depth, depth)
         let top = surf_forcing(l).height * (1.0f32 - ramp(0.0f32, l.surf_reach, shore))
         let surf = 0.5f32 * (if top < 0.42f32 * depth { top } else { 0.42f32 * depth })
         sum += (wind * wind + swell * swell + surf * surf).sqrt()
@@ -213,7 +215,7 @@ pub fn Water.follow(mut w: Water, x: f32, z: f32) {
 
 /// Height of the travelling surf over the still water, the CPU copy of the shader's `w_surf`.
 pub fn Water.surf_height(w: Water, x: f32, z: f32, shore: f32, depth: f32) -> f32 {
-    let (along, group, noise) = surf_place(x, z)
+    let (along, group, noise) = surf_place(w.look, x, z)
     let sets = std.f32.TAU * w.look.surf_period / w.look.surf_set_period
     surf_state(w.look, surf_forcing(w.look).height, shore, depth, along, group, noise, w.cycles, sets).height
 }
@@ -289,6 +291,7 @@ pub fn Water.params(w: Water) -> Vec<f32> {
         out[30u64 * 4u64 + 3u64] = t.way
         put(mut out, 31u64, t.half_w, t.half_l, t.lifetime, 0.0f32)
     }
+    put(mut out, 51u64, 1.0f32 / l.wave_scale, l.whitecaps, 0.0f32, 0.0f32)
     let (grow, wide) = lap_growth(if w.sea > 0.0f32 { w.sea } else { 0.0f32 })
     let bodies = if w.bodies.len() < MAX_BODIES { w.bodies.len() } else { MAX_BODIES }
     put(mut out, 32u64, grow, wide, w.cycles, bodies.to_f32())
