@@ -1,6 +1,6 @@
 Package {
     name: "showcase"
-    version: "0.5.3"
+    version: "0.5.4"
     caps: []
     test_caps: []
     deps: [
