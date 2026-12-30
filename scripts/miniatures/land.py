@@ -39,11 +39,14 @@ class Land:
         return Geo(np.stack([self.x, self.y, self.z], -1), n, uv, self.cells())
 
     def water(self):
-        """The sheet of water, at height 0. `uv[0]` is the distance between its vertices."""
+        """The sheet of water, at height 0. `uv[0]` is the distance between its vertices. `uv[1]` is 1 at the
+        cut edge, where the waves lie down to meet the side, and 0 from half a unit in."""
         wet = self.y < self.level + 0.05
         any_wet = wet[:-1, :-1] | wet[1:, :-1] | wet[:-1, 1:] | wet[1:, 1:]
         p = np.stack([self.x, np.zeros_like(self.x), self.z], -1).reshape(-1, 3)
         uv = np.zeros((len(p), 2)); uv[:, 0] = 2 * self.hx / self.nx
+        qx, qz = np.maximum(np.abs(self.x) - self.hx + self.r, 0), np.maximum(np.abs(self.z) - self.hz + self.r, 0)
+        uv[:, 1] = smooth(0.5, 0.0, self.r - np.hypot(qx, qz)).ravel()
         g = Geo(p, np.tile([0.0, 1, 0], (len(p), 1)), uv, self.cells(any_wet))
         return g.keep(np.ones(len(g.f), bool))
 
