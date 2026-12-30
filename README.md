@@ -18,9 +18,9 @@ Reusable base layer for building native Android (arm64 Vulkan 1.1) and macOS (Me
 | `examples/pile3d_headless` | Deterministic headless Metal screenshot runner (`just screenshots`) writing PNG frames directly via `image.png_encode` without opening a window. |
 | `examples/pile3d_android` | Thin Android entrypoint + `android.env` packaging manifest for `pile3d`. |
 | `examples/pile3d_mac` | Thin macOS desktop runner for `pile3d`. |
-| `examples/showcase` | Unified 7-scene **Blood Kit Showcase** app (`Pile 3D`, `Tilt Roll`, `2D Ortho`, `Arena 2D`, `World 3D`, `Kit Lab`, `Water` with eleven water scenes) exercising every kit subsystem interactively, including hyper-realistic Time-of-Day PBR lighting (`Dawn`/`Noon`/`Golden`/`Night`), reflective chrome/gold materials, dusk lanterns, skeletal animation, level loading, trigger zones, streaming/3D spatial audio, CRC-32 save backups, scroll lists, text input, toasts, and i18n. |
-| `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 7 Showcase scenes (including Golden Hour, Noon, and Midnight World 3D renders) into `.tmp/screenshots/`. Its binary takes `water [N...]` to render only the water scenes, or only those numbered. `8f30` is scene 8 thirty seconds into its film, `r` adds rain, `g` the golden hour, and `q0` to `q3` set the quality. `world golden 1.15 0.5 8 4 0.01` renders World 3D from that yaw, pitch and distance, four frames that turn by 0.01 each. |
-| `examples/showcase_android` | Thin Android entrypoint, `android.env`, and custom adaptive launcher icon overlay (`io.github.alexgorbatchev.bloodkitshowcase`) for `showcase`. |
+| `examples/showcase` | Unified 7-scene **Blood Kit Showcase** app (`Pile 3D`, `Tilt Roll`, `2D Ortho`, `Arena 2D`, `World 3D`, `Kit Lab`, `Water` with eleven water scenes) exercising every kit subsystem interactively, including three tabletop miniatures with walking settlers, hyper-realistic Time-of-Day PBR lighting (`Dawn`/`Noon`/`Golden`/`Night`), reflective chrome/gold materials, dusk lanterns, skeletal animation, level loading, trigger zones, streaming/3D spatial audio, CRC-32 save backups, scroll lists, text input, toasts, and i18n. |
+| `examples/showcase_headless` | Deterministic headless Metal screenshot runner (`just screenshots showcase`) capturing all 7 Showcase scenes (including Golden Hour, Noon, and Midnight World 3D renders) into `.tmp/screenshots/`. Its binary takes `water [N...]` to render only the water scenes, or only those numbered. `8f30` is scene 8 thirty seconds into its film, `r` adds rain, `g` the golden hour, and `q0` to `q3` set the quality. `world golden 1.15 0.5 8 4 0.01` renders World 3D from that yaw, pitch and distance, four frames that turn by 0.01 each; `town:`, `book:` or `villa:` before the hour picks another place than the village. |
+| `examples/showcase_android` | Thin Android entrypoint, `android.env`, and its own assets and a custom adaptive launcher icon overlay (`io.github.alexgorbatchev.bloodkitshowcase`) for `showcase`. |
 | `examples/showcase_mac` | Thin macOS desktop runner for `showcase` (keys `1`–`7` switch scenes, `[` and `]` step through the water scenes, where `P` plays the film, `G` turns on the golden hour and `V` faces the boat ahead, `WASD` simulates tilt/movement, `J` jumps, `T`/`C` cycle Time-of-Day, `F`/`E` fire/dash). |
 | `vendor/fletch_*` | Vendored `fletch_physics3d`, `fletch_3d`, `fletch_2d`, and `fletch_core` (`v0.1.0-beta.14` with a 2-line ownership update in `fletch_3d` and a `std.hash` CRC-32 call in `fletch_2d` for Blood `0.0.26`). |
 
@@ -111,6 +111,16 @@ Optional parts:
 - Set `Water.live_reflections` when polished things on land should mirror what moves near them.
 - For a scene that travels, call `Water.follow` and move `origin_x` / `origin_z` with the camera. Subtract that origin from everything you draw.
 - `Water.quality` sets what the renderer spends on mirror image, refraction and foam. `Scene3D.set_scale` lowers the resolution of the 3D scene and leaves the interface sharp.
+
+## Models From Files
+
+`examples/showcase/mini_world.blood` loads the tabletop models of World 3D:
+
+- `game_render.load_packed_mesh` reads a mesh of 12 bytes a vertex, which `scripts/miniatures/kit.py` writes. Upload it to a slot from `FIRST_CUSTOM_MESH` with `Scene3D.upload_mesh`, and its picture with `Scene3D.upload_texture`. Pictures of 256 by 256 or more get mipmaps.
+- Load one picture or mesh a frame, so that opening a model never stalls the app.
+- `Scene3D.set_lens(focus, strength)` blurs what is nearer or further than `focus` units from the camera, which makes a scene look small. Around 0.03 suits a tabletop; 0 turns it off. It stays set, so every scene must say what it wants.
+
+[`scripts/miniatures`](scripts/miniatures/README.md) holds the baker, and [the credits](examples/showcase_android/assets/worlds/CREDITS.md) name the artists.
 
 ## Scene Detail
 

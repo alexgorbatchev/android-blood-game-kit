@@ -13,6 +13,10 @@ const WORLD_FOUNTAIN_STEP_HEIGHT: f32 = 0.28f32
 /// Roman architecture & procedural PBR materials, hierarchical 7-joint `Skeleton`
 /// + `AnimPlayer` crossfading, `CharacterController3D`, and `TriggerWorld`.
 pub struct WorldDemo {
+    /// The tabletop models, which are what this scene opens with, and the one chosen now.
+    pub place: WorldPlace = .Village
+    pub mini: MiniWorld
+
     pub level: game_core.LevelData
     pub level_loaded: bool = false
 
@@ -373,6 +377,8 @@ priv fn world_resolve_fountain_plinth(mut c: game_core.CharacterController3D) {
 
 pub fn WorldDemo.new() -> WorldDemo {
     let w = WorldDemo {
+        mini: MiniWorld.new(),
+        orbit: WorldPlace.Village.orbit(),
         level: world_build_fallback_level(),
         skel: world_build_robot_skeleton(),
         anim: world_build_robot_anim(),
@@ -385,13 +391,18 @@ pub fn WorldDemo.new() -> WorldDemo {
 }
 
 pub fn WorldDemo.reset(mut w: WorldDemo) {
-    w.orbit = game_core.Orbit {
-        yaw: 1.46f32,
-        pitch: 0.07f32,
-        distance: 11.4f32,
-        focus: math.Vec3 { x: -1.4f32, y: 2.35f32, z: 0.0f32 },
-        fov_y: 0.94f32,
+    w.orbit = if w.place is .Villa {
+        game_core.Orbit {
+            yaw: 1.46f32,
+            pitch: 0.07f32,
+            distance: 11.4f32,
+            focus: math.Vec3 { x: -1.4f32, y: 2.35f32, z: 0.0f32 },
+            fov_y: 0.94f32,
+        }
+    } else {
+        w.place.orbit()
     }
+    w.mini.goal = w.orbit.focus
     w.tod.set_hour(w.level.default_hour)
     w.tod.auto_cycle = false
     w.tod.exposure = 1.02f32
@@ -419,6 +430,24 @@ pub fn WorldDemo.load_level_text(mut w: WorldDemo, text: str) {
     world_place_robot_foreground(mut w)
 }
 
+/// Shows another place, seen from where it looks best.
+pub fn WorldDemo.go(mut w: WorldDemo, place: WorldPlace) {
+    if w.place == place { return }
+    let hour = w.tod.hour
+    let cycling = w.tod.auto_cycle
+    w.place = place
+    w.reset()
+    w.tod.set_hour(hour)
+    w.tod.auto_cycle = cycling
+}
+
+/// The place before or after this one, round and round.
+pub fn WorldDemo.beside(w: WorldDemo, by: i32) -> WorldPlace {
+    let i = w.place.to_index()
+    if by < 0i32 { return WorldPlace.from_index((i + WORLD_PLACE_COUNT - 1u64) % WORLD_PLACE_COUNT) }
+    WorldPlace.from_index((i + 1u64) % WORLD_PLACE_COUNT)
+}
+
 pub fn WorldDemo.set_hour(mut w: WorldDemo, h: f32) {
     w.tod.set_hour(h)
 }
@@ -436,8 +465,14 @@ pub fn WorldDemo.toggle_auto_cycle(mut w: WorldDemo) {
     w.tod.auto_cycle = !w.tod.auto_cycle
 }
 
-pub fn WorldDemo.atmosphere(w: WorldDemo) -> game_render.Scene3DAtmosphere {
+/// Sun, moon and sky of the hour, as they fall on what is shown.
+fn WorldDemo.light(w: WorldDemo) -> game_core.AtmosphereSample {
     let s = w.tod.sample()
+    if w.place is .Villa { s } else { model_light(s) }
+}
+
+pub fn WorldDemo.atmosphere(w: WorldDemo) -> game_render.Scene3DAtmosphere {
+    let s = w.light()
     let atmo = game_render.Scene3DAtmosphere.outdoor(
         [s.sun_dir.x, s.sun_dir.y, s.sun_dir.z],
         s.sun_intensity,
@@ -456,6 +491,10 @@ pub fn WorldDemo.atmosphere(w: WorldDemo) -> game_render.Scene3DAtmosphere {
         w.tod.cloud_time,
         s.ambient_scale,
     )
+    if !(w.place is .Villa) {
+        // No haze between a model and the eye.
+        atmo.sky_zenith_fog[3] = 0.0f32
+    }
     atmo.with_sky_enabled(true)
 }
 
@@ -472,19 +511,22 @@ pub fn WorldDemo.queue_jump(mut w: WorldDemo) {
 pub fn WorldDemo.orbit_drag(mut w: WorldDemo, dx: f32, dy: f32) {
     if !dx.is_finite() || !dy.is_finite() { return }
     w.orbit.yaw = w.orbit.yaw - dx * 0.008f32
-    w.orbit.pitch = world_clamp(w.orbit.pitch + dy * 0.006f32, 0.04f32, 1.35f32)
+    let lowest = if w.place is .Villa { 0.04f32 } else { 0.47f32 }
+    w.orbit.pitch = world_clamp(w.orbit.pitch + dy * 0.006f32, lowest, 1.35f32)
 }
 
-/// Splashes in the fountain where the player tapped. False when the tap missed its water.
+/// Splashes in the fountain where the player tapped; a model answers itself. False when nothing did.
 pub fn WorldDemo.tap(mut w: WorldDemo, x: f32, y: f32, vp_w: f32, vp_h: f32) -> bool {
     let ray = game_core.screen_ray(w.orbit, 1.0f32, vp_w, vp_h, x, y)
+    if !(w.place is .Villa) { return w.mini.tap(ray) }
     let .Some(hit) = game_core.ray_plane_y(ray, BASIN_LEVEL) else { return false }
     w.pool.splash(hit.x, hit.z)
 }
 
 pub fn WorldDemo.zoom_delta(mut w: WorldDemo, factor: f32) {
     if !factor.is_finite() || factor <= 0.01f32 { return }
-    w.orbit.distance = world_clamp(w.orbit.distance / factor, 6.5f32, 22.0f32)
+    let (near, far) = if w.place is .Villa { (6.5f32, 22.0f32) } else { (8.0f32, 60.0f32) }
+    w.orbit.distance = world_clamp(w.orbit.distance / factor, near, far)
 }
 
 /// Steps time-of-day, robot locomotion (manual or scenic auto-patrol), skeletal animation
@@ -495,6 +537,11 @@ pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u
     }
 
     w.tod.step(dt)
+    if !(w.place is .Villa) {
+        if move_x.is_finite() && move_z.is_finite() { w.mini.pan(w.orbit, -move_x * 9.0f32, -move_z * 9.0f32) }
+        w.mini.step(dt, mut w.orbit)
+        return (0u32, "")
+    }
     w.pool.step(dt)
 
     let mx = if move_x.is_finite() { move_x } else { 0.0f32 }
@@ -953,11 +1000,26 @@ pub fn WorldDemo.build_scene(
 ) -> (game_render.Scene3DCamera, math.Mat4, game_render.Scene3DAtmosphere, Vec<game_render.PointLight>) {
     insts.clear()
 
-    let s = w.tod.sample()
+    let s = w.light()
     let atmo = w.atmosphere()
     let lights: Vec<game_render.PointLight> = Vec.with_capacity(4u64)
     let shadow_flag: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
     let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    if !(w.place is .Villa) {
+        let night = 1.0f32 - game_water.ramp(-0.04f32, 0.1f32, w.tod.sample().sun_dir.y)
+        w.mini.build(night, shadows, mut insts)
+        let shifted = w.orbit
+        if shake.is_active() { shifted.focus = shifted.focus.add(shake.offset) }
+        let (vp, eye) = game_core.build_view_proj(shifted, 1.0f32, vp_w, vp_h, 1.0f32, 420.0f32)
+        let cam = game_render.Scene3DCamera {
+            view_proj: mat4_to_array(vp),
+            eye: [eye.x, eye.y, eye.z, if shadows { 1.0f32 } else { 0.0f32 }],
+            light_dir: [s.active_light_dir.x, s.active_light_dir.y, s.active_light_dir.z, 1.0f32],
+            backdrop: [s.sky_horizon[0], s.sky_horizon[1], s.sky_horizon[2], 1.0f32],
+        }
+        return (cam, vp, atmo, w.mini.lamps(night))
+    }
 
     // 1. Cobbled courtyard floor
     insts.push(game_render.Scene3DInstance {

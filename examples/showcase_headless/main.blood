@@ -70,6 +70,7 @@ fn capture_world(
     m.vp_w = 430.0f32
     m.vp_h = 860.0f32
     showcase.prepare_headless_world(mut m, preset)
+    showcase.finish_world(mut m)
     for _ in 0u32..steps {
         t_ns += 16_666_667u64
         showcase.step_physics(mut m, t_ns)
@@ -145,24 +146,36 @@ fn capture_water(
     render_png(mut m, w, h, path)
 }
 
-/// Renders World 3D from a chosen place: `noon`, `golden` or `night`, then the camera's yaw, pitch and
-/// distance, the number of pictures and how far the camera turns between two of them. The pictures are
-/// a sixtieth of a second apart, so comparing them shows what flickers.
+/// Renders World 3D from a chosen place: `noon`, `golden`, `dawn` or `night`, behind the name of
+/// the place and a colon if it is not the village, then the camera's yaw, pitch and distance, the number of
+/// pictures and how far the camera turns between two of them. The pictures are a sixtieth of a second apart,
+/// so comparing them shows what flickers. `sharp:` before the hour turns the lens of a model off.
 fn capture_world_turn(mut m: showcase.Model, args: Vec<str>, mut t_ns: u64, w: u32, h: u32, out_dir: str) -> bool needs {
     game_render.Scene3D,
     game_mac.MacHost,
     game_platform.PlatformHost,
     std.sys.Fs,
 } {
-    let hour = if args.len() > 1u64 { args[1].clone() } else { "golden" }
+    let words = (if args.len() > 1u64 { args[1] } else { "golden" }).split(":")
+    let hour = words[words.len() - 1u64].clone()
+    let place: showcase.WorldPlace = match words[0].clone() {
+        "town" => .Town
+        "book" => .Book
+        "villa" => .Villa
+        _ => .Village
+    }
     let preset: game_core.TimePreset = match hour {
         "noon" => .Noon
+        "dawn" => .Dawn
         "night" => .Midnight
         _ => .GoldenHour
     }
     m.vp_w = 430.0f32
     m.vp_h = 860.0f32
     showcase.prepare_headless_world(mut m, preset)
+    m.world.go(place)
+    showcase.finish_world(mut m)
+    if words.contains("sharp") { m.world.mini.lens = false }
     let v: Vec<f32> = []
     for i in 2u64..args.len() {
         v.push((std.num.parse_f64(args[i]) catch { _ => 0.0 }).to_f32())
@@ -177,7 +190,7 @@ fn capture_world_turn(mut m: showcase.Model, args: Vec<str>, mut t_ns: u64, w: u
     let count = if v.len() > 3u64 { v[3].to_u32() } else { 1u32 }
     let turn = if v.len() > 4u64 { v[4] } else { 0.0f32 }
     for i in 0u32..count {
-        if !render_png(mut m, w, h, "${out_dir}/world_${hour}_${i}.png") { return false }
+        if !render_png(mut m, w, h, "${out_dir}/world_${std.text.join(words, "_")}_${i}.png") { return false }
         t_ns += 16_666_667u64
         showcase.step_physics(mut m, t_ns)
         m.world.orbit.yaw += turn

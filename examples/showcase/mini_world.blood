@@ -1,0 +1,556 @@
+namespace showcase
+
+// The tabletop models of World 3D. `scripts/miniatures/bake.py` writes them: a list of parts with one
+// packed mesh each, a few pictures and the bed of the water. This file loads a model bit by bit, draws
+// it on its table and keeps its mill, its water and its people moving.
+
+const MINI_MESH_FIRST: u32 = game_render.FIRST_CUSTOM_MESH + 36u32
+const MINI_MESH_COUNT: u64 = 25u64
+const MINI_TEX_FIRST: u32 = 7u32
+const MINI_TEX_COUNT: u64 = 9u64
+
+/// What World 3D shows.
+@derive(Copy, Eq)
+pub enum WorldPlace {
+    Village,
+    Town,
+    Book,
+    Villa,
+}
+
+pub const WORLD_PLACE_COUNT: u64 = 4u64
+
+pub fn WorldPlace.to_index(p: WorldPlace) -> u64 {
+    match p {
+        .Village => 0u64
+        .Town => 1u64
+        .Book => 2u64
+        .Villa => 3u64
+    }
+}
+
+pub fn WorldPlace.from_index(i: u64) -> WorldPlace {
+    match i {
+        1u64 => .Town
+        2u64 => .Book
+        3u64 => .Villa
+        _ => .Village
+    }
+}
+
+pub fn WorldPlace.title(p: WorldPlace) -> str {
+    match p {
+        .Village => "River village"
+        .Town => "Harbour town"
+        .Book => "Kingdom on a book"
+        .Villa => "Villa Solis"
+    }
+}
+
+/// Who made the models. CC BY asks for it; `examples/showcase_android/assets/worlds/CREDITS.md` links every one.
+pub fn WorldPlace.credit(p: WorldPlace) -> str {
+    match p {
+        .Village => "Models: Andy Woodhead, D.Milekhin, DoniTodorov, Aartee, KaramellGlass, eexaw (CC BY 4.0)"
+        .Town => "Models: Quaternius (CC0), Andy Woodhead (CC BY 4.0)"
+        .Book => "Model: Pixel, stefan.lengyel1 (CC BY 4.0)"
+        .Villa => "Textures: Poly Haven (CC0)"
+    }
+}
+
+/// Name of the model's files. Empty for the villa, which is built in code.
+fn WorldPlace.file(p: WorldPlace) -> str {
+    match p {
+        .Village => "village"
+        .Town => "town"
+        .Book => "book"
+        .Villa => ""
+    }
+}
+
+pub fn WorldPlace.orbit(p: WorldPlace) -> game_core.Orbit {
+    // Further back than the middle, so that the panels at the top hide no roofs.
+    let (yaw, distance, z) = match p {
+        .Town => (0.22f32, 32.0f32, -1.0f32)
+        .Book => (0.3f32, 34.0f32, 0.0f32)
+        _ => (0.35f32, 32.0f32, -1.4f32)
+    }
+    game_core.Orbit {
+        yaw,
+        pitch: 0.86f32,
+        distance,
+        focus: math.Vec3 { x: 0.0f32, y: 0.6f32, z },
+        // A long lens, as one would photograph a model.
+        fov_y: 0.6f32,
+    }
+}
+
+@derive(Copy, Eq)
+enum PartKind {
+    Ground,
+    Solid,
+    /// Panes that light up after dark.
+    Glow,
+    Water,
+}
+
+@derive(Copy)
+struct MiniPart {
+    kind: PartKind = .Solid
+    mesh: u32 = 0u32
+    tex: u32 = 0u32
+    rough: f32 = 0.8f32
+    tint: u32 = 0xffffffu32
+    pos: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    /// Turns about `axis`, in radians a second.
+    axis: math.Vec3 = math.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    speed: f32 = 0.0f32
+}
+
+struct Path {
+    points: Vec<math.Vec3> = []
+    length: f32 = 0.0f32
+}
+
+@derive(Copy)
+struct Walker {
+    path: u64 = 0u64
+    /// Distance from the start of the path, and the way along it: 1 or -1.
+    at: f32 = 0.0f32
+    way: f32 = 1.0f32
+    pace: f32 = 0.35f32
+    yaw: f32 = 0.0f32
+    dress: u64 = 0u64
+}
+
+struct MiniWater {
+    water: game_water.Water
+    texels: Vec<f32> = []
+    sent: u64 = 0u64
+    shown: bool = false
+}
+
+pub struct MiniWorld {
+    /// The model that is in the renderer or on its way there.
+    pub place: WorldPlace = .Villa
+    lines: Vec<str> = []
+    next: u64 = 0u64
+    meshes: u64 = 0u64
+    pictures: u64 = 0u64
+    parts: Vec<MiniPart> = []
+    lights: Vec<[f32; 4]> = []
+    paths: Vec<Path> = []
+    walkers: Vec<Walker> = []
+    /// The water of this model: one or none.
+    pool: Vec<MiniWater> = []
+    time: f32 = 0.0f32
+    /// Where a tap has sent the camera.
+    goal: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.6f32, z: 0.0f32 }
+    pub lens: bool = true
+}
+
+pub fn MiniWorld.new() -> MiniWorld { MiniWorld {} }
+
+pub fn MiniWorld.loading(w: MiniWorld) -> bool { w.next < w.lines.len() }
+
+fn number(words: Vec<str>, i: u64) -> f32 {
+    if i >= words.len() { return 0.0f32 }
+    let v = (std.num.parse_f64(words[i]) catch { std.Malformed { .. } => 0.0 }).to_f32()
+    if v.is_finite() { v } else { 0.0f32 }
+}
+
+fn hex(words: Vec<str>, i: u64, otherwise: u32) -> u32 {
+    if i >= words.len() { return otherwise }
+    let out = 0u32
+    for k in 0u64..words[i].len() {
+        let c = words[i].byte(k)
+        let digit = if c >= 97u8 { c - 87u8 } else { c - 48u8 }
+        if digit > 15u8 || k >= 6u64 { return otherwise }
+        out = out * 16u32 + digit.to_u32()
+    }
+    out
+}
+
+/// Texture slot of the picture that a line names by number; -1 is none.
+fn picture_slot(words: Vec<str>, i: u64) -> u32 {
+    let n = number(words, i)
+    if n < 0.0f32 || n >= MINI_TEX_COUNT.to_f32() { 0u32 } else { MINI_TEX_FIRST + n.to_u32() }
+}
+
+/// Starts to load the model of `place`, unless it is already here.
+pub fn MiniWorld.open(mut w: MiniWorld, place: WorldPlace) needs { game_platform.PlatformHost } {
+    if w.place == place { return }
+    w.place = place
+    w.lines = []
+    w.next = 0u64
+    w.meshes = 0u64
+    w.pictures = 0u64
+    w.parts.clear()
+    w.lights.clear()
+    w.paths.clear()
+    w.walkers.clear()
+    w.pool.clear()
+    w.goal = place.orbit().focus
+    if game_platform.load_asset_text("worlds/${place.file()}.world") is .Some(text) { w.lines = text.lines() }
+}
+
+/// Loads the next piece of the model: at most one picture or mesh a call, so that a frame never waits
+/// for more than that.
+pub fn MiniWorld.load_next(mut w: MiniWorld) needs { game_render.Scene3D, game_platform.PlatformHost } {
+    while w.next < w.lines.len() {
+        let words = w.lines[w.next].trim().split(" ")
+        w.next += 1u64
+        let kind = words[0].clone()
+        if kind == "picture" {
+            if w.pictures >= MINI_TEX_COUNT { continue }
+            let slot = MINI_TEX_FIRST + w.pictures.to_u32()
+            w.pictures += 1u64
+            if game_platform.load_asset_image("worlds/${words[1]}") is .Some(img) {
+                let _ = game_render.Scene3D.upload_texture(slot, img.width, img.height, img.rgba)
+            }
+            return
+        }
+        if kind == "mesh" {
+            if w.meshes >= MINI_MESH_COUNT { continue }
+            let slot = MINI_MESH_FIRST + w.meshes.to_u32()
+            w.meshes += 1u64
+            if game_platform.load_asset_bytes("worlds/${words[1]}") is .Some(raw) {
+                if game_render.load_packed_mesh(raw) is .Some(mesh) {
+                    let _ = game_render.Scene3D.upload_mesh(slot, mesh.0, mesh.1)
+                }
+            }
+            return
+        }
+        w.read_line(kind, words)
+        if kind == "water" { return }
+    }
+}
+
+fn MiniWorld.read_line(mut w: MiniWorld, kind: str, words: Vec<str>) needs { game_platform.PlatformHost } {
+    let part = MiniPart {
+        mesh: MINI_MESH_FIRST + number(words, 1u64).to_u32(),
+        tex: picture_slot(words, 2u64),
+        rough: number(words, 3u64),
+    }
+    match kind {
+        "ground" | "solid" | "glow" => {
+            part.kind = if kind == "ground" { .Ground } else if kind == "glow" { .Glow } else { .Solid }
+            part.tint = hex(words, 4u64, 0xffffffu32)
+            w.parts.push(part)
+        }
+        "spin" => {
+            part.pos = math.Vec3.new(number(words, 4u64), number(words, 5u64), number(words, 6u64))
+            part.axis = math.Vec3.new(number(words, 7u64), number(words, 8u64), number(words, 9u64))
+            part.speed = number(words, 10u64)
+            w.parts.push(part)
+        }
+        "light" => w.lights.push([number(words, 1u64), number(words, 2u64), number(words, 3u64), number(words, 4u64)])
+        "water" => {
+            part.kind = .Water
+            part.pos.y = number(words, 4u64)
+            w.parts.push(part)
+            if game_platform.load_asset_image("worlds/${words[2]}") is .Some(bed) {
+                w.pool.push(MiniWater { water: mini_water(w.place, bed, number(words, 3u64), part.pos.y) })
+            }
+        }
+        "path" => w.add_path(words)
+        _ => {}
+    }
+}
+
+fn MiniWorld.add_path(mut w: MiniWorld, words: Vec<str>) {
+    let path = Path {}
+    for i in 0u64..((words.len() - 2u64) / 3u64) {
+        let p = math.Vec3.new(number(words, 2u64 + i * 3u64), number(words, 3u64 + i * 3u64), number(words, 4u64 + i * 3u64))
+        if i > 0u64 { path.length += p.sub(path.points[i - 1u64]).length() }
+        path.points.push(p)
+    }
+    if path.length < 0.5f32 { return }
+    let count = number(words, 1u64).to_u64()
+    for i in 0u64..count {
+        let n = w.walkers.len()
+        w.walkers.push(Walker {
+            path: w.paths.len(),
+            at: path.length * (i.to_f32() + 0.3f32) / count.to_f32(),
+            way: if n % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 },
+            pace: 0.24f32 + 0.05f32 * ((n * 3u64) % 4u64).to_f32(),
+            dress: n,
+        })
+    }
+    w.paths.push(move path)
+}
+
+fn bed_texel(bed: game_platform.DecodedImage, i: u64, j: u64) -> f32 {
+    let k = (j * bed.width.to_u64() + i) * 4u64
+    (bed.rgba[k].to_f32() * 256.0f32 + bed.rgba[k + 1u64].to_f32()) / 65535.0f32 * 8.0f32 - 4.0f32
+}
+
+/// Height of the bed over the still water, from the picture that the baker made.
+fn bed_height(bed: game_platform.DecodedImage, x: f32, z: f32, half: f32) -> f32 {
+    let n = bed.width.to_u64()
+    let last = (n - 1u64).to_f32()
+    let u = world_clamp((x / half * 0.5f32 + 0.5f32) * last, 0.0f32, last - 0.001f32)
+    let v = world_clamp((z / half * 0.5f32 + 0.5f32) * last, 0.0f32, last - 0.001f32)
+    let i = u.floor().to_u64()
+    let j = v.floor().to_u64()
+    let fu = u - u.floor()
+    let fv = v - v.floor()
+    game_water.mix(
+        game_water.mix(bed_texel(bed, i, j), bed_texel(bed, i + 1u64, j), fu),
+        game_water.mix(bed_texel(bed, i, j + 1u64), bed_texel(bed, i + 1u64, j + 1u64), fu),
+        fv,
+    )
+}
+
+/// Water at the scale of a model: ripples a hand wide instead of waves.
+fn mini_look(place: WorldPlace) -> game_water.WaterLook {
+    game_water.WaterLook {
+        calm: if place is .Town { 0.55 } else { 0.62 },
+        wind: 0.5, wind_deg: 35.0, wind_waves: 0.22, fetch: 0.05, shelter: 0.6, swell: 0.0,
+        shallow: 0x58b0a2u32, deep: 0x14536au32, absorb: 1.5,
+        surf_amplitude: 0.0, surf_run: 0.0, shore_foam: 0.0, sheet_amount: 0.0, wake_foam: 0.35,
+        caustics: 0.5, sand_grain: 0.0, reflection: 1.0, ring_life: 0.5,
+    }
+}
+
+fn mini_water(place: WorldPlace, bed: game_platform.DecodedImage, half: f32, level: f32) -> game_water.Water {
+    let map = game_water.WaterMap.build(128u64, -half, -half, half * 2.0f32, true) { x, z => bed_height(bed, x, z, half) }
+    // The rivers run towards the front of the table.
+    if !(place is .Town) { map.set_flow { x, z => (0.0f32, if bed_height(bed, x, z, half) < 0.0f32 { 0.2f32 } else { 0.0f32 }) } }
+    let field = game_water.WakeField.new(144u64, 0.0f32, 0.0f32, half * 2.0f32)
+    field.add_solid { x, z => bed_height(bed, x, z, half) > 0.0f32 }
+    field.keep = 0.3f32
+    field.speed = 0.9f32
+    field.foam_life = 0.9f32
+    let water = game_water.Water.new(mini_look(place), move map, move field)
+    water.level = level
+    water.view_range = 400.0f32
+    move water
+}
+
+// --- Motion ---
+
+/// The point `at` units along the path, and the way it runs there.
+fn Path.point(p: Path, at: f32) -> (math.Vec3, math.Vec3) {
+    let left = at
+    for i in 1u64..p.points.len() {
+        let step = p.points[i].sub(p.points[i - 1u64])
+        let len = step.length()
+        if left <= len || i + 1u64 == p.points.len() {
+            let t = if len > 1e-4f32 { world_clamp(left / len, 0.0f32, 1.0f32) } else { 0.0f32 }
+            return (p.points[i - 1u64].add(step.scale(t)), step)
+        }
+        left -= len
+    }
+    (math.Vec3.ZERO, math.Vec3.ZERO)
+}
+
+/// Turns `from` towards `to` the short way round.
+fn turn_to(from: f32, to: f32, share: f32) -> f32 {
+    let gap = (to - from + std.f32.PI).rem_euclid(std.f32.TAU) - std.f32.PI
+    from + gap * share
+}
+
+pub fn MiniWorld.step(mut w: MiniWorld, dt: f32, mut orbit: game_core.Orbit) {
+    w.time += dt
+    for i in 0u64..w.walkers.len() {
+        let p = w.walkers[i]
+        let length = w.paths[p.path].length
+        p.at += p.way * p.pace * dt
+        if p.at > length - 0.05f32 { p.way = -1.0f32 }
+        if p.at < 0.05f32 { p.way = 1.0f32 }
+        p.at = world_clamp(p.at, 0.0f32, length)
+        let (_, ahead) = w.paths[p.path].point(p.at)
+        p.yaw = turn_to(p.yaw, std.f32.atan2(ahead.x * p.way, ahead.z * p.way), world_clamp(dt * 6.0f32, 0.0f32, 1.0f32))
+        w.walkers[i] = p
+    }
+    for pool in mut w.pool { pool.water.step(dt) }
+    let share = 1.0f32 - (-dt * 5.0f32).exp()
+    orbit.focus = orbit.focus.add(w.goal.sub(orbit.focus).scale(share))
+}
+
+/// Moves the camera over the table by a drag in points.
+pub fn MiniWorld.pan(mut w: MiniWorld, orbit: game_core.Orbit, dx: f32, dy: f32) {
+    let k = orbit.distance * 0.0012f32
+    let (s, c) = orbit.yaw.sin_cos()
+    w.look_at(w.goal.x - (dx * c + dy * s) * k, w.goal.z + (dx * s - dy * c) * k)
+}
+
+fn MiniWorld.look_at(mut w: MiniWorld, x: f32, z: f32) {
+    w.goal.x = world_clamp(x, -9.0f32, 9.0f32)
+    w.goal.z = world_clamp(z, -7.5f32, 7.5f32)
+}
+
+/// A tap on the water makes rings. Anywhere else it brings that place to the middle.
+pub fn MiniWorld.tap(mut w: MiniWorld, ray: game_core.Ray) -> bool {
+    let .Some(hit) = game_core.ray_plane_y(ray, 0.0f32) else { return false }
+    for pool in mut w.pool {
+        if hit.x.abs() < 9.3f32 && hit.z.abs() < 8.2f32 && pool.water.map.sample(hit.x, hit.z, 9.0f32).bed < -0.03f32 {
+            pool.water.field.splash(hit.x, hit.z, 0.22f32, 0.16f32)
+            return true
+        }
+    }
+    w.look_at(hit.x, hit.z)
+    true
+}
+
+// --- Light ---
+
+/// The light of the hour as it falls on a model indoors: the sun never comes in so flat that the houses
+/// put each other in the dark, and the night is moonlit enough to see the roofs.
+pub fn model_light(s: game_core.AtmosphereSample) -> game_core.AtmosphereSample {
+    let y = s.sun_dir.y
+    let out = s
+    let up = game_water.ramp(-0.05f32, 0.02f32, y)
+    if up > 0.0f32 {
+        let flat = (s.sun_dir.x * s.sun_dir.x + s.sun_dir.z * s.sun_dir.z).sqrt()
+        let lifted = y + (1.0f32 - y) * 0.4f32 * up
+        let k = (1.0f32 - lifted * lifted).sqrt() / (if flat > 1e-3f32 { flat } else { 1e-3f32 })
+        out.sun_dir = math.Vec3.new(s.sun_dir.x * k, lifted, s.sun_dir.z * k)
+        if y > 0.0f32 { out.active_light_dir = out.sun_dir }
+    }
+    let low = game_water.ramp(-0.02f32, 0.1f32, y) * (1.0f32 - game_water.ramp(0.3f32, 0.7f32, y))
+    let night = 1.0f32 - game_water.ramp(-0.16f32, 0.03f32, y)
+    out.sun_intensity = s.sun_intensity * (1.0f32 + 0.55f32 * low)
+    out.sun_color = blend3(s.sun_color, [1.0f32, 0.82f32, 0.56f32], 0.6f32 * low)
+    out.moon_intensity = s.moon_intensity * 11.0f32
+    out.ambient_scale = s.ambient_scale + 0.75f32 * low + 2.3f32 * night
+    out.sky_horizon = blend3(s.sky_horizon, [0.62f32, 0.5f32, 0.42f32], 0.6f32 * low)
+    out.sky_zenith = blend3(s.sky_zenith, [0.035f32, 0.07f32, 0.19f32], night)
+    out.sky_horizon = blend3(out.sky_horizon, [0.05f32, 0.085f32, 0.18f32], night)
+    out.ground_color = blend3(s.ground_color, [0.03f32, 0.035f32, 0.06f32], night)
+    out
+}
+
+// --- Drawing ---
+
+/// Sends the water of this frame. The renderer has one water, which every scene shares.
+pub fn MiniWorld.upload_water(mut w: MiniWorld, detail: u32) needs { game_render.Scene3D } {
+    for pool in mut w.pool {
+        if !pool.shown {
+            pool.shown = true
+            pool.sent = 0u64
+            let size = game_water.DETAIL_SIZE.to_u32()
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_DETAIL, size, size, game_water.detail_texels())
+            let n = pool.water.map.n.to_u32()
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_MAP, n, n, pool.water.map.texels(1.0f32))
+            let none: [f32; 4] = [0.0f32; 4]
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, 1u32, 1u32, none)
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, 1u32, 1u32, none)
+        }
+        if pool.water.field.turn != pool.sent {
+            pool.sent = pool.water.field.turn
+            let n = pool.water.field.n.to_u32()
+            let texels = std.mem.take(mut pool.texels)
+            pool.water.field.write_texels(mut texels)
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, texels)
+            pool.texels = move texels
+        }
+        pool.water.quality = world_water_quality(detail)
+        game_render.Scene3D.set_water(pool.water.params())
+    }
+}
+
+/// Leaves the renderer's water to a scene that sends its own.
+pub fn MiniWorld.give_up(mut w: MiniWorld) {
+    for pool in mut w.pool { pool.shown = false }
+}
+
+/// Takes the water away again when another scene is on.
+pub fn MiniWorld.hide(mut w: MiniWorld) needs { game_render.Scene3D } {
+    for pool in mut w.pool {
+        if !pool.shown { return }
+        pool.shown = false
+        let none: Vec<f32> = []
+        game_render.Scene3D.set_water(none)
+    }
+}
+
+/// Strength of the lens that makes the model look small. See `Scene3D.set_lens`.
+pub fn MiniWorld.lens_strength(w: MiniWorld) -> f32 { if w.lens { 0.03f32 } else { 0.0f32 } }
+
+/// `night` runs from 0 by day to 1 after dark.
+pub fn MiniWorld.build(w: MiniWorld, night: f32, shadows: bool, mut insts: Vec<game_render.Scene3DInstance>) {
+    let cast: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
+    for part in w.parts {
+        if part.kind is .Water {
+            insts.push(solid(game_render.shape_with_mat(part.mesh, game_render.MAT_WATER_SURFACE),
+                [0.0f32, part.pos.y, 0.0f32], NO_TURN, FULL_SIZE, 0.1f32))
+            continue
+        }
+        let turn = if part.speed == 0.0f32 {
+            NO_TURN
+        } else {
+            math.Quat.from_axis_angle(part.axis, (w.time * part.speed).rem_euclid(std.f32.TAU))
+        }
+        let out = solid(game_render.shape_with_tex(part.mesh | cast, part.tex), [part.pos.x, part.pos.y, part.pos.z], turn, FULL_SIZE, part.rough)
+        out.color_rgba = game_core.rgba_from_rgb(part.tint)
+        // The land takes shadows and has nothing to cast one on.
+        if part.kind is .Ground { out.shape = game_render.shape_with_tex(part.mesh, part.tex) }
+        if part.kind is .Glow && night > 0.02f32 {
+            out.color_rgba = game_core.rgba_from_rgb(blend_rgb(part.tint, 0xffb45au32, night))
+            out.material[2] = 1.7f32 * night
+        }
+        insts.push(out)
+    }
+    for p in w.walkers { w.push_walker(p, cast, mut insts) }
+}
+
+fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let from = ((a >> shift) & 0xFFu32).to_f32()
+        let to = ((b >> shift) & 0xFFu32).to_f32()
+        out = out | (game_water.mix(from, to, t).round().to_u32() << shift)
+    }
+    out
+}
+
+const TUNICS: [u32; 6] = [0x3f6fb0u32, 0xb0413au32, 0x4f8a48u32, 0xc99a3cu32, 0x7a5a9au32, 0xd8cdb8u32]
+const HATS: [u32; 4] = [0x8a4a2cu32, 0x4a5a3au32, 0xc8a868u32, 0x3a3f4au32]
+
+/// One limb of a figure that stands at `foot`, moved and leaned in the figure's own space.
+fn limb(
+    mut insts: Vec<game_render.Scene3DInstance>, foot: math.Vec3, turn: math.Quat, shape: u32,
+    x: f32, y: f32, z: f32, lean: f32, scale: [f32; 3], rgb: u32,
+) {
+    let q = math.Quat.mul(turn, math.Quat.from_rotation_x(lean)).normalize_or_identity()
+    let at = foot.add(turn.mul_vec3(math.Vec3.new(x, y, z)))
+    let out = solid(shape, [at.x, at.y, at.z], q, scale, 0.85f32)
+    out.color_rgba = game_core.rgba_from_rgb(rgb)
+    insts.push(out)
+}
+
+/// A small figure in a tunic, about 0.4 high, some with a sack on the back.
+fn MiniWorld.push_walker(w: MiniWorld, p: Walker, cast: u32, mut insts: Vec<game_render.Scene3DInstance>) {
+    let (at, _) = w.paths[p.path].point(p.at)
+    let turn = math.Quat.from_rotation_y(p.yaw)
+    let stride = (p.at * 15.0f32).sin()
+    let bob = 0.008f32 * (1.0f32 - stride.abs())
+    // People keep to one side of the road, so that they pass each other.
+    let side = turn.mul_vec3(math.Vec3.new(0.09f32, 0.0f32, 0.0f32))
+    let foot = at.add(side)
+    foot.y += bob
+    let round = game_render.SHAPE_SPHERE | cast
+    let long = game_render.SHAPE_CAPSULE | cast
+    for s in [-1.0f32, 1.0f32] {
+        limb(mut insts, foot, turn, long, 0.028f32 * s, 0.065f32, 0.03f32 * stride * s, -0.5f32 * stride * s, [0.022f32, 0.05f32, 0.022f32], 0x4a3626u32)
+        limb(mut insts, foot, turn, long, 0.075f32 * s, 0.19f32, -0.03f32 * stride * s, 0.6f32 * stride * s, [0.018f32, 0.045f32, 0.018f32], TUNICS[p.dress % 6u64])
+    }
+    limb(mut insts, foot, turn, long, 0.0f32, 0.18f32, 0.0f32, 0.06f32, [0.058f32, 0.075f32, 0.05f32], TUNICS[p.dress % 6u64])
+    limb(mut insts, foot, turn, round, 0.0f32, 0.32f32, 0.005f32, 0.0f32, [0.045f32, 0.048f32, 0.045f32], 0xe0ac84u32)
+    limb(mut insts, foot, turn, round, 0.0f32, 0.352f32, -0.004f32, 0.0f32, [0.056f32, 0.026f32, 0.056f32], HATS[p.dress % 4u64])
+    if p.dress % 3u64 == 1u64 {
+        limb(mut insts, foot, turn, round, 0.0f32, 0.23f32, -0.075f32, 0.0f32, [0.062f32, 0.075f32, 0.05f32], 0xb99a68u32)
+    }
+}
+
+/// The lamps of the model, which burn after dark.
+pub fn MiniWorld.lamps(w: MiniWorld, night: f32) -> Vec<game_render.PointLight> {
+    let out: Vec<game_render.PointLight> = []
+    if night < 0.02f32 { return move out }
+    for l in w.lights {
+        if out.len() >= game_render.SCENE3D_MAX_POINT_LIGHTS.to_u64() { break }
+        out.push(game_render.PointLight.new(l[0], l[1], l[2], l[3], 1.0f32, 0.66f32, 0.32f32, 2.6f32 * night))
+    }
+    move out
+}

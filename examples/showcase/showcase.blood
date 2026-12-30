@@ -65,6 +65,8 @@ pub enum Msg {
     WorldToggleAutoCycle,
     WorldSetClouds(f32),
     WorldJump,
+    WorldStep(i32),
+    WorldToggleLens,
 
     // Water scenes
     WaterStep(i32),
@@ -279,6 +281,12 @@ priv fn apply_store_to_model(mut m: Model, store: game_platform.SaveStore) {
     if store.get_u32("pile_paint") is .Some(pp) {
         m.pile.paint = game_core.PaintMode.from_index(pp.to_u64())
     }
+    if store.get_u32("world_place") is .Some(wp) {
+        m.world.go(WorldPlace.from_index(wp.to_u64()))
+    }
+    if store.get_bool("world_lens") is .Some(wl) {
+        m.world.mini.lens = wl
+    }
     if store.get_bool("pile_sleeping") is .Some(ps) {
         m.pile.set_sleeping(ps)
     }
@@ -303,6 +311,8 @@ priv fn build_state_store(m: Model) -> game_platform.SaveStore {
     store.set_f32("pile_bounce", m.pile.bounce)
     store.set_u32("pile_paint", m.pile.paint.to_index().to_u32())
     store.set_bool("pile_sleeping", m.pile.sleeping)
+    store.set_u32("world_place", m.world.place.to_index().to_u32())
+    store.set_bool("world_lens", m.world.mini.lens)
     store
 }
 
@@ -682,7 +692,11 @@ pub fn apply_host_input(mut m: Model, inp: game_render.HostInput) needs { game_p
         }
         .World => {
             if inp.pan_x.abs() > 0.01f32 || inp.pan_y.abs() > 0.01f32 {
-                m.world.orbit_drag(inp.pan_x, inp.pan_y)
+                if m.world.place is .Villa {
+                    m.world.orbit_drag(inp.pan_x, inp.pan_y)
+                } else {
+                    m.world.mini.pan(m.world.orbit, inp.pan_x, inp.pan_y)
+                }
             }
             if (inp.pinch_scale - 1.0f32).abs() > 0.001f32 {
                 m.world.zoom_delta(inp.pinch_scale)
@@ -921,6 +935,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
 
     let lights: Vec<game_render.PointLight> = []
     let atmo = game_render.Scene3DAtmosphere.studio_default()
+    let lens = 0.0f32
     let (cam, vp) = match m.scene {
         .Pile => {
             lights = m.pile.point_lights()
@@ -941,7 +956,14 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             (ac, avp)
         }
         .World => {
-            m.world.pool.upload(m.detail.shown)
+            if m.world.place is .Villa {
+                m.world.pool.upload(m.detail.shown)
+            } else {
+                m.world.mini.open(m.world.place)
+                m.world.mini.load_next()
+                m.world.mini.upload_water(m.detail.shown)
+                lens = m.world.mini.lens_strength()
+            }
             let (wc, wvp, wa, wl) = m.world.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
             atmo = wa
             lights = move wl
@@ -961,15 +983,24 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
     }
     // Water 3D and World 3D share the renderer's water, so each sends its own again after the other.
     match m.scene {
-        .Water => m.world.pool.give_up()
-        .World => m.sea.give_up()
+        .Water => {
+            m.world.pool.give_up()
+            m.world.mini.give_up()
+        }
+        .World => {
+            m.sea.give_up()
+            if m.world.place is .Villa { m.world.mini.give_up() } else { m.world.pool.give_up() }
+        }
         _ => {
             m.world.pool.hide()
+            m.world.mini.hide()
             m.sea.hide()
         }
     }
     m.detail.apply(if m.scene is .Water { m.sea.scene_scale() } else { 1.0f32 })
     m.last_vp = vp
+    let (eye, focus, _) = game_core.camera_eye_and_basis(m.world.orbit, 1.0f32, m.vp_w, m.vp_h)
+    game_render.Scene3D.set_lens(eye.sub(focus).length(), lens)
 
     // Append active particles from the shared ParticlePool across all scenes.
     let p_count = m.particles.particles.len()
@@ -1098,6 +1129,7 @@ pub fn prepare_headless_scene(mut m: Model, scene: DemoScene) {
             let _ = m.arena.trigger_fire(mut m.mixer, m.chime_clip, mut m.particles, mut m.shake)
         }
         .World => {
+            m.world.place = .Village
             m.world.reset()
             m.world.set_preset(.GoldenHour)
         }
@@ -1116,6 +1148,12 @@ pub fn prepare_headless_world(mut m: Model, preset: game_core.TimePreset) {
     prepare_headless_scene(mut m, .World)
     m.world.set_preset(preset)
     m.world.tod.cloud_time = 2.4f32
+}
+
+/// Loads the rest of the model at once, for pictures that cannot wait for it.
+pub fn finish_world(mut m: Model) needs { game_render.Scene3D, game_platform.PlatformHost } {
+    m.world.mini.open(m.world.place)
+    while m.world.mini.loading() { m.world.mini.load_next() }
 }
 
 /// Configures one of the water scenes for headless renders.
@@ -1288,7 +1326,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
                 .World => {
                     m.world.reset()
-                    m.toasts.push("Plaza reset · Golden Hour", 0xffc857u32, 1.8f32)
+                    m.toasts.push("View reset", 0xffc857u32, 1.8f32)
                 }
                 .Lab => {
                     m.lab.orbit = game_core.Orbit {
@@ -1503,6 +1541,15 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .WorldSetClouds(cov) => {
             m.world.set_clouds(cov)
+        }
+        .WorldStep(by) => {
+            m.world.go(m.world.beside(by))
+            m.settings_dirty = true
+            game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
+        }
+        .WorldToggleLens => {
+            m.world.mini.lens = !m.world.mini.lens
+            m.settings_dirty = true
         }
         .WorldJump => {
             m.world.queue_jump()
@@ -1983,7 +2030,7 @@ priv fn scene_subtitle(m: Model) -> str {
         .Tilt => "Score ${m.tilt.score} · Best ${m.tilt.flow.best_score}"
         .Ortho => m.ortho.subtitle()
         .Arena => m.arena.subtitle()
-        .World => "${m.world.tod.formatted_clock()} · ${fps_s}"
+        .World => "${m.world.place.title()} · ${fps_s}"
         .Lab => "${m.lab.tab.title()} · ${fps_s}"
         .Water => "${m.sea.title()} · ${fps_s}"
     }
@@ -2075,6 +2122,10 @@ priv fn draw_tweaks_menu(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             game_hud.slider_row(mut v, st, "row_clouds", "Clouds: ${cl_pct}%",
                 m.world.tod.cloud_coverage, 0.0f32, 1.0f32, 0.05f32) { val => Msg.WorldSetClouds(val) }
             game_hud.toggle_row(mut v, st, "row_cycle", "Auto 24h cycle", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
+            if !(m.world.place is .Villa) {
+                game_hud.toggle_row(mut v, st, "row_lens", "Miniature lens", m.world.mini.lens, .WorldToggleLens)
+            }
+            v.text("row_credit", m.world.place.credit(), st.sub)
             game_hud.toggle_row(mut v, st, "row_music", "Ambience music", m.lab.music_playing, .ToggleMusic)
         } else if m.scene is .Water {
             draw_water_menu(m, mut v, st)
@@ -2447,13 +2498,21 @@ priv fn draw_bottom_dock(m: Model, mut v: ui.View<Msg>, st: game_hud.Styles) {
             let is_gold = h >= 16.5f32 && h < 19.0f32
             let is_night = h < 4.5f32 || h >= 21.0f32
             v.col("world_dock", ui.Box { w: .Fill, gap: 6.0f32, style: st.panel }) { mut v =>
+                v.row("wd_pick", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                    hug_btn(mut v, st, "wd_prev", "‹", false, .WorldStep(-1i32))
+                    v.col("wd_name", ui.Box { w: .Fill, gap: 2.0f32, align: .Center }) { mut v =>
+                        v.text("t", "${m.world.place.title()} · ${m.world.place.to_index() + 1u64}/${WORLD_PLACE_COUNT}", st.label)
+                        v.text("h", if m.world.place is .Villa { "Tap the fountain · Jump with the robot" } else { "Tap a place to go there · pinch to zoom" }, st.sub)
+                    }
+                    hug_btn(mut v, st, "wd_next", "›", false, .WorldStep(1i32))
+                }
                 v.row("w_presets", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
                     compact_btn(mut v, st, "wp_dawn", "Dawn", is_dawn, .WorldSetPreset(.Dawn))
                     compact_btn(mut v, st, "wp_noon", "Noon", is_noon, .WorldSetPreset(.Noon))
                     compact_btn(mut v, st, "wp_gold", "Golden", is_gold, .WorldSetPreset(.GoldenHour))
                     compact_btn(mut v, st, "wp_night", "Night", is_night, .WorldSetPreset(.Midnight))
                     compact_btn(mut v, st, "wp_auto", "24h", m.world.tod.auto_cycle, .WorldToggleAutoCycle)
-                    compact_btn(mut v, st, "wp_jmp", "Jump", false, .WorldJump)
+                    if m.world.place is .Villa { compact_btn(mut v, st, "wp_jmp", "Jump", false, .WorldJump) }
                 }
                 game_hud.slider_row(
                     mut v,

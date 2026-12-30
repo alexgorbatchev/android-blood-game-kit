@@ -1,0 +1,28 @@
+picture table.jpg
+mesh book_0.mesh
+ground 0 0 0.85 ffffff
+picture book_1.jpg
+picture book_2.jpg
+picture book_3.jpg
+mesh book_1.mesh
+glow 1 2 0.3 ffffff
+mesh book_2.mesh
+solid 2 3 0.7 ffffff
+mesh book_3.mesh
+spin 3 1 0.85 -6.8624 1.2308 5.1392 0.0000 0.0000 -1.0000 0.6300
+mesh book_4.mesh
+spin 4 1 0.85 0.7058 0.4210 2.9779 1.0000 0.0000 0.0000 0.6300
+mesh book_5.mesh
+solid 5 1 0.88 ffffff
+mesh book_6.mesh
+solid 6 1 0.88 ffffff
+mesh book_7.mesh
+solid 7 2 0.18 ffffff
+mesh book_8.mesh
+water 8 book_bed.png 7.2 0
+mesh book_9.mesh
+ground 9 -1 0.9 3f8f9c
+light -2.700 1.150 -3.000 3.38
+light -2.700 1.150 -0.600 3.12
+light 3.400 1.150 -0.900 3.38
+light 1.900 1.150 4.200 3.38
