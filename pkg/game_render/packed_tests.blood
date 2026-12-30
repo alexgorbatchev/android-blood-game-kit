@@ -1,0 +1,60 @@
+namespace game_render
+
+fn put_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+}
+
+/// One triangle in a box from (-1, 0, 2) to (3, 8, 4), its uvs from 0 to 2.
+fn packed_triangle() -> Vec<u8> {
+    let out: Vec<u8> = [0x42u8, 0x4Bu8, 0x4Du8, 0x31u8]
+    push_u32_le(mut out, 3u32)
+    push_u32_le(mut out, 3u32)
+    let head: [f32; 10] = [-1.0, 0.0, 2.0, 4.0, 8.0, 2.0, 0.0, 0.0, 2.0, 2.0]
+    for v in head { push_u32_le(mut out, v.to_bits()) }
+    // Position, folded normal, uv: up, along x, straight down.
+    let corners: [[u32; 7]; 3] = [
+        [0, 0, 0, 127, 127, 0, 0],
+        [65535, 0, 65535, 254, 127, 65535, 0],
+        [0, 65535, 0, 254, 254, 0, 65535],
+    ]
+    for c in corners {
+        for k in 0u64..3u64 { put_u16(mut out, c[k]) }
+        out.push(c[3].to_u8())
+        out.push(c[4].to_u8())
+        put_u16(mut out, c[5])
+        put_u16(mut out, c[6])
+    }
+    for i in [0u32, 1u32, 2u32] { put_u16(mut out, i) }
+    move out
+}
+
+test "a packed mesh comes back in its own box" {
+    let bytes = packed_triangle()
+    let .Some(mesh) = load_packed_mesh(bytes) else { assert false; return }
+    assert mesh.0.len() == 3u64
+    assert mesh.1.len() == 3u64
+    let a = mesh.0[0]
+    let b = mesh.0[1]
+    let c = mesh.0[2]
+    assert approx(a.pos[0], -1.0f32) && approx(a.pos[1], 0.0f32) && approx(a.pos[2], 2.0f32)
+    assert approx(b.pos[0], 3.0f32) && approx(b.pos[2], 4.0f32) && approx(b.uv[0], 2.0f32)
+    assert approx(c.pos[1], 8.0f32) && approx(c.uv[1], 2.0f32)
+    assert approx(a.normal[1], 1.0f32)
+    assert approx(b.normal[0], 1.0f32)
+    assert approx(c.normal[1], -1.0f32)
+    assert mesh.1[2] == 2u16
+}
+
+test "a damaged packed mesh is refused" {
+    let whole = packed_triangle()
+    assert load_packed_mesh(whole).is_some()
+    assert load_packed_mesh(whole[0u64..(whole.len() - 1u64)]).is_none()
+    assert load_packed_mesh(whole[0u64..20u64]).is_none()
+    let other_mark = whole.clone()
+    other_mark[0] = 0u8
+    assert load_packed_mesh(other_mark).is_none()
+    let outside = whole.clone()
+    outside[whole.len() - 2u64] = 3u8
+    assert load_packed_mesh(outside).is_none()
+}

@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <pthread.h>
@@ -366,7 +367,24 @@ static bool resolve_asset_file(
             return true;
         }
     }
-    return false;
+
+    // What only one of the example apps needs lies beside its Android entrypoint, where packaging finds it.
+    char pattern[PLATFORM_BUF_LEN];
+    n = snprintf(pattern, sizeof(pattern), "examples/*_android/assets/%s", clean);
+    if (n <= 0 || (size_t)n >= sizeof(pattern)) return false;
+    glob_t hits;
+    bool ok = false;
+    if (glob(pattern, 0, NULL, &hits) == 0) {
+        struct stat st;
+        for (size_t i = 0u; i < hits.gl_pathc && !ok; i++) {
+            if (strlen(hits.gl_pathv[i]) >= PLATFORM_BUF_LEN || stat(hits.gl_pathv[i], &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            snprintf(found_out, PLATFORM_BUF_LEN, "%s", hits.gl_pathv[i]);
+            if (st_out) *st_out = st;
+            ok = true;
+        }
+    }
+    globfree(&hits);
+    return ok;
 }
 
 int64_t game_host_asset_size(const uint8_t *path, size_t path_len) {

@@ -29,7 +29,7 @@ layout(set = 0, binding = 6) uniform sampler2D u_ssr_blur;
 layout(set = 0, binding = 7) uniform sampler2D u_ssgi_blur;
 
 layout(push_constant) uniform TonemapPc {
-    vec4 sun_uv_strength; // xy = projected sun UV, z = god-ray weight, w = unused
+    vec4 sun_uv_strength; // xy = projected sun UV, z = god-ray weight, w = focus and strength of the lens as half floats
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -132,13 +132,46 @@ float hash21(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+// Radius of the blur at `z` units from the camera: nothing near the focus (`lens.x`), then more and more.
+float lens_blur(float z, vec2 lens) {
+    return min(lens.y * max(abs(z - lens.x) - 0.05 * lens.x, 0.0) / max(z, 1e-3), 0.012);
+}
+
+float view_z(float depth) {
+    return 1.0 / max(ubo.inv_view_proj[2].w * depth + ubo.inv_view_proj[3].w, 1e-6);
+}
+
 void main() {
     uint flags = floatBitsToUint(ubo.eye_and_flags.w);
     uint rot = flags & 3u;
 
     vec4 scene = texture(u_hdr_color, v_uv);
-    vec3 hdr = max(scene.rgb, vec3(0.0));
     float depth = texture(u_depth, v_uv).r;
+    vec2 lens = unpackHalf2x16(floatBitsToUint(pc.sun_uv_strength.w));
+    if (lens.y > 0.0) {
+        // The blur is measured in shares of the shorter side of the screen.
+        float pixel = max(ubo.screen_params.x, ubo.screen_params.y);
+        vec2 side = ubo.screen_params.xy / pixel;
+        float r0 = lens_blur(view_z(depth), lens);
+        if (r0 > 0.6 * pixel) {
+            int taps = (flags & 256u) != 0u ? 7 : 14;
+            float turn = ign_noise(gl_FragCoord.xy) * 6.2831853;
+            vec3 sum = scene.rgb;
+            float total = 1.0;
+            for (int i = 0; i < taps; i++) {
+                float a = turn + float(i) * 2.3999632;
+                float d = r0 * sqrt((float(i) + 0.5) / float(taps));
+                vec2 at = v_uv + vec2(cos(a), sin(a)) * d * side;
+                // What is sharp there stays there.
+                float r = lens_blur(view_z(textureLod(u_depth, at, 0.0).r), lens);
+                float w = clamp((r - d) / pixel + 1.0, 0.0, 1.0);
+                sum += textureLod(u_hdr_color, at, 0.0).rgb * w;
+                total += w;
+            }
+            scene.rgb = sum / total;
+        }
+    }
+    vec3 hdr = max(scene.rgb, vec3(0.0));
     vec3 ao_cs_d = texture(u_gtao, v_uv).rgb;
     float ao = ao_cs_d.r;
     float contact_vis = ao_cs_d.g;
@@ -253,7 +286,7 @@ void main() {
     // Subtle optical edge chromatic aberration (reuses already-fetched `scene.rb`, saving 2 full-res fetches)
     vec2 rad_dir = v_uv - 0.5;
     float rad2 = dot(rad_dir, rad_dir);
-    if (rad2 > 0.03) {
+    if (rad2 > 0.03 && !(lens.y > 0.0)) {
         vec2 ca_off = rad_dir * (0.70 * rad2) * ubo.screen_params.xy;
         float dr = max(texture(u_hdr_color, v_uv + ca_off).r, 0.0) - max(scene.r, 0.0);
         float db = max(texture(u_hdr_color, v_uv - ca_off).b, 0.0) - max(scene.b, 0.0);

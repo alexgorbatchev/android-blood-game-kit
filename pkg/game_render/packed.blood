@@ -1,0 +1,65 @@
+namespace game_render
+
+/// Bytes before the vertices: the mark `BKM1`, both counts, and the box of positions and of uvs.
+const PACKED_HEAD: u64 = 52u64
+const PACKED_VERTEX: u64 = 12u64
+
+fn u16_at(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) }
+
+fn u32_at(bytes: [u8], at: u64) -> u32 { u16_at(bytes, at) | (u16_at(bytes, at + 2u64) << 16u32) }
+
+/// Undoes the fold of a unit vector onto a square. `y` points out of the square's middle.
+fn unfold_normal(a: f32, b: f32) -> [f32; 3] {
+    let x = a
+    let z = b
+    let y = 1.0f32 - a.abs() - b.abs()
+    if y < 0.0f32 {
+        x = (1.0f32 - b.abs()) * (if a >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+        z = (1.0f32 - a.abs()) * (if b >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+    }
+    normalize3_or([x, y, z], [0.0f32, 1.0f32, 0.0f32])
+}
+
+/// Reads a mesh that `scripts/miniatures/bake.py` wrote: twelve bytes a vertex and 16-bit indices, a
+/// third of what the renderer takes. `.None` when the bytes are cut short or point outside the mesh.
+pub fn load_packed_mesh(bytes: [u8]) -> Option<(Vec<Scene3DVertex>, Vec<u16>)> {
+    if bytes.len() < PACKED_HEAD || u32_at(bytes, 0u64) != 0x314D4B42u32 { return .None }
+    let count = u32_at(bytes, 4u64).to_u64()
+    let index_count = u32_at(bytes, 8u64).to_u64()
+    if count == 0u64 || count > 65535u64 || index_count == 0u64 || index_count % 3u64 != 0u64 { return .None }
+    let first_index = PACKED_HEAD + count * PACKED_VERTEX
+    if bytes.len() != first_index + index_count * 2u64 { return .None }
+
+    let head: [f32; 10] = [0.0f32; 10]
+    for i in 0u64..10u64 {
+        head[i] = std.f32.from_bits(u32_at(bytes, 12u64 + i * 4u64))
+        if !head[i].is_finite() { return .None }
+    }
+    let share = 1.0f32 / 65535.0f32
+    let verts: Vec<Scene3DVertex> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let at = PACKED_HEAD + i * PACKED_VERTEX
+        verts.push(Scene3DVertex {
+            pos: [
+                head[0] + head[3] * u16_at(bytes, at).to_f32() * share,
+                head[1] + head[4] * u16_at(bytes, at + 2u64).to_f32() * share,
+                head[2] + head[5] * u16_at(bytes, at + 4u64).to_f32() * share,
+            ],
+            normal: unfold_normal(
+                bytes[at + 6u64].to_f32() / 127.0f32 - 1.0f32,
+                bytes[at + 7u64].to_f32() / 127.0f32 - 1.0f32,
+            ),
+            uv: [
+                head[6] + head[8] * u16_at(bytes, at + 8u64).to_f32() * share,
+                head[7] + head[9] * u16_at(bytes, at + 10u64).to_f32() * share,
+            ],
+        })
+    }
+    let inds: Vec<u16> = Vec.with_capacity(index_count)
+    for i in 0u64..index_count {
+        let index = u16_at(bytes, first_index + i * 2u64)
+        if index.to_u64() >= count { return .None }
+        inds.push(index.to_u16())
+    }
+    .Some((move verts, move inds))
+}

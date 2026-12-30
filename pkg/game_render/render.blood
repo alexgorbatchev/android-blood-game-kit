@@ -159,6 +159,9 @@ extern service Scene3D {
     fn set_atmosphere(atmo: Scene3DAtmosphere) = "game_render_set_atmosphere"
     /// Share of the screen's resolution at which the scene is drawn, 0.25..1. The interface stays sharp.
     fn set_scale(scale: f32) = "game_render_set_scale"
+    /// The lens of a miniature: sharp at `focus` units from the camera, softer nearer and further. Around
+    /// 0.02 looks like a model on a table; 0 turns it off, which is how a scene starts.
+    fn set_lens(focus: f32, strength: f32) = "game_render_set_lens"
     /// `DETAIL_AUTO`, or a step from 1 (least) to `DETAIL_FULL` that is held whatever it costs.
     fn set_detail(step: u32) = "game_render_set_detail"
     /// The step the scene is drawn at now, 1..`DETAIL_FULL`.

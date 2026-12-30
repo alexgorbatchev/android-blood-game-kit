@@ -137,7 +137,7 @@ typedef struct VkChosenFormat {
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
-    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBindDescriptorSets) \
+    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBlitImage) X(CmdBindDescriptorSets) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) \
     X(CmdWriteTimestamp) X(GetQueryPoolResults)
 
@@ -2342,7 +2342,7 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
             .CmdBindVertexBuffers = r->vk.CmdBindVertexBuffers,
             .CmdBindIndexBuffer = r->vk.CmdBindIndexBuffer, .CmdDrawIndexed = r->vk.CmdDrawIndexed,
             .CmdClearAttachments = r->vk.CmdClearAttachments,
-            .CmdPipelineBarrier = r->vk.CmdPipelineBarrier, .CmdCopyBufferToImage = r->vk.CmdCopyBufferToImage,
+            .CmdPipelineBarrier = r->vk.CmdPipelineBarrier, .CmdCopyBufferToImage = r->vk.CmdCopyBufferToImage, .CmdBlitImage = r->vk.CmdBlitImage,
         };
         r->scene3d = scene3d_vk_create(r->phys_device, r->device, &r->mem_props, &sfns, r->pipeline_cache);
         if (r->scene3d == NULL) goto fail;

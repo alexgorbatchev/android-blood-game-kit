@@ -504,6 +504,8 @@ static CpuTexSlot g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
 static float g_render_scale = 1.0f;
+static float g_lens_focus = 0.0f;
+static float g_lens_strength = 0.0f;
 // Outlives the renderer, so that a slow phone does not have to find its level again.
 static RenderLoad g_load = RENDER_LOAD_INIT;
 
@@ -579,6 +581,23 @@ uint32_t game_render_status(void) { return g_status; }
 void game_render_set_scale(float scale) {
     if (!(scale > 0.0f)) return;
     g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
+}
+
+// The lens of a miniature: sharp at `focus` units from the camera and softer the further away from there.
+// 0 turns it off.
+void game_render_set_lens(float focus, float strength) {
+    const bool on = isfinite(focus) && isfinite(strength) && focus > 0.0f && strength > 0.0f;
+    g_lens_focus = on ? fminf(focus, 1000.0f) : 0.0f;
+    g_lens_strength = on ? fminf(strength, 1.0f) : 0.0f;
+}
+
+// Both values as half floats in the bits of one float, for the last pass.
+static float s3d_lens_bits(void) {
+    if (!(g_lens_strength > 0.0f)) return 0.0f;
+    const uint32_t bits = ((uint32_t)s3d_half_from_float(g_lens_strength) << 16) | s3d_half_from_float(g_lens_focus);
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
 }
 
 // 0 lets the measured frame times choose; 1..RENDER_LEVELS holds a step, the last one being all detail.
@@ -2229,6 +2248,8 @@ static void s3d_retire_gpu_tex(Scene3DVk *s, uint32_t fi, GpuTex *gt) {
     *gt = (GpuTex){ .set = set, .spare_set = spare };
 }
 
+static uint32_t s3d_mip_side(uint32_t side, uint32_t mip) { return (side >> mip) ? side >> mip : 1u; }
+
 static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, uint32_t slot, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t gen) {
     GpuTex *gt = &s->textures[slot];
     if (gt->generation == gen && gt->image != VK_NULL_HANDLE) return true;
@@ -2240,10 +2261,14 @@ static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, ui
     memcpy(mapped, rgba, (size_t)bytes);
     s->vk.UnmapMemory(s->device, gt->stage_mem);
 
-    if (!s3d_create_image_2d(s, w, h, 1u, 1u, 0u, VK_FORMAT_R8G8B8A8_SRGB,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &gt->image, &gt->mem) ||
+    // Large pictures shimmer from afar without smaller copies of themselves. Small ones, such as the sheet of
+    // sprites, have pictures side by side that would run into each other.
+    uint32_t mips = 1u;
+    if (w >= 256u && h >= 256u) while (((w > h ? w : h) >> mips) != 0u) mips++;
+    if (!s3d_create_image_2d(s, w, h, mips, 1u, 0u, VK_FORMAT_R8G8B8A8_SRGB,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &gt->image, &gt->mem) ||
         !s3d_create_view(s, gt->image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB,
-            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &gt->view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, mips, 0u, 1u, &gt->view)) {
         s3d_free_gpu_tex(s, gt); return false;
     }
 
@@ -2252,7 +2277,7 @@ static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, ui
         .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = gt->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        .image = gt->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, mips, 0u, 1u },
     };
     s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0u, 0u, NULL, 0u, NULL, 1u, &to_dst);
@@ -2263,18 +2288,53 @@ static bool s3d_sync_tex_slot(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, ui
     };
     s->vk.CmdCopyBufferToImage(cmd, gt->stage, gt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
 
-    const VkImageMemoryBarrier to_read = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = gt->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
-    };
-    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        0u, 0u, NULL, 0u, NULL, 1u, &to_read);
+    // Each level is drawn from the one before it, which then waits to be read.
+    for (uint32_t m = 0u; m < mips; m++) {
+        const bool last = m + 1u == mips;
+        const VkImageMemoryBarrier written = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = last ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = last ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = gt->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, 0u, 1u },
+        };
+        s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            last ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &written);
+        if (last) break;
+        const VkImageBlit blit = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, m, 0u, 1u },
+            .srcOffsets = { { 0, 0, 0 }, { (int32_t)s3d_mip_side(w, m), (int32_t)s3d_mip_side(h, m), 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, m + 1u, 0u, 1u },
+            .dstOffsets = { { 0, 0, 0 }, { (int32_t)s3d_mip_side(w, m + 1u), (int32_t)s3d_mip_side(h, m + 1u), 1 } },
+        };
+        s->vk.CmdBlitImage(cmd, gt->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            gt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_LINEAR);
+    }
+    if (mips > 1u) {
+        const VkImageMemoryBarrier to_read = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = gt->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, mips - 1u, 0u, 1u },
+        };
+        s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &to_read);
+    }
+
+    // The copy that the GPU reads from goes as soon as this frame is over: a large picture takes 16 MB.
+    GpuTex copied = { .stage = gt->stage, .stage_mem = gt->stage_mem };
+    Retired *r = &s->retired[fi];
+    gt->stage = VK_NULL_HANDLE;
+    gt->stage_mem = VK_NULL_HANDLE;
+    // Without room on the list it stays with the picture and goes when that does.
+    S3D_RETIRE(r->textures, r->tex_count, r->tex_cap, copied, (gt->stage = copied.stage, gt->stage_mem = copied.stage_mem));
 
     const VkDescriptorImageInfo dii = {
-        .sampler = s->linear_sampler, .imageView = gt->view,
+        .sampler = mips > 1u ? s->pbr_sampler : s->linear_sampler, .imageView = gt->view,
         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
     const VkWriteDescriptorSet wr = {
@@ -5282,7 +5342,7 @@ void scene3d_vk_record(
     // =========================================================================
     {
         // Project sun direction into rotated screen UV for Golden Hour crepuscular god-rays (exact Metal parity)
-        float sun_pc[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
+        float sun_pc[4] = { 0.5f, 0.5f, 0.0f, s3d_lens_bits() };
         if (draw_sky && g_atmo.sun_dir_intensity[3] > 0.2f &&
             g_atmo.sun_dir_intensity[1] < 0.35f && g_atmo.sun_dir_intensity[1] > -0.04f) {
             float sx = g_atmo.sun_dir_intensity[0];
@@ -5330,7 +5390,6 @@ void scene3d_vk_record(
                         sun_pc[0] = su;
                         sun_pc[1] = sv;
                         sun_pc[2] = elev_fade * align_fade * sun_i;
-                        sun_pc[3] = 0.0f;
                     }
                 }
             }

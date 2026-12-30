@@ -158,6 +158,7 @@ typedef struct Scene3DVkFns {
     PFN_vkCmdClearAttachments CmdClearAttachments;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
     PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+    PFN_vkCmdBlitImage CmdBlitImage;
 } Scene3DVkFns;
 
 Scene3DVk *scene3d_vk_create(
@@ -208,6 +209,7 @@ void game_render_set(const Scene3DCamera *cam, const Scene3DInstance *insts, siz
 void game_render_set_lights(const Scene3DPointLight *lights, size_t count);
 void game_render_set_atmosphere(const Scene3DAtmosphere *atmo);
 void game_render_set_scale(float scale);
+void game_render_set_lens(float focus, float strength);
 void game_render_set_detail(uint32_t step);
 uint32_t game_render_detail(void);
 void game_render_clear(void);

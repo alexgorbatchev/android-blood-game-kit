@@ -223,6 +223,8 @@ static CpuMesh g_cpu_meshes[SCENE3D_MAX_MESHES];
 static CpuWaterTex g_cpu_water_tex[SCENE3D_WATER_TEXTURES];
 static float g_water_params[SCENE3D_WATER_PARAMS];
 static float g_render_scale = 1.0f;
+static float g_lens_focus = 0.0f;
+static float g_lens_strength = 0.0f;
 static uint32_t g_detail_level = 0u;
 static bool mac_cut(uint32_t cut) { return (k_render_levels[g_detail_level].cuts & cut) != 0u; }
 // The parameters that the passes depend on: z of slot 13, x of slot 14, y and z of slot 33 in water_shared.glsl.
@@ -416,6 +418,23 @@ uint32_t game_render_status(void) { return 1u; }
 void game_render_set_scale(float scale) {
     if (!(scale > 0.0f)) return;
     g_render_scale = fminf(fmaxf(scale, 0.25f), 1.0f);
+}
+
+// The lens of a miniature: sharp at `focus` units from the camera and softer the further away from there.
+// 0 turns it off.
+void game_render_set_lens(float focus, float strength) {
+    const bool on = isfinite(focus) && isfinite(strength) && focus > 0.0f && strength > 0.0f;
+    g_lens_focus = on ? fminf(focus, 1000.0f) : 0.0f;
+    g_lens_strength = on ? fminf(strength, 1.0f) : 0.0f;
+}
+
+// Both values as half floats in the bits of one float, for the last pass.
+static float mac_lens_bits(void) {
+    if (!(g_lens_strength > 0.0f)) return 0.0f;
+    const uint32_t bits = ((uint32_t)half_from_float(g_lens_strength) << 16) | half_from_float(g_lens_focus);
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
 }
 
 // A Mac keeps all detail unless a step is held.
@@ -3347,7 +3366,7 @@ fragment MainFsOut main_fs(
 }
 
 struct CompositePc {
-    float4 sun_uv_str; // xy = sun UV, z = god-ray weight, w = unused
+    float4 sun_uv_str; // xy = sun UV, z = god-ray weight, w = focus and strength of the lens as half floats
 };
 
 // --- Pass 5: Half-Res Horizon GTAO + 6-Tap Screen-Space Contact Shadows + Bilateral Blur ---
@@ -4020,6 +4039,11 @@ inline float3 agx_punchy_tonemap(float3 col) {
     return pow(clamp(v, 0.0f, 1.0f), float3(2.2f));
 }
 
+// Radius of the blur at `z` units from the camera: nothing near the focus (`lens.x`), then more and more.
+inline float lens_blur(float z, float2 lens) {
+    return min(lens.y * max(abs(z - lens.x) - 0.05f * lens.x, 0.0f) / max(z, 1e-3f), 0.012f);
+}
+
 fragment float4 composite_fs(
     FsQuadOut in [[stage_in]],
     constant FrameUbo &ubo [[buffer(2)]],
@@ -4037,8 +4061,34 @@ fragment float4 composite_fs(
     float2 uv = in.uv;
     uint pc_flags = as_type<uint>(ubo.eye_and_flags.w);
     float4 scene = hdr_tex.sample(lin_samp, uv);
-    float3 hdr = max(scene.rgb, float3(0.0f));
     float depth = depth_tex.sample(pt_samp, uv);
+    float2 lens = float2(as_type<half2>(as_type<uint>(pc.sun_uv_str.w)));
+    if (lens.y > 0.0f) {
+        float m23 = ubo.inv_view_proj[2].w, m33 = ubo.inv_view_proj[3].w;
+        // The blur is measured in shares of the shorter side of the screen.
+        float2 side = ubo.screen_params.xy / max(ubo.screen_params.x, ubo.screen_params.y);
+        float pixel = max(ubo.screen_params.x, ubo.screen_params.y);
+        float r0 = lens_blur(fast_view_z(depth, m23, m33, true, 1.0f), lens);
+        if (r0 > 0.6f * pixel) {
+            bool simple = (pc_flags & 256u) != 0u;
+            int taps = simple ? 7 : 14;
+            float turn = ign_noise(in.position.xy) * 6.2831853f;
+            float3 sum = scene.rgb;
+            float total = 1.0f;
+            for (int i = 0; i < taps; i++) {
+                float a = turn + float(i) * 2.3999632f;
+                float d = r0 * sqrt((float(i) + 0.5f) / float(taps));
+                float2 at = uv + float2(cos(a), sin(a)) * d * side;
+                // What is sharp there stays there.
+                float r = lens_blur(fast_view_z(depth_tex.sample(pt_samp, at), m23, m33, true, 1.0f), lens);
+                float w = clamp((r - d) / pixel + 1.0f, 0.0f, 1.0f);
+                sum += hdr_tex.sample(lin_samp, at).rgb * w;
+                total += w;
+            }
+            scene.rgb = sum / total;
+        }
+    }
+    float3 hdr = max(scene.rgb, float3(0.0f));
     float2 ao_cs = ao_tex.sample(lin_samp, uv).rg;
     float bloom_strength = clamp(ubo.atmo_gnd_amb_bloom.w, 0.0f, 2.0f);
     float3 bloom = (bloom_strength > 0.001f) ? max(bloom_tex.sample(lin_samp, uv).rgb, float3(0.0f)) : float3(0.0f);
@@ -4146,7 +4196,7 @@ fragment float4 composite_fs(
     // Subtle optical edge chromatic aberration (reuses already-fetched `scene.rb`, saving 2 full-res fetches)
     float2 rad_dir = uv - 0.5f;
     float rad2 = dot(rad_dir, rad_dir);
-    if (rad2 > 0.03f) {
+    if (rad2 > 0.03f && !(lens.y > 0.0f)) {
         float2 ca_off = rad_dir * (0.70f * rad2) * ubo.screen_params.xy;
         float dr = max(hdr_tex.sample(lin_samp, uv + ca_off).r, 0.0f) - max(scene.r, 0.0f);
         float db = max(hdr_tex.sample(lin_samp, uv - ca_off).b, 0.0f) - max(scene.b, 0.0f);
@@ -4833,6 +4883,7 @@ static bool ensure_metal(void) {
     MTLSamplerDescriptor *lsd = [MTLSamplerDescriptor new];
     lsd.minFilter = MTLSamplerMinMagFilterLinear;
     lsd.magFilter = MTLSamplerMinMagFilterLinear;
+    lsd.mipFilter = MTLSamplerMipFilterLinear;
     lsd.sAddressMode = MTLSamplerAddressModeRepeat;
     lsd.tAddressMode = MTLSamplerAddressModeRepeat;
     g_linear_samp = [g_dev newSamplerStateWithDescriptor:lsd];
@@ -5058,10 +5109,20 @@ static void sync_metal_resources(void) {
         if (g_cpu_tex[t].gen == g_tex_gen[t]) continue;
         g_tex[t] = nil;
         if (g_cpu_tex[t].rgba && g_cpu_tex[t].w > 0u && g_cpu_tex[t].h > 0u) {
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:g_cpu_tex[t].w height:g_cpu_tex[t].h mipmapped:NO];
+            // Large pictures shimmer from afar without smaller copies of themselves. Small ones, such as the
+            // sheet of sprites, have pictures side by side that would run into each other.
+            const BOOL mips = g_cpu_tex[t].w >= 256u && g_cpu_tex[t].h >= 256u;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:g_cpu_tex[t].w height:g_cpu_tex[t].h mipmapped:mips];
             td.usage = MTLTextureUsageShaderRead;
             g_tex[t] = [g_dev newTextureWithDescriptor:td];
             [g_tex[t] replaceRegion:MTLRegionMake2D(0, 0, g_cpu_tex[t].w, g_cpu_tex[t].h) mipmapLevel:0 withBytes:g_cpu_tex[t].rgba bytesPerRow:g_cpu_tex[t].w * 4u];
+            if (mips) {
+                id<MTLCommandBuffer> mcb = [g_queue commandBuffer];
+                id<MTLBlitCommandEncoder> menc = [mcb blitCommandEncoder];
+                [menc generateMipmapsForTexture:g_tex[t]];
+                [menc endEncoding];
+                [mcb commit];
+            }
         }
         g_tex_gen[t] = g_cpu_tex[t].gen;
     }
@@ -6510,7 +6571,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 7: Final Composite + SSGI + SSR + AgX Punchy Tone Mapping + Optical Post -> RGBA8 ---
         {
-            float sun_pc[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
+            float sun_pc[4] = { 0.5f, 0.5f, 0.0f, mac_lens_bits() };
             if (draw_sky && g_atmo.sun_dir_intensity[3] > 0.2f &&
                 g_atmo.sun_dir_intensity[1] < 0.35f && g_atmo.sun_dir_intensity[1] > -0.04f) {
                 float sx = g_atmo.sun_dir_intensity[0], sy = g_atmo.sun_dir_intensity[1], sz = g_atmo.sun_dir_intensity[2];
