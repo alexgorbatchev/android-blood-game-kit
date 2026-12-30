@@ -2577,7 +2577,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                     draw_tweaks_menu(m, mut v, st)
                 }
 
-                if m.show_stats {
+                if m.show_stats && m.updates.leaves_room_for_stats(m.menu_open) {
                     let eng = match m.scene {
                         .Pile => "fletch_physics3d 0.1"
                         .Tilt => "FollowCamera + Sensors"

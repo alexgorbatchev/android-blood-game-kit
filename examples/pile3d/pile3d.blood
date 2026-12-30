@@ -829,7 +829,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             }
         }
 
-        if m.show_stats {
+        if m.show_stats && m.updates.leaves_room_for_stats(m.menu_open) {
             game_hud.nerd_stats(mut v, m.stats, m.chip, "fletch_physics3d 0.1", m.menu_open)
         }
 

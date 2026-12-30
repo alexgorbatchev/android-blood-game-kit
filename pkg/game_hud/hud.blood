@@ -486,6 +486,12 @@ pub fn Updates.should_show_card(u: Updates) -> bool {
     u.state.has_update() && !u.is_dismissed()
 }
 
+/// Whether the stats panel leaves enough of a phone's screen for the rest. An open menu and an
+/// update card fill it, and the panel would push the card's buttons off the bottom.
+pub fn Updates.leaves_room_for_stats(u: Updates, menu_open: bool) -> bool {
+    !(menu_open && u.should_show_card())
+}
+
 /// Returns true if dismissing should also cancel an in-progress download/install attempt.
 pub fn Updates.dismiss(mut u: Updates) -> bool {
     let should_cancel = match u.state {

@@ -28,6 +28,16 @@ test "updates dismiss suppresses only the declined version and reports cancel ne
     assert !u.dismiss()
 }
 
+test "stats give way only when the menu and an update card are both open" {
+    let u = Updates.new()
+    assert u.leaves_room_for_stats(true)
+    u.state = android_updater_kit.decode_state(1, 0, 0i64, 1024i64, "0.2.0", "Faster", "")
+    assert u.leaves_room_for_stats(false)
+    assert !u.leaves_room_for_stats(true)
+    assert !u.dismiss()
+    assert u.leaves_room_for_stats(true)
+}
+
 test "update_reason_text returns non-empty human copy for every reason" {
     let reasons: [android_updater_kit.Reason; 7] = [
         .Network, .Storage, .Damaged, .Rejected, .Blocked, .Incompatible, .System
