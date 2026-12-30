@@ -513,16 +513,17 @@ void eval_procedural_material(
         roughness = clamp(mix(0.42, 0.84, 0.35 * (1.0 - vein) + 0.25 * pores + 0.15 * fine + 0.25 * weather), 0.42, 0.84);
         roughness = mix(roughness, 0.90, mortar);
 
-        // Unmistakable wet stone on inner basin curb + top splash lip, 36cm pedestal capillary zone & patio step seam
+        // Unmistakable wet stone on inner basin curb, 36cm pedestal capillary zone & patio step seam
         float wet_band = 0.0;
         float box_r = max(abs(wp.x), abs(wp.z));
-        if (box_r < 2.26 && wp.y > 0.34 && wp.y < 0.56) {
+        if (box_r < 2.26 && wp.y > 0.34 && wp.y < 0.58) {
             float w_noise = (vnoise3(wp * 5.8) - 0.5) * 0.045;
             float wy = wp.y + w_noise;
             float waterline = smoothstep(0.34, 0.39, wp.y) * (1.0 - smoothstep(0.50, 0.56, wy));
-            float wxz = 1.0 - smoothstep(2.04, 2.26, box_r);
-            float top_lip = smoothstep(0.60, 0.90, N.y) * (1.0 - smoothstep(2.05, 2.24, box_r)) * smoothstep(0.46, 0.51, wp.y);
-            wet_band = max(wet_band, max(waterline * wxz, top_lip * (0.72 + 0.28 * vnoise2(wp.xz * 4.5))));
+            float wxz = 1.0 - smoothstep(1.96, 2.10, box_r);
+            // Upright faces only. The rim's top lies level, so a limit in height would fall to either side
+            // of it from pixel to pixel.
+            wet_band = max(wet_band, waterline * wxz * (1.0 - smoothstep(0.35, 0.70, N.y)));
         }
         float ped_r = length(wp.xz);
         if (ped_r < 0.78 && wp.y > 0.42 && wp.y < 0.84) {
@@ -815,16 +816,17 @@ void eval_pbr_material(
         F0 = vec3(0.038);
         micro_ao = mix(0.46, 1.0, s.ormh.b);
 
-        // Unmistakable wet stone on inner basin curb + top splash lip, 36cm pedestal capillary zone & patio step seam
+        // Unmistakable wet stone on inner basin curb, 36cm pedestal capillary zone & patio step seam
         float wet_band = 0.0;
         float box_r = max(abs(wp.x), abs(wp.z));
-        if (box_r < 2.26 && wp.y > 0.34 && wp.y < 0.56) {
+        if (box_r < 2.26 && wp.y > 0.34 && wp.y < 0.58) {
             float w_noise = (vnoise3(wp * 5.8) - 0.5) * 0.045;
             float wy = wp.y + w_noise;
             float waterline = smoothstep(0.34, 0.39, wp.y) * (1.0 - smoothstep(0.50, 0.56, wy));
-            float wxz = 1.0 - smoothstep(2.04, 2.26, box_r);
-            float top_lip = smoothstep(0.60, 0.90, N.y) * (1.0 - smoothstep(2.05, 2.24, box_r)) * smoothstep(0.46, 0.51, wp.y);
-            wet_band = max(wet_band, max(waterline * wxz, top_lip * (0.72 + 0.28 * vnoise2(wp.xz * 4.5))));
+            float wxz = 1.0 - smoothstep(1.96, 2.10, box_r);
+            // Upright faces only. The rim's top lies level, so a limit in height would fall to either side
+            // of it from pixel to pixel.
+            wet_band = max(wet_band, waterline * wxz * (1.0 - smoothstep(0.35, 0.70, N.y)));
         }
         float ped_r = length(wp.xz);
         if (ped_r < 0.78 && wp.y > 0.42 && wp.y < 0.84) {

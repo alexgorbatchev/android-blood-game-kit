@@ -32,7 +32,7 @@
 #define SCENE3D_MAT_MASK         0xFu
 #define SCENE3D_MAT_WATER_SURFACE 10u
 #define SCENE3D_MAT_SHORE        11u
-#define SCENE3D_WATER_PARAMS     192u
+#define SCENE3D_WATER_PARAMS     208u
 #define SCENE3D_WATER_DETAIL     0u
 #define SCENE3D_WATER_MAP        1u
 #define SCENE3D_WATER_FIELD      2u
@@ -219,9 +219,11 @@ static float g_water_params[SCENE3D_WATER_PARAMS];
 static float g_render_scale = 1.0f;
 static uint32_t g_detail_level = 0u;
 static bool mac_cut(uint32_t cut) { return (k_render_levels[g_detail_level].cuts & cut) != 0u; }
-// The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
+// The parameters that the passes depend on: z of slot 13, x of slot 14, y and z of slot 33 in water_shared.glsl.
 #define WATER_PARAM_REFRACTION (13u * 4u + 2u)
 #define WATER_PARAM_MIRROR     (14u * 4u)
+#define WATER_PARAM_LEVEL      (33u * 4u + 1u)
+#define WATER_PARAM_LIVE_MAP   (33u * 4u + 2u)
 static bool g_water_on = false;
 static CpuTex g_cpu_tex[SCENE3D_MAX_TEXTURES];
 static uint64_t g_gen = 1u;
@@ -293,7 +295,7 @@ static uint64_t mac_pt_shadow_hash(const Scene3DPointLight *lights, uint32_t lig
     return h;
 }
 
-// Over water something floats at all times. The cubemap serves far scenery there, so it follows the
+// Over open water something floats at all times. The cubemap serves far scenery there, so it follows the
 // light and the meshes and not every bob of a raft.
 static uint64_t mac_env_water_hash(const Scene3DAtmosphere *atmo, uint32_t light_count) {
     uint64_t h = 14695981039346656037uLL;
@@ -1585,16 +1587,17 @@ inline void eval_procedural_material(
         roughness = clamp(mix(0.42f, 0.84f, 0.35f * (1.0f - vein) + 0.25f * pores + 0.15f * fine + 0.25f * weather), 0.42f, 0.84f);
         roughness = mix(roughness, 0.90f, mortar);
 
-        // Unmistakable wet stone on inner basin curb + top splash lip, 36cm pedestal capillary zone & patio step seam
+        // Unmistakable wet stone on inner basin curb, 36cm pedestal capillary zone & patio step seam
         float wet_band = 0.0f;
         float box_r = max(abs(wp.x), abs(wp.z));
-        if (box_r < 2.26f && wp.y > 0.34f && wp.y < 0.56f) {
+        if (box_r < 2.26f && wp.y > 0.34f && wp.y < 0.58f) {
             float w_noise = (vnoise3(wp * 5.8f) - 0.5f) * 0.045f;
             float wy = wp.y + w_noise;
             float waterline = smoothstep(0.34f, 0.39f, wp.y) * (1.0f - smoothstep(0.50f, 0.56f, wy));
-            float wxz = smoothstep(2.26f, 2.04f, box_r);
-            float top_lip = smoothstep(0.60f, 0.90f, N.y) * smoothstep(2.24f, 2.05f, box_r) * smoothstep(0.46f, 0.51f, wp.y);
-            wet_band = max(wet_band, max(waterline * wxz, top_lip * (0.72f + 0.28f * vnoise2(wp.xz * 4.5f))));
+            float wxz = 1.0f - smoothstep(1.96f, 2.10f, box_r);
+            // Upright faces only. The rim's top lies level, so a limit in height would fall to either side
+            // of it from pixel to pixel.
+            wet_band = max(wet_band, waterline * wxz * (1.0f - smoothstep(0.35f, 0.70f, N.y)));
         }
         float ped_r = length(wp.xz);
         if (ped_r < 0.78f && wp.y > 0.42f && wp.y < 0.84f) {
@@ -1830,16 +1833,17 @@ inline void eval_pbr_material(
         F0 = float3(0.038f);
         micro_ao = mix(0.46f, 1.0f, s.ormh.b);
 
-        // Unmistakable wet stone on inner basin curb + top splash lip, 36cm pedestal capillary zone & patio step seam
+        // Unmistakable wet stone on inner basin curb, 36cm pedestal capillary zone & patio step seam
         float wet_band = 0.0f;
         float box_r = max(abs(wp.x), abs(wp.z));
-        if (box_r < 2.26f && wp.y > 0.34f && wp.y < 0.56f) {
+        if (box_r < 2.26f && wp.y > 0.34f && wp.y < 0.58f) {
             float w_noise = (vnoise3(wp * 5.8f) - 0.5f) * 0.045f;
             float wy = wp.y + w_noise;
             float waterline = smoothstep(0.34f, 0.39f, wp.y) * (1.0f - smoothstep(0.50f, 0.56f, wy));
-            float wxz = smoothstep(2.26f, 2.04f, box_r);
-            float top_lip = smoothstep(0.60f, 0.90f, N.y) * smoothstep(2.24f, 2.05f, box_r) * smoothstep(0.46f, 0.51f, wp.y);
-            wet_band = max(wet_band, max(waterline * wxz, top_lip * (0.72f + 0.28f * vnoise2(wp.xz * 4.5f))));
+            float wxz = 1.0f - smoothstep(1.96f, 2.10f, box_r);
+            // Upright faces only. The rim's top lies level, so a limit in height would fall to either side
+            // of it from pixel to pixel.
+            wet_band = max(wet_band, waterline * wxz * (1.0f - smoothstep(0.35f, 0.70f, N.y)));
         }
         float ped_r = length(wp.xz);
         if (ped_r < 0.78f && wp.y > 0.42f && wp.y < 0.84f) {
@@ -3878,7 +3882,7 @@ fragment float4 composite_fs(
 // --- Water: the shared source becomes the methods of WaterFx ---
 static NSString *const kWaterMslPrelude = @R"MSL(
 struct WaterUbo {
-    float4 v[48];
+    float4 v[52];
 };
 
 struct WaterVsOut {
@@ -4046,7 +4050,9 @@ fragment MainFsOut shore_fs(
 ) {
     WaterFx fx = { &ubo, &uw, t_detail, t_map, t_field, t_foam, t_trail, t_scene, t_mirror, t_env, s_repeat, s_clamp, s_env };
     float3 N = normalize(in.world_normal);
-    float shadow = sample_shadow_pcss(in.light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
+    float4 light_clip = in.world_pos.y < fx.w_level()
+        ? ubo.light_vp * float4(fx.w_light_entry(in.world_pos), 1.0f) : in.light_clip;
+    float shadow = fx.w_bed_shadow(in.world_pos, sample_shadow_pcss(light_clip, max(N.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp));
     float3 albedo = in.base_color.rgb * albedo_tex.sample(linear_samp, in.uv).rgb;
     float2 rr;
     float3 lit = fx.w_shore(in.world_pos, N, albedo, ubo.eye_and_flags.xyz, shadow, rr);
@@ -5000,15 +5006,18 @@ static void draw_alpha_runs(id<MTLRenderCommandEncoder> enc, const Scene3DInstan
     }
 }
 
-// The camera as the still water at y = 0 mirrors it. `clip_vp` is `flat_vp` with its near plane laid
+// The camera as still water at height `level` mirrors it. `clip_vp` is `flat_vp` with its near plane laid
 // just under the water, so nothing below the surface gets into the reflection.
-static void mac_mirror_matrices(const float vp[16], float flat_vp[16], float clip_vp[16]) {
+static void mac_mirror_matrices(const float vp[16], float level, float flat_vp[16], float clip_vp[16]) {
     memcpy(flat_vp, vp, sizeof(float) * 16u);
-    for (int r = 0; r < 4; r++) flat_vp[4 + r] = -vp[4 + r];
+    for (int r = 0; r < 4; r++) {
+        flat_vp[4 + r] = -vp[4 + r];
+        flat_vp[12 + r] = vp[12 + r] + 2.0f * level * vp[4 + r];
+    }
     memcpy(clip_vp, flat_vp, sizeof(float) * 16u);
     float inv[16];
     if (!mac_invert_mat4(flat_vp, inv)) return;
-    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f };
+    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f - level };
     float c[4];  // the plane in clip space
     for (int k = 0; k < 4; k++) c[k] = plane[1] * inv[k * 4 + 1] + plane[3] * inv[k * 4 + 3];
     const float corner[4] = { c[0] < 0.0f ? -1.0f : 1.0f, c[1] < 0.0f ? -1.0f : 1.0f, 1.0f, 1.0f };
@@ -5047,7 +5056,7 @@ static void bind_water(id<MTLRenderCommandEncoder> enc) {
     [enc setFragmentSamplerState:g_clamp_linear_samp atIndex:5];
 }
 
-// Draws the scene as the still water at y = 0 mirrors it. The part of the target in use follows
+// Draws the scene as the still water mirrors it. The part of the target in use follows
 // the mirror quality, which the water shader reads from the same parameter.
 static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const Scene3DInstance *dst,
                           const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
@@ -5055,10 +5064,11 @@ static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const 
                           uint32_t alpha_base, uint32_t alpha_count) {
     FrameUbo ubo = *frame;
     float flat_vp[16];
-    mac_mirror_matrices(g_cam.view_proj, flat_vp, ubo.view_proj);
+    const float level = g_water_params[WATER_PARAM_LEVEL];
+    mac_mirror_matrices(g_cam.view_proj, level, flat_vp, ubo.view_proj);
     // The sky finds its rays from the plain camera: the laid-over near plane would bend them.
     (void)mac_invert_mat4(flat_vp, ubo.inv_view_proj);
-    ubo.eye_and_flags[1] = -ubo.eye_and_flags[1];
+    ubo.eye_and_flags[1] = 2.0f * level - ubo.eye_and_flags[1];
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = g_mirror_tex;
@@ -5386,7 +5396,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 3: Real-Time Local HDR Reflection Cubemap (128x128x6 RGBA16F + 5 Mips) ---
         if (draw_sky) {
-            uint64_t env_hash = water_on
+            uint64_t env_hash = water_on && g_water_params[WATER_PARAM_LIVE_MAP] < 0.5f
                 ? mac_env_water_hash(&g_atmo, g_point_light_count)
                 : mac_env_scene_hash(shash, pthash, &g_atmo, g_point_lights, g_point_light_count, g_insts, g_inst_count);
             if (!g_mac_env_valid || g_mac_env_hash != env_hash) {

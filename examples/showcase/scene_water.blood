@@ -132,7 +132,7 @@ fn water_look(s: WaterScene) -> game_water.WaterLook {
         .HexaBlock => game_water.WaterLook { wind: 0.6, deep: 0x0f7a68u32, shallow: 0x4fc9a8u32, ..lake }
         .FastBoat => game_water.WaterLook { calm: 0.8, wind_waves: 0.0, deep: 0x0a5670u32, shallow: 0x2fa596u32, wake_foam: 0.0, ..lake }
         .Tarn => game_water.WaterLook { wind: 0.14, wind_waves: 2.7, glitter: 0.0, fine_glitter: 1.0, clarity: 1.0, reflection: 1.12,
-            shore_foam: 0.0, wake_foam: 0.18, absorb: 1.25, caustics: 0.12, sheet: 0xb1b9aau32, sheet_amount: 0.2,
+            shore_foam: 0.0, wake_foam: 0.6, absorb: 1.25, caustics: 0.12, sheet: 0xb1b9aau32, sheet_amount: 0.2,
             scenery: 1.0, scenery_distance: 70.0, shallow: 0x407686u32, deep: 0x19304bu32, shelf: 1.6, sand_grain: 0.4,
             post_rings: 2.0, post_streaks: 0.55, ..game_water.WaterLook.pond() }
         .Shallows => game_water.WaterLook { calm: 0.779, wind_waves: 2.0, reflection: 3.2, glitter: 0.012, fine_glitter: 1.0, clarity: 1.0,
@@ -161,6 +161,8 @@ struct Floating {
     /// Speed through the water, and the distance covered at it.
     pace: f32 = 0.0f32
     travel: f32 = 0.0f32
+    /// Speed over the ground.
+    speed: f32 = 0.0f32
 }
 
 /// The duckling swims to a goal. Without one it follows a round trip.
@@ -499,7 +501,8 @@ fn WaterDemo.build(mut w: WaterDemo) {
         _ => game_water.WakeField.new(144u64, 0.0f32, 0.0f32, 14.0f32)
     }
     if s is .River || s is .Tarn {
-        field.set_flow(map, 1.0f32)
+        // Foam lags behind the current, so a log that drifts with the river still trails some.
+        field.set_flow(map, if s is .River { 0.5f32 } else { 1.0f32 })
         field.foam_life = 2.8f32
     }
     if s is .HexaBlock { field.add_solid { x, z => game_water.hexagon_distance(x, z, 3.0f32) < 0.0f32 } }
@@ -580,7 +583,7 @@ fn WaterDemo.build_island(mut w: WaterDemo, mut k: PropKit) {
     k.crate()
     w.movers.push(k.cut())
     k.full.push(move still)
-    w.floats.push(floating(0.0f32, 0.0f32, 1.05f32, 1.42f32, 0.6f32))
+    w.floats.push(floating(0.0f32, 0.0f32, 1.05f32, 1.42f32, 1.0f32))
 }
 
 fn WaterDemo.build_cove(mut w: WaterDemo, mut k: PropKit) {
@@ -600,10 +603,10 @@ fn WaterDemo.build_cove(mut w: WaterDemo, mut k: PropKit) {
     k.raft()
     w.movers.push(k.cut())
     k.full.push(move still)
-    let duck = floating(-1.6f32, -0.2f32, 0.3f32, 0.42f32, 0.3f32)
+    let duck = floating(-1.6f32, -0.2f32, 0.3f32, 0.42f32, 0.8f32)
     duck.draft = 0.07f32
     w.floats.push(duck)
-    w.floats.push(floating(-2.8f32, 5.2f32, 0.76f32, 1.0f32, 0.6f32))
+    w.floats.push(floating(-2.8f32, 5.2f32, 0.76f32, 1.0f32, 0.9f32))
 }
 
 fn WaterDemo.build_box(mut w: WaterDemo, mut k: PropKit) {
@@ -630,7 +633,7 @@ fn WaterDemo.build_islet(mut w: WaterDemo, mut k: PropKit) {
     k.crate()
     w.movers.push(k.cut())
     k.full.push(move still)
-    w.floats.push(floating(0.7f32, 5.3f32, 0.48f32, 0.48f32, 0.6f32))
+    w.floats.push(floating(0.7f32, 5.3f32, 0.48f32, 0.48f32, 0.9f32))
 }
 
 fn WaterDemo.build_river(mut w: WaterDemo, mut k: PropKit) {
@@ -650,7 +653,7 @@ fn WaterDemo.build_river(mut w: WaterDemo, mut k: PropKit) {
     k.driftwood()
     w.movers.push(k.cut())
     k.full.push(move still)
-    w.floats.push(floating(river_center(-5.0f32), -5.0f32, 0.31f32, 1.3f32, 0.4f32))
+    w.floats.push(floating(river_center(-5.0f32), -5.0f32, 0.31f32, 1.3f32, 1.0f32))
 }
 
 fn WaterDemo.build_boat(mut w: WaterDemo, mut k: PropKit) {
@@ -741,18 +744,18 @@ fn WaterDemo.float_out(mut w: WaterDemo) {
     w.floats.clear()
     let (x, z) = (w.trip.x, w.trip.z)
     if w.which is .Beach {
-        let duck = floating(x, z, 0.476f32, 0.644f32, 0.5f32)
+        let duck = floating(x, z, 0.476f32, 0.644f32, 0.9f32)
         duck.at.period = 0.7f32
         duck.lift = -0.07f32
         duck.bow = true
         w.floats.push(duck)
         return
     }
-    let raft = floating(x, z, 0.77f32, 1.05f32, 0.6f32)
+    let raft = floating(x, z, 0.77f32, 1.05f32, 1.0f32)
     raft.bow = true
     w.floats.push(raft)
     if w.which is .Tarn {
-        let log = floating(tarn_course(-40.0f32) + 3.25f32, -40.0f32, 0.31f32, 1.3f32, 0.3f32)
+        let log = floating(tarn_course(-40.0f32) + 3.25f32, -40.0f32, 0.31f32, 1.3f32, 0.8f32)
         log.at.period = 0.9f32
         w.floats.push(log)
     }
@@ -1145,6 +1148,18 @@ fn WaterDemo.push_bow(mut w: WaterDemo, mut b: Floating, from: game_water.Footpr
     }
 }
 
+/// Tells the water where everything floats now.
+fn WaterDemo.lay_hulls(mut w: WaterDemo) {
+    w.water.hulls.clear()
+    for b in w.floats {
+        w.water.hulls.push(game_water.Hull {
+            x: b.at.x, z: b.at.z, yaw: b.at.yaw, half_w: b.at.half_w, half_l: b.at.half_l, speed: b.speed,
+            pointed: w.which is .FastBoat,
+            foam: (if w.which is .Tarn { 0.62f32 } else { 0.9f32 }) * game_water.clamp01(b.draft / 0.1f32),
+        })
+    }
+}
+
 /// The duckling waddles over the sand and splashes through the last centimetres of water.
 fn WaterDemo.waddle(mut w: WaterDemo, mut b: Floating, from: game_water.Footprint) {
     let before = (w.duckling.stride / 0.27f32).floor()
@@ -1195,9 +1210,11 @@ pub fn WaterDemo.step(mut w: WaterDemo, dt: f32, stick_x: f32, stick_z: f32) {
             }
             b.at.step(w.water, dt)
         }
+        b.speed = damp(b.speed, hypot2(b.at.x - from.x, b.at.z - from.z) / dt, 6.0f32, dt)
         if ashore { w.waddle(mut b, from) }
         w.floats[i] = b
     }
+    w.lay_hulls()
     if w.which is .Beach { w.light_lanterns(dt) }
     if w.which.is_journey() && !w.own_hour { w.tod.hour = story_hour(w.which, w.trip) }
     let shower = if w.raining { 1.0f32 } else { 0.0f32 }
@@ -1394,6 +1411,13 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
     }
     game_render.Scene3D.set_water(w.water.params())
     w.shown = true
+}
+
+/// Leaves the renderer's water to a scene that sends its own.
+pub fn WaterDemo.give_up(mut w: WaterDemo) {
+    if !w.shown { return }
+    w.shown = false
+    w.uploaded = false
 }
 
 /// Takes the water away again when another scene is on.

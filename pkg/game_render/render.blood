@@ -37,7 +37,7 @@ pub const MAT_WATER_SURFACE: u32 = 10u32
 pub const MAT_SHORE: u32 = 11u32
 
 /// Number of values that `Scene3D.set_water` takes.
-pub const WATER_PARAM_COUNT: u64 = 192u64
+pub const WATER_PARAM_COUNT: u64 = 208u64
 /// Tiling ripples and foam: slope x, slope z, noise, lace. Upload once.
 pub const WATER_TEX_DETAIL: u32 = 0u32
 /// Bed height, distance to the waterline, current x, current z. Upload once per scene.

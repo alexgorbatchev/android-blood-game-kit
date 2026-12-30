@@ -1,0 +1,415 @@
+namespace showcase
+
+// The fountain of World 3D and the water in and round the villa. One `game_water.Water` serves three
+// surfaces: its map holds the basin, the dish on top of the pedestal, which hides that part of the
+// basin, and open sea everywhere else. The mirror image belongs to the basin.
+
+const WORLD_MESH_BASIN: u32 = game_render.FIRST_CUSTOM_MESH + 30u32
+const WORLD_MESH_BOWL: u32 = game_render.FIRST_CUSTOM_MESH + 31u32
+const WORLD_MESH_BED: u32 = game_render.FIRST_CUSTOM_MESH + 32u32
+const WORLD_MESH_POOL: u32 = game_render.FIRST_CUSTOM_MESH + 33u32
+const WORLD_MESH_DISH: u32 = game_render.FIRST_CUSTOM_MESH + 34u32
+const WORLD_MESH_SEA: u32 = game_render.FIRST_CUSTOM_MESH + 35u32
+const WORLD_MESH_JET: u32 = game_render.FIRST_CUSTOM_MESH + 29u32
+const TEX_WORLD_MOSAIC: u32 = 6u32
+
+/// Half the width of the basin inside its walls.
+const BASIN_HALF: f32 = 1.9f32
+const BASIN_LEVEL: f32 = 0.49f32
+const BASIN_BED: f32 = 0.03f32
+/// Radius of the pedestal's foot, which stands in the basin.
+const FOOT_RADIUS: f32 = 0.76f32
+const DISH_RADIUS: f32 = 0.735f32
+const DISH_LEVEL: f32 = 1.408f32
+const SEA_LEVEL: f32 = -1.2f32
+const SEA_REACH: f32 = 205.0f32
+
+/// Mouth of a spout, and where its jet meets the water: distances from the middle of the fountain.
+const SPOUT_REACH: f32 = 0.83f32
+const SPOUT_HEIGHT: f32 = 1.34f32
+const JET_LANDS: f32 = 1.3f32
+
+pub struct WorldWater {
+    water: game_water.Water
+    time: f32 = 0.0f32
+    /// Whether the renderer has the meshes, and whether it draws this water at the moment.
+    built: bool = false
+    shown: bool = false
+    texels: Vec<f32> = []
+}
+
+fn in_basin(x: f32, z: f32) -> bool { x.abs() < BASIN_HALF && z.abs() < BASIN_HALF && hypot2(x, z) > FOOT_RADIUS }
+
+fn world_look() -> game_water.WaterLook {
+    game_water.WaterLook {
+        // The banks calm the basin, so all of this weather stays out at sea.
+        calm: 0.5, wind: 0.6, wind_deg: 25.0, wind_waves: 0.3, fetch: 1.0, shelter: 1.0,
+        swell: 0.8, swell_depth: 6.0, open_depth: 9.0,
+        shallow: 0x4fae9fu32, deep: 0x103f5bu32, absorb: 0.75,
+        surf_amplitude: 0.0, surf_run: 0.0, shore_foam: 0.0, sheet_amount: 0.0, wake_foam: 0.55,
+        caustics: 3.2, sand_grain: 0.0, reflection: 1.4, ring_life: 0.6,
+    }
+}
+
+pub fn WorldWater.new() -> WorldWater {
+    let map = game_water.WaterMap.build(128u64, -2.6f32, -2.6f32, 5.2f32, false) { x, z =>
+        let r = hypot2(x, z)
+        if r < DISH_RADIUS {
+            BASIN_LEVEL - 0.55f32
+        } else if in_basin(x, z) {
+            BASIN_BED - BASIN_LEVEL
+        } else {
+            0.2f32
+        }
+    }
+    let field = game_water.WakeField.new(112u64, 0.0f32, 0.0f32, 4.4f32)
+    field.add_solid { x, z => !in_basin(x, z) && hypot2(x, z) > DISH_RADIUS - 0.05f32 }
+    field.keep = 0.4f32
+    field.speed = 1.0f32
+    field.foam_life = 0.8f32
+    let water = game_water.Water.new(world_look(), move map, move field)
+    water.level = BASIN_LEVEL
+    water.live_reflections = true
+    water.view_range = SEA_REACH
+    water.rebound = 0.0f32
+    water.bodies = [game_water.Body { x: 0.0, z: 0.0, radius: FOOT_RADIUS, reflect: 0.2 }]
+    WorldWater { water: move water }
+}
+
+/// Where each spout points.
+fn spout_dir(k: u64) -> (f32, f32) {
+    match k {
+        0u64 => (1.0f32, 0.0f32)
+        1u64 => (-1.0f32, 0.0f32)
+        2u64 => (0.0f32, 1.0f32)
+        _ => (0.0f32, -1.0f32)
+    }
+}
+
+pub fn WorldWater.step(mut w: WorldWater, dt: f32) {
+    w.time += dt
+    for k in 0u64..4u64 {
+        let (dx, dz) = spout_dir(k)
+        // A jet never falls quite evenly, and that is what sends rings out.
+        let t = w.time * 17.0f32 + k.to_f32() * 1.7f32
+        let beat = 0.5f32 + 0.5f32 * (t.sin() * 0.7f32 + (t * 0.37f32).sin() * 0.5f32)
+        w.water.field.press(dx * JET_LANDS, dz * JET_LANDS, 0.07f32, 0.014f32 * beat, dt)
+        w.water.field.add_foam(dx * JET_LANDS, dz * JET_LANDS, 0.09f32 + 0.03f32 * beat, 0.65f32 + 0.3f32 * beat)
+    }
+    w.water.step(dt)
+}
+
+/// Drops something in the basin at (x, z). False when that is not in the water.
+pub fn WorldWater.splash(mut w: WorldWater, x: f32, z: f32) -> bool {
+    if !in_basin(x, z) { return false }
+    w.water.field.splash(x, z, 0.17f32, 0.2f32)
+    true
+}
+
+/// What the water costs at each step of the scene's detail.
+fn world_water_quality(step: u32) -> game_water.WaterQuality {
+    // Walls stand in this water, not beaches, and foam along a wall looks like dirt.
+    if step >= 6u32 {
+        let q = if step >= 8u32 { game_water.WaterQuality.high() } else { game_water.WaterQuality.medium() }
+        q.contact_foam = false
+        return q
+    }
+    if step >= 4u32 { return game_water.WaterQuality { mirror: 0.0, contact_foam: false } }
+    game_water.WaterQuality.low()
+}
+
+/// Sends the shapes once, and the waves of this frame.
+pub fn WorldWater.upload(mut w: WorldWater, detail: u32) needs { game_render.Scene3D } {
+    if !w.built {
+        w.built = true
+        send_world_meshes()
+    }
+    if !w.shown {
+        w.shown = true
+        let n = w.water.map.n.to_u32()
+        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_MAP, n, n, w.water.map.texels(1.0f32))
+        let none: [f32; 4] = [0.0f32; 4]
+        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, 1u32, 1u32, none)
+        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, 1u32, 1u32, none)
+    }
+    let n = w.water.field.n.to_u32()
+    w.water.field.write_texels(mut w.texels)
+    let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
+    w.water.quality = world_water_quality(detail)
+    game_render.Scene3D.set_water(w.water.params())
+}
+
+/// Leaves the renderer's water to a scene that sends its own.
+pub fn WorldWater.give_up(mut w: WorldWater) { w.shown = false }
+
+/// Takes the water away again when another scene is on.
+pub fn WorldWater.hide(mut w: WorldWater) needs { game_render.Scene3D } {
+    if !w.shown { return }
+    w.shown = false
+    let none: Vec<f32> = []
+    game_render.Scene3D.set_water(none)
+}
+
+fn send_world_meshes() needs { game_render.Scene3D } {
+    let size = game_water.DETAIL_SIZE.to_u32()
+    let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_DETAIL, size, size, game_water.detail_texels())
+    let basin = basin_mesh()
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_BASIN, basin.verts, basin.inds)
+    let bowl = bowl_mesh()
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_BOWL, bowl.verts, bowl.inds)
+    let bed = bed_mesh()
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_BED, bed.verts, bed.inds)
+    let cells = 60u64
+    let (pool_verts, pool_inds) = game_water.surface_mesh(cells, BASIN_HALF + 0.01f32, 2.0f32 * BASIN_HALF / cells.to_f32())
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_POOL, pool_verts, pool_inds)
+    let dish = dish_mesh()
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_DISH, dish.verts, dish.inds)
+    let jet = jet_mesh()
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_JET, jet.verts, jet.inds)
+    let (sea_verts, sea_inds) = game_water.surface_mesh(180u64, SEA_REACH, 1.2f32)
+    let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_SEA, sea_verts, sea_inds)
+    let side = MOSAIC_SIZE.to_u32()
+    let _ = game_render.Scene3D.upload_texture(TEX_WORLD_MOSAIC, side, side, mosaic_texels())
+}
+
+// --- Shapes ---
+
+/// Adds a flat quad that faces `n`.
+fn push_face(mut m: WaterMesh, p: [[f32; 3]; 4], n: [f32; 3], uv: [[f32; 2]; 4]) {
+    let base = m.verts.len().to_u16()
+    for i in 0u64..4u64 { m.verts.push(game_render.Scene3DVertex { pos: p[i], normal: n, uv: uv[i] }) }
+    let a = vec_of(p[1]).sub(vec_of(p[0]))
+    let b = vec_of(p[2]).sub(vec_of(p[0]))
+    let order: [u16; 6] = if a.cross(b).dot(vec_of(n)) >= 0.0f32 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] }
+    for i in order { m.inds.push(base + i) }
+}
+
+const FLAT_UV: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+
+/// Steps and walls of the basin: one outline, from the ground outside over the rim to the bed, run
+/// round a square. The edges are sharp: a bevel seen almost edge-on is thinner than a pixel, and a low
+/// sun turns it into a row of bright dots that crawl as the camera moves.
+fn basin_mesh() -> WaterMesh {
+    let outline: [[f32; 2]; 8] = [
+        [2.72, 0.0], [2.72, 0.14], [2.46, 0.14], [2.46, 0.28],
+        [2.16, 0.28], [2.16, 0.56], [BASIN_HALF, 0.56], [BASIN_HALF, 0.0],
+    ]
+    let m = WaterMesh { verts: [], inds: [] }
+    for i in 0u64..7u64 {
+        let (r0, y0) = (outline[i][0], outline[i][1])
+        let (r1, y1) = (outline[i + 1u64][0], outline[i + 1u64][1])
+        let len = hypot2(r1 - r0, y1 - y0)
+        let out = (y1 - y0) / len
+        let up = (r0 - r1) / len
+        push_face(mut m, [[r0, y0, -r0], [r0, y0, r0], [r1, y1, r1], [r1, y1, -r1]], [out, up, 0.0f32], FLAT_UV)
+        push_face(mut m, [[-r0, y0, r0], [-r0, y0, -r0], [-r1, y1, -r1], [-r1, y1, r1]], [-out, up, 0.0f32], FLAT_UV)
+        push_face(mut m, [[r0, y0, r0], [-r0, y0, r0], [-r1, y1, r1], [r1, y1, r1]], [0.0f32, up, out], FLAT_UV)
+        push_face(mut m, [[-r0, y0, -r0], [r0, y0, -r0], [r1, y1, -r1], [-r1, y1, -r1]], [0.0f32, up, -out], FLAT_UV)
+    }
+    move m
+}
+
+/// The splash bowl under the gold collar: a ring of stone that holds the dish.
+fn bowl_mesh() -> WaterMesh {
+    let outline: [[f32; 2]; 9] = [
+        [0.5, 1.285], [0.765, 1.285], [0.79, 1.31], [0.79, 1.415], [0.775, 1.43],
+        [0.745, 1.43], [DISH_RADIUS, 1.42], [DISH_RADIUS - 0.01, 1.36], [0.5, 1.36],
+    ]
+    let segs = 48u64
+    let m = WaterMesh { verts: [], inds: [] }
+    for i in 0u64..8u64 {
+        let (r0, y0) = (outline[i][0], outline[i][1])
+        let (r1, y1) = (outline[i + 1u64][0], outline[i + 1u64][1])
+        let len = hypot2(r1 - r0, y1 - y0)
+        let out = (y1 - y0) / len
+        let up = (r0 - r1) / len
+        let base = m.verts.len().to_u16()
+        for k in 0u64..=segs {
+            let (s, c) = std.f32.sin_cos(std.f32.TAU * k.to_f32() / segs.to_f32())
+            for p in [[r0, y0], [r1, y1]] {
+                m.verts.push(game_render.Scene3DVertex { pos: [p[0] * c, p[1], p[0] * s], normal: [out * c, up, out * s], uv: [0.0, 0.0] })
+            }
+        }
+        for k in 0u64..segs {
+            let a = base + (2u64 * k).to_u16()
+            for t in [0u16, 1u16, 3u16, 0u16, 3u16, 2u16] { m.inds.push(a + t) }
+        }
+    }
+    move m
+}
+
+fn bed_mesh() -> WaterMesh {
+    let h = BASIN_HALF
+    let m = WaterMesh { verts: [], inds: [] }
+    push_face(mut m, [[-h, 0.0, -h], [h, 0.0, -h], [h, 0.0, h], [-h, 0.0, h]], [0.0, 1.0, 0.0], FLAT_UV)
+    move m
+}
+
+/// A round sheet of water. `uv[0]` is the distance between vertices, as `surface_mesh` has it.
+fn dish_mesh() -> WaterMesh {
+    let segs = 48u64
+    let radii: [f32; 4] = [0.5, 0.58, 0.66, DISH_RADIUS]
+    let m = WaterMesh { verts: [], inds: [] }
+    for r in radii {
+        for k in 0u64..=segs {
+            let (s, c) = std.f32.sin_cos(std.f32.TAU * k.to_f32() / segs.to_f32())
+            m.verts.push(game_render.Scene3DVertex { pos: [r * c, 0.0, r * s], normal: [0.0, 1.0, 0.0], uv: [0.09, 0.0] })
+        }
+    }
+    let row = (segs + 1u64).to_u16()
+    for j in 0u16..3u16 {
+        for k in 0u16..segs.to_u16() {
+            let a = j * row + k
+            for t in [0u16, 1u16, row + 1u16, 0u16, row + 1u16, row] { m.inds.push(a + t) }
+        }
+    }
+    move m
+}
+
+/// The stream out of one spout, along +x: a thin tube that bends down and tapers as it falls.
+fn jet_mesh() -> WaterMesh {
+    let rows = 14u64
+    let segs = 8u64
+    let run = JET_LANDS - SPOUT_REACH
+    let drop = SPOUT_HEIGHT - BASIN_LEVEL + 0.03f32
+    let m = WaterMesh { verts: [], inds: [] }
+    for j in 0u64..=rows {
+        let t = j.to_f32() / rows.to_f32()
+        let slope = math.Vec3.new(run, -2.0f32 * drop * t, 0.0f32).normalize_or_zero()
+        let side = math.Vec3.new(-slope.y, slope.x, 0.0f32)
+        let r = 0.021f32 - 0.007f32 * t
+        for k in 0u64..=segs {
+            let (sn, c) = std.f32.sin_cos(std.f32.TAU * k.to_f32() / segs.to_f32())
+            let n = math.Vec3.new(side.x * c, side.y * c, sn)
+            m.verts.push(game_render.Scene3DVertex {
+                pos: [SPOUT_REACH + run * t + n.x * r, SPOUT_HEIGHT - drop * t * t + n.y * r, n.z * r],
+                normal: [n.x, n.y, n.z], uv: [0.0, t],
+            })
+        }
+    }
+    let row = (segs + 1u64).to_u16()
+    for j in 0u16..rows.to_u16() {
+        for k in 0u16..segs.to_u16() {
+            let a = j * row + k
+            for t in [0u16, 1u16, row + 1u16, 0u16, row + 1u16, row] { m.inds.push(a + t) }
+        }
+    }
+    move m
+}
+
+const MOSAIC_TILES: u64 = 64u64
+const MOSAIC_TILE_TEXELS: u64 = 8u64
+const MOSAIC_RING_TEXELS: f32 = 166.0f32
+const MOSAIC_SIZE: u64 = MOSAIC_TILES * MOSAIC_TILE_TEXELS
+
+@overflow(wrap)
+fn mosaic_noise(i: u32, j: u32) -> f32 {
+    let h = (i * 374761393u32) ^ (j * 668265263u32)
+    let k = (h ^ (h >> 13u32)) * 1274126177u32
+    ((k >> 8u32) % 1000u32).to_f32() / 1000.0f32
+}
+
+fn mosaic_stone(green: bool, i: u32, j: u32) -> [f32; 3] {
+    let shade = 0.80f32 + 0.32f32 * mosaic_noise(i, j)
+    if green { [60.0f32 * shade, 118.0f32 * shade, 120.0f32 * shade] } else { [214.0f32 * shade, 196.0f32 * shade, 164.0f32 * shade] }
+}
+
+/// Small stones in a floor of warm travertine, with a border and a ring in sea green.
+fn mosaic_texels() -> Vec<u8> {
+    let stone: Vec<[f32; 3]> = []
+    let last = MOSAIC_TILES - 1u64
+    for j in 0u64..MOSAIC_TILES {
+        for i in 0u64..MOSAIC_TILES {
+            let edge = std.num.min(std.num.min(i, last - i), std.num.min(j, last - j))
+            let green = (edge >= 5u64 && edge <= 6u64) || edge == 8u64
+            stone.push(mosaic_stone(green, i.to_u32() + 7u32, j.to_u32() + 3u32))
+        }
+    }
+    let middle = MOSAIC_SIZE.to_f32() * 0.5f32
+    let out: Vec<u8> = Vec.with_capacity(MOSAIC_SIZE * MOSAIC_SIZE * 4u64)
+    for y in 0u64..MOSAIC_SIZE {
+        for x in 0u64..MOSAIC_SIZE {
+            let joint = x % MOSAIC_TILE_TEXELS == 0u64 || y % MOSAIC_TILE_TEXELS == 0u64
+            let c = stone[(y / MOSAIC_TILE_TEXELS) * MOSAIC_TILES + x / MOSAIC_TILE_TEXELS]
+            // Two rows of stones run round the pedestal, where the jets come down.
+            let dx = x.to_f32() + 0.5f32 - middle
+            let dz = y.to_f32() + 0.5f32 - middle
+            let row = (hypot2(dx, dz) - MOSAIC_RING_TEXELS) / MOSAIC_TILE_TEXELS.to_f32()
+            if row >= 0.0f32 && row < 2.2f32 {
+                let turn = (std.f32.atan2(dz, dx) / std.f32.TAU + 0.5f32) * 132.0f32
+                joint = row - row.floor() < 0.13f32 || turn - turn.floor() < 0.13f32
+                c = mosaic_stone(true, row.floor().to_u32(), turn.floor().to_u32() + 90u32)
+            }
+            let grout: [f32; 3] = [138.0, 128.0, 110.0]
+            for k in 0u64..3u64 {
+                out.push((if joint { grout[k] } else { std.num.min(c[k], 255.0f32) }).round().to_u8())
+            }
+            out.push(255u8)
+        }
+    }
+    move out
+}
+
+// --- Drawing ---
+
+const STONE: u32 = 0xded4c3u32
+const STONE_STEP: u32 = 0xd4cab8u32
+const STONE_RIM: u32 = 0xe5dbcau32
+
+fn stone(mesh: u32, cast: u32, pos: [f32; 3], scale: [f32; 3], rgb: u32) -> game_render.Scene3DInstance {
+    let out = solid(game_render.shape_with_mat(mesh | cast, game_render.MAT_TRAVERTINE), pos, NO_TURN, scale, 0.56f32)
+    out.color_rgba = game_core.rgba_from_rgb(rgb)
+    out
+}
+
+fn gilded(cast: u32, pos: [f32; 3], turn: math.Quat, scale: [f32; 3]) -> game_render.Scene3DInstance {
+    let out = solid(game_render.shape_with_mat(MESH_CYLINDER | cast, game_render.MAT_BRUSHED_GOLD), pos, turn, scale, 0.2f32)
+    out.color_rgba = game_core.rgba_from_rgb(0xf0b23eu32)
+    out.material[1] = 0.93f32
+    out
+}
+
+fn sheet(mesh: u32, y: f32) -> game_render.Scene3DInstance {
+    solid(game_render.shape_with_mat(mesh, game_render.MAT_WATER_SURFACE), [0.0f32, y, 0.0f32], NO_TURN, FULL_SIZE, 0.1f32)
+}
+
+/// The fountain in the middle of the courtyard, with its water.
+fn push_fountain(mut insts: Vec<game_render.Scene3DInstance>, cast: u32) {
+    insts.push(stone(WORLD_MESH_BASIN, cast, [0.0, 0.0, 0.0], FULL_SIZE, STONE))
+    let bed = game_render.shape_with_mat(game_render.shape_with_tex(WORLD_MESH_BED, TEX_WORLD_MOSAIC), game_render.MAT_SHORE)
+    insts.push(solid(bed, [0.0f32, BASIN_BED, 0.0f32], NO_TURN, FULL_SIZE, 0.7f32))
+
+    // Corner blocks of the rim with their caps.
+    for k in 0u64..4u64 {
+        let x = if k % 2u64 == 0u64 { -2.04f32 } else { 2.04f32 }
+        let z = if k < 2u64 { -2.04f32 } else { 2.04f32 }
+        insts.push(stone(MESH_BEVEL_BOX, cast, [x, 0.46f32, z], [0.23, 0.18, 0.23], STONE))
+        insts.push(stone(MESH_BEVEL_BOX, cast, [x, 0.665f32, z], [0.275, 0.032, 0.275], STONE_RIM))
+    }
+
+    // The pedestal, from the bed up to the bowl, and the gold collar on it.
+    insts.push(stone(MESH_CYLINDER, cast, [0.0, 0.295, 0.0], [FOOT_RADIUS, 0.275, FOOT_RADIUS], STONE_STEP))
+    insts.push(stone(MESH_FLUTED_COL, cast, [0.0, 0.90, 0.0], [0.52, 0.42, 0.52], STONE_RIM))
+    insts.push(stone(MESH_CYLINDER, cast, [0.0, 1.25, 0.0], [0.68, 0.055, 0.68], STONE))
+    insts.push(stone(WORLD_MESH_BOWL, cast, [0.0, 0.0, 0.0], FULL_SIZE, STONE_RIM))
+    insts.push(gilded(cast, [0.0, 1.44, 0.0], NO_TURN, [0.58, 0.09, 0.58]))
+
+    insts.push(sheet(WORLD_MESH_POOL, BASIN_LEVEL))
+    insts.push(sheet(WORLD_MESH_DISH, DISH_LEVEL))
+
+    let lying = math.Quat.from_rotation_z(-1.57079633f32)
+    for k in 0u64..4u64 {
+        let turn = math.Quat.from_rotation_y(1.57079633f32 * k.to_f32())
+        let mouth = turn.mul_vec3(math.Vec3.new(0.78f32, SPOUT_HEIGHT, 0.0f32))
+        insts.push(gilded(cast, [mouth.x, mouth.y, mouth.z], math.Quat.mul(turn, lying).normalize_or_identity(), [0.036, 0.055, 0.036]))
+        let jet = solid(WORLD_MESH_JET | game_render.FLAG_ALPHA_BLEND, [0.0, 0.0, 0.0], turn, FULL_SIZE, 0.06f32)
+        jet.color_rgba = game_render.rgba_from_rgb_alpha(0xd4e8ecu32, 0.34f32)
+        insts.push(jet)
+    }
+}
+
+/// The sea round the villa and the quay that carries the courtyard.
+fn push_sea(mut insts: Vec<game_render.Scene3DInstance>) {
+    insts.push(stone(game_render.SHAPE_BOX, 0u32, [0.0, -2.1, 0.0], [15.8, 1.5, 15.8], 0xa89e8cu32))
+    insts.push(sheet(WORLD_MESH_SEA, SEA_LEVEL))
+}

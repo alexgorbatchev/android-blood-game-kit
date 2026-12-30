@@ -31,6 +31,8 @@ pub struct Water {
     pub quality: WaterQuality = WaterQuality {}
     /// Bodies that water laps at. At most `MAX_BODIES` show.
     pub bodies: Vec<Body> = []
+    /// Things that float and move. Set them every frame. At most `MAX_HULLS` show.
+    pub hulls: Vec<Hull> = []
     /// Drifting foam and the trail of a boat, for scenes that have a beach or a boat.
     pub foam: Option<FoamMap> = .None
     pub trail: Option<FoamTrail> = .None
@@ -43,6 +45,12 @@ pub struct Water {
     /// from the camera, so that shadows and reflections follow a journey.
     pub origin_x: f32 = 0.0f32
     pub origin_z: f32 = 0.0f32
+    /// Height of the still water in the scene, for a pool that does not lie at 0. Put the surface mesh
+    /// there. The map, the field and `height_at` keep counting from the still water.
+    pub level: f32 = 0.0f32
+    /// Reflection map: false follows the light alone, which suits water where something always floats.
+    /// True follows everything that moves near its middle too, for scenes with polished things on land.
+    pub live_reflections: bool = false
     /// Size (m) of the waves that reach the bodies.
     sea: f32 = -1.0f32
 }
@@ -284,12 +292,19 @@ pub fn Water.params(w: Water) -> Vec<f32> {
     let (grow, wide) = lap_growth(if w.sea > 0.0f32 { w.sea } else { 0.0f32 })
     let bodies = if w.bodies.len() < MAX_BODIES { w.bodies.len() } else { MAX_BODIES }
     put(mut out, 32u64, grow, wide, w.cycles, bodies.to_f32())
-    put(mut out, 33u64, l.ring_life, 0.0f32, 0.0f32, 0.0f32)
+    put(mut out, 33u64, l.ring_life, w.level, if w.live_reflections { 1.0f32 } else { 0.0f32 }, 0.0f32)
     for i in 0u64..bodies {
         let b = w.bodies[i]
         put(mut out, 34u64 + i, b.x, b.z, if b.hexagon { -b.radius } else { b.radius }, b.reflect)
     }
-    put(mut out, 42u64, l.clarity, if q.capillaries { 1.0f32 } else { l.fine_glitter }, l.foam_erosion, 0.0f32)
+    let hulls = if w.hulls.len() < MAX_HULLS { w.hulls.len() } else { MAX_HULLS }
+    put(mut out, 42u64, l.clarity, if q.capillaries { 1.0f32 } else { l.fine_glitter }, l.foam_erosion, hulls.to_f32())
+    for i in 0u64..hulls {
+        let h = w.hulls[i]
+        let (s, c) = std.f32.sin_cos(h.yaw)
+        put(mut out, 43u64 + 2u64 * i, h.x, h.z, s, c)
+        put(mut out, 44u64 + 2u64 * i, h.half_w, if h.pointed { -h.half_l } else { h.half_l }, h.speed, h.foam)
+    }
     move out
 }
 

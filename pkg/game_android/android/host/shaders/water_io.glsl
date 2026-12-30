@@ -21,7 +21,7 @@ layout(set = 0, binding = 0) uniform FrameUbo {
 } ubo;
 
 layout(set = 2, binding = 0) uniform WaterUbo {
-    vec4 v[48];
+    vec4 v[52];
 } uw;
 layout(set = 2, binding = 1) uniform sampler2D u_detail;
 layout(set = 2, binding = 2) uniform sampler2D u_map;

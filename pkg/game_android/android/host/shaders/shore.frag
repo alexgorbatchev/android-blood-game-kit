@@ -18,7 +18,8 @@ layout(location = 1) out vec4 out_nr;
 
 void main() {
     vec3 N = normalize(v_world_normal);
-    float shadow = sample_shadow_pcss(v_light_clip, max(N.y, 0.0));
+    vec4 light_clip = v_world_pos.y < w_level() ? ubo.light_vp * vec4(w_light_entry(v_world_pos), 1.0) : v_light_clip;
+    float shadow = w_bed_shadow(v_world_pos, sample_shadow_pcss(light_clip, max(N.y, 0.0)));
     vec3 albedo = v_base_color.rgb * texture(u_albedo_tex, v_uv).rgb;
     vec2 rough_refl;
     vec3 lit = w_shore(v_world_pos, N, albedo, ubo.eye_and_flags.xyz, shadow, rough_refl);

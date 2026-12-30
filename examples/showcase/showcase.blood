@@ -184,7 +184,7 @@ pub struct Model {
     pub sea_last_x: f32 = 0.0f32
     pub sea_last_y: f32 = 0.0f32
     /// How far the finger has moved. A short touch is a tap.
-    pub sea_travel: f32 = 0.0f32
+    pub drag_travel: f32 = 0.0f32
 
     pub stats: game_core.NerdStats
     pub chip: str = ""
@@ -941,6 +941,7 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             (ac, avp)
         }
         .World => {
+            m.world.pool.upload(m.detail.shown)
             let (wc, wvp, wa, wl) = m.world.build_scene(m.shake, m.vp_w, m.vp_h, m.shadows, mut m.insts)
             atmo = wa
             lights = move wl
@@ -958,7 +959,15 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
             (sc, svp)
         }
     }
-    if !(m.scene is .Water) { m.sea.hide() }
+    // Water 3D and World 3D share the renderer's water, so each sends its own again after the other.
+    match m.scene {
+        .Water => m.world.pool.give_up()
+        .World => m.sea.give_up()
+        _ => {
+            m.world.pool.hide()
+            m.sea.hide()
+        }
+    }
     m.detail.apply(if m.scene is .Water { m.sea.scene_scale() } else { 1.0f32 })
     m.last_vp = vp
 
@@ -1791,6 +1800,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
                 .World => {
                     m.world_dragging = true
+                    m.drag_travel = 0.0f32
                     m.world_last_x = x
                     m.world_last_y = y
                 }
@@ -1804,7 +1814,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         return move cmds
                     }
                     m.sea_dragging = true
-                    m.sea_travel = 0.0f32
+                    m.drag_travel = 0.0f32
                     m.sea_last_x = x
                     m.sea_last_y = y
                 }
@@ -1835,7 +1845,8 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     if m.world_dragging {
                         let dx = x - m.world_last_x
                         let dy = y - m.world_last_y
-                        m.world.orbit_drag(dx, dy)
+                        m.drag_travel += dx.abs() + dy.abs()
+                        if m.drag_travel > 8.0f32 { m.world.orbit_drag(dx, dy) }
                         m.world_last_x = x
                         m.world_last_y = y
                     }
@@ -1847,8 +1858,8 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     } else if m.sea_dragging {
                         let dx = x - m.sea_last_x
                         let dy = y - m.sea_last_y
-                        m.sea_travel += dx.abs() + dy.abs()
-                        if m.sea_travel > 8.0f32 { m.sea.orbit_drag(dx, dy) }
+                        m.drag_travel += dx.abs() + dy.abs()
+                        if m.drag_travel > 8.0f32 { m.sea.orbit_drag(dx, dy) }
                         m.sea_last_x = x
                         m.sea_last_y = y
                     }
@@ -1868,9 +1879,13 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .PtrUp => {
             if m.sea_dragging {
                 m.sea_dragging = false
-                if m.sea_travel <= 8.0f32 && m.sea.tap(m.sea_last_x, m.sea_last_y, m.vp_w, m.vp_h) {
+                if m.drag_travel <= 8.0f32 && m.sea.tap(m.sea_last_x, m.sea_last_y, m.vp_w, m.vp_h) {
                     game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
                 }
+            }
+            if m.world_dragging && m.drag_travel <= 8.0f32
+                && m.world.tap(m.world_last_x, m.world_last_y, m.vp_w, m.vp_h) {
+                game_platform.haptic(.Tap, m.lab.haptic_strength * 0.5f32)
             }
             m.pile.ptr_up()
             m.tilt.set_drag(false, 0.0f32, 0.0f32, m.vp_w, m.vp_h)

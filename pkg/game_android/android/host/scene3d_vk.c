@@ -468,9 +468,11 @@ static RenderLoad g_load = RENDER_LOAD_INIT;
 
 static float s3d_target_scale(void) { return render_load_scale(g_load.level, g_render_scale); }
 static bool s3d_cut(uint32_t cut) { return (k_render_levels[g_load.level].cuts & cut) != 0u; }
-// The parameters that decide which passes run: z of slot 13 and x of slot 14 in water_shared.glsl.
+// The parameters that the passes depend on: z of slot 13, x of slot 14, y and z of slot 33 in water_shared.glsl.
 #define WATER_PARAM_REFRACTION (13u * 4u + 2u)
 #define WATER_PARAM_MIRROR     (14u * 4u)
+#define WATER_PARAM_LEVEL      (33u * 4u + 1u)
+#define WATER_PARAM_LIVE_MAP   (33u * 4u + 2u)
 static bool g_water_on = false;
 static uint32_t g_status = SCENE3D_LOADING;
 static uint64_t g_gen_counter = 1u;
@@ -3643,7 +3645,7 @@ static uint64_t s3d_env_cube_hash(
     return h;
 }
 
-// Over water something floats at all times. The cubemap serves far scenery there, so it follows the
+// Over open water something floats at all times. The cubemap serves far scenery there, so it follows the
 // light and the meshes and not every bob of a raft.
 static uint64_t s3d_env_water_hash(const Scene3DAtmosphere *atmo, uint32_t light_count, const Scene3DVk *s) {
     uint64_t h = 14695981039346656037uLL;
@@ -3907,15 +3909,18 @@ static void s3d_init_fixed_layouts_once(Scene3DVk *s, VkCommandBuffer cmd) {
     s->fixed_layouts_init = true;
 }
 
-// The camera as the still water at y = 0 mirrors it. `clip_vp` is `flat_vp` with its near plane laid
+// The camera as still water at height `level` mirrors it. `clip_vp` is `flat_vp` with its near plane laid
 // just under the water, so nothing below the surface gets into the reflection.
-static void s3d_mirror_matrices(const float vp[16], float flat_vp[16], float clip_vp[16]) {
+static void s3d_mirror_matrices(const float vp[16], float level, float flat_vp[16], float clip_vp[16]) {
     memcpy(flat_vp, vp, sizeof(float) * 16u);
-    for (int r = 0; r < 4; r++) flat_vp[4 + r] = -vp[4 + r];
+    for (int r = 0; r < 4; r++) {
+        flat_vp[4 + r] = -vp[4 + r];
+        flat_vp[12 + r] = vp[12 + r] + 2.0f * level * vp[4 + r];
+    }
     memcpy(clip_vp, flat_vp, sizeof(float) * 16u);
     float inv[16];
     if (!s3d_invert_mat4(flat_vp, inv)) return;
-    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f };
+    const float plane[4] = { 0.0f, 1.0f, 0.0f, 0.03f - level };
     float c[4];  // the plane in clip space
     for (int k = 0; k < 4; k++) c[k] = plane[1] * inv[k * 4 + 1] + plane[3] * inv[k * 4 + 3];
     const float corner[4] = { c[0] < 0.0f ? -1.0f : 1.0f, c[1] < 0.0f ? -1.0f : 1.0f, 1.0f, 1.0f };
@@ -3928,12 +3933,13 @@ static void s3d_mirror_matrices(const float vp[16], float flat_vp[16], float cli
     for (int k = 0; k < 4; k++) clip_vp[k * 4 + 2] = plane[k] / reach;
 }
 
-// Draws the scene as the still water at y = 0 mirrors it. The part of the target in use follows
+// Draws the scene as the still water mirrors it. The part of the target in use follows
 // the mirror quality, which the water shader reads from the same parameter.
 static void s3d_record_mirror(
     Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, const float light_vp[16], uint32_t flags) {
     float flat_vp[16], clip_vp[16];
-    s3d_mirror_matrices(g_cam.view_proj, flat_vp, clip_vp);
+    const float level = g_water_params[WATER_PARAM_LEVEL];
+    s3d_mirror_matrices(g_cam.view_proj, level, flat_vp, clip_vp);
     S3DFrustum frustum;
     s3d_extract_frustum(flat_vp, &frustum);
 
@@ -3941,7 +3947,7 @@ static void s3d_record_mirror(
     static uint8_t vis[SCENE3D_MAX_INSTANCES];
     static S3DAlphaSortItem alpha[SCENE3D_MAX_INSTANCES];
     uint32_t alpha_count = 0u, total = 0u;
-    const float eye[3] = { g_cam.eye[0], -g_cam.eye[1], g_cam.eye[2] };
+    const float eye[3] = { g_cam.eye[0], 2.0f * level - g_cam.eye[1], g_cam.eye[2] };
     for (uint32_t i = 0u; i < g_inst_count; i++) {
         const uint32_t m = g_insts[i].shape & 0xFFu;
         vis[i] = 0u;
@@ -4259,15 +4265,16 @@ void scene3d_vk_record(
     // PASS 3: 128x128x6 5-Mip Local HDR Reflection Cubemap + GGX/GI Prefilter
     // =========================================================================
     if (draw_sky) {
-        uint64_t chash = water_on
+        const bool env_water = water_on && g_water_params[WATER_PARAM_LIVE_MAP] < 0.5f;
+        uint64_t chash = env_water
             ? s3d_env_water_hash(&g_atmo, g_point_light_count, s)
             : s3d_env_cube_hash(&g_atmo, g_point_lights, g_point_light_count,
                 g_insts, g_inst_count, shash, pt_hash, s);
         // A new scene gets its map at once. Later changes are spread over ENV_CUBE_PARTS frames, one
         // part each: in a scene that moves the map changes every frame, and drawing all of it
         // took a quarter of the GPU's time.
-        if (s->env_cube_water != water_on) s->env_cube_valid = false;
-        s->env_cube_water = water_on;
+        if (s->env_cube_water != env_water) s->env_cube_valid = false;
+        s->env_cube_water = env_water;
         const bool whole_cube = !s->env_cube_valid;
         if (whole_cube || s->env_cube_part >= ENV_CUBE_PARTS) {
             s->env_cube_part = whole_cube || s->env_cube_hash != chash ? 0u : ENV_CUBE_PARTS;

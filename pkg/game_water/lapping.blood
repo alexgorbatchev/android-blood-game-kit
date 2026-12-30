@@ -18,6 +18,25 @@ pub struct Body {
 
 /// The shader takes this many bodies.
 pub const MAX_BODIES: u64 = 8u64
+/// The shader takes this many hulls.
+pub const MAX_HULLS: u64 = 4u64
+
+/// Something that floats, bow along +z at yaw 0. The water lays foam and rings round it.
+@derive(Copy)
+pub struct Hull {
+    pub x: f32
+    pub z: f32
+    pub yaw: f32 = 0.0f32
+    pub half_w: f32
+    pub half_l: f32
+    /// The bow of a boat. Without it the outline is a box with round corners.
+    pub pointed: bool = false
+    /// Speed (m/s). Foam gathers at the bow and stern of a hull under way.
+    pub speed: f32 = 0.0f32
+    /// How much foam there is along the outline, 0..1.
+    pub foam: f32 = 1.0f32
+}
+
 const RIDGE_MEAN: f32 = 0.4461490f32
 
 /// How tall and how wide waves of this size (m) make the lapping, both 0..1.

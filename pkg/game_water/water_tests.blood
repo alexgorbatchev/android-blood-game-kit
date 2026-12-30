@@ -490,3 +490,48 @@ test "the water's height includes the lapping at a body" {
     }
     assert most > 1e-4f32
 }
+
+test "a slow raft leaves foam at its stern only, and a resting one leaves none" {
+    let f = still_field()
+    let at = Footprint { x: 0.0f32, z: 0.0f32, yaw: 0.0f32, half_w: 0.6f32, half_l: 0.8f32, draft: 0.1f32 }
+    for _ in 0u32..60u32 { f.move_body(at, at, 0.016666668f32, 1.0f32) }
+    for c in f.foam { assert c == 0.0f32 }
+    let to = at
+    // Just under 0.7 m/s along +z.
+    to.z = 0.011f32
+    f.move_body(at, to, 0.016666668f32, 1.0f32)
+    let stern = 0.0f32
+    let bow = 0.0f32
+    for j in 0u64..f.n {
+        for i in 0u64..f.n {
+            if f.z0 + j.to_f32() * f.cell < 0.0f32 { stern += f.foam[j * f.n + i] } else { bow += f.foam[j * f.n + i] }
+        }
+    }
+    assert stern > 0.5f32
+    assert bow < 0.02f32 * stern
+}
+
+test "the level and the hulls reach the slots that the shader reads" {
+    let w = Water.new(WaterLook.lake(), island_map(), still_field())
+    let still = w.params()
+    assert still[33u64 * 4u64 + 1u64] == 0.0f32
+    assert still[33u64 * 4u64 + 2u64] == 0.0f32
+    assert still[42u64 * 4u64 + 3u64] == 0.0f32
+    w.level = 0.49f32
+    w.live_reflections = true
+    for i in 0u64..(MAX_HULLS + 2u64) {
+        w.hulls.push(Hull { x: i.to_f32(), z: 2.0, half_w: 0.5, half_l: 1.5, speed: 0.7, foam: 0.9, pointed: i == 1u64 })
+    }
+    let p = w.params()
+    assert p.len() == game_render.WATER_PARAM_COUNT
+    assert p[33u64 * 4u64 + 1u64] == 0.49f32
+    assert p[33u64 * 4u64 + 2u64] == 1.0f32
+    assert p[42u64 * 4u64 + 3u64] == MAX_HULLS.to_f32()
+    let second = 45u64 * 4u64
+    assert p[second] == 1.0f32
+    assert p[second + 3u64] == 1.0f32
+    // A pointed bow is a negative length.
+    assert p[second + 5u64] == -1.5f32
+    assert p[second + 6u64] == 0.7f32
+    assert p[43u64 * 4u64 + 5u64] == 1.5f32
+}

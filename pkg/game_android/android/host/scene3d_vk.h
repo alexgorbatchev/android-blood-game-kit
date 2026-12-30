@@ -50,7 +50,7 @@ extern "C" {
 #define SCENE3D_MAX_INSTANCES    2048u
 #define SCENE3D_MAX_POINT_LIGHTS 4u
 #define SCENE3D_FRAMES           2u
-#define SCENE3D_WATER_PARAMS     192u
+#define SCENE3D_WATER_PARAMS     208u
 #define SCENE3D_WATER_TEXTURES   5u
 #define SCENE3D_WATER_DETAIL     0u
 #define SCENE3D_WATER_MAP        1u

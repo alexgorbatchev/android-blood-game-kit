@@ -52,6 +52,9 @@ pub struct WorldDemo {
     pub patrol_wait: f32 = 0.46f32
     pub manual_idle_t: f32 = 0.0f32
 
+    /// The basin of the fountain, its upper dish and the sea round the villa.
+    pub pool: WorldWater
+
     pub orbit: game_core.Orbit = game_core.Orbit {
         yaw: 1.46f32,
         pitch: 0.07f32,
@@ -374,6 +377,7 @@ pub fn WorldDemo.new() -> WorldDemo {
         skel: world_build_robot_skeleton(),
         anim: world_build_robot_anim(),
         triggers: game_core.TriggerWorld.new(),
+        pool: WorldWater.new(),
     }
     world_rebuild_triggers(mut w)
     world_place_robot_foreground(mut w)
@@ -471,6 +475,13 @@ pub fn WorldDemo.orbit_drag(mut w: WorldDemo, dx: f32, dy: f32) {
     w.orbit.pitch = world_clamp(w.orbit.pitch + dy * 0.006f32, 0.04f32, 1.35f32)
 }
 
+/// Splashes in the fountain where the player tapped. False when the tap missed its water.
+pub fn WorldDemo.tap(mut w: WorldDemo, x: f32, y: f32, vp_w: f32, vp_h: f32) -> bool {
+    let ray = game_core.screen_ray(w.orbit, 1.0f32, vp_w, vp_h, x, y)
+    let .Some(hit) = game_core.ray_plane_y(ray, BASIN_LEVEL) else { return false }
+    w.pool.splash(hit.x, hit.z)
+}
+
 pub fn WorldDemo.zoom_delta(mut w: WorldDemo, factor: f32) {
     if !factor.is_finite() || factor <= 0.01f32 { return }
     w.orbit.distance = world_clamp(w.orbit.distance / factor, 6.5f32, 22.0f32)
@@ -484,6 +495,7 @@ pub fn WorldDemo.step(mut w: WorldDemo, dt: f32, move_x: f32, move_z: f32) -> (u
     }
 
     w.tod.step(dt)
+    w.pool.step(dt)
 
     let mx = if move_x.is_finite() { move_x } else { 0.0f32 }
     let mz = if move_z.is_finite() { move_z } else { 0.0f32 }
@@ -600,199 +612,6 @@ priv fn world_push_joint(
         color_rgba: game_core.rgba_from_rgb(rgb),
         material,
     })
-}
-
-priv fn world_push_fountain(
-    mut insts: Vec<game_render.Scene3DInstance>,
-    cx: f32,
-    cy: f32,
-    cz: f32,
-    shadow_flag: u32,
-) {
-    let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
-    let travertine_col = game_render.shape_with_mat(MESH_FLUTED_COL | shadow_flag, game_render.MAT_TRAVERTINE)
-    let travertine_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_TRAVERTINE)
-    let gold_cyl = game_render.shape_with_mat(MESH_CYLINDER | shadow_flag, game_render.MAT_BRUSHED_GOLD)
-    let water_box = game_render.shape_with_mat(game_render.SHAPE_BOX, game_render.MAT_WATER)
-    let water_cyl = game_render.shape_with_mat(MESH_CYLINDER, game_render.MAT_WATER)
-
-    let stone_rgba = game_core.rgba_from_rgb(0xded4c3u32)
-    let step_rgba = game_core.rgba_from_rgb(0xd4cab8u32)
-    let rim_rgba = game_core.rgba_from_rgb(0xe5dbcau32)
-    let stone_mat: [f32; 4] = [0.58f32, 0.02f32, 0.0f32, 1.0f32]
-    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-
-    // Multi-stepped beveled travertine fountain base (spans y in [0.0, 0.28])
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.07f32, cz],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [2.72f32, 0.07f32, 2.72f32],
-        color_rgba: step_rgba,
-        material: [0.62f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.21f32, cz],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [2.46f32, 0.07f32, 2.46f32],
-        color_rgba: stone_rgba,
-        material: stone_mat,
-    })
-
-    // Four beveled travertine basin rim walls enclosing [-2.15, +2.15] up to y = 0.56
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.42f32, cz - 2.03f32],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [1.86f32, 0.14f32, 0.13f32],
-        color_rgba: rim_rgba,
-        material: stone_mat,
-    })
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.42f32, cz + 2.03f32],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [1.86f32, 0.14f32, 0.13f32],
-        color_rgba: rim_rgba,
-        material: stone_mat,
-    })
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx - 2.03f32, cy + 0.42f32, cz],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [0.13f32, 0.14f32, 1.86f32],
-        color_rgba: rim_rgba,
-        material: stone_mat,
-    })
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx + 2.03f32, cy + 0.42f32, cz],
-        shape: travertine_box,
-        quat: id_q,
-        scale: [0.13f32, 0.14f32, 1.86f32],
-        color_rgba: rim_rgba,
-        material: stone_mat,
-    })
-
-    // Four proud carved beveled corner plinth blocks + overhanging coping caps on the basin rim
-    let csigns: [f32; 2] = [-1.0f32, 1.0f32]
-    for ix in 0u64..2u64 {
-        let sx = csigns[ix]
-        for iz in 0u64..2u64 {
-            let sz = csigns[iz]
-            let px = cx + sx * 2.04f32
-            let pz = cz + sz * 2.04f32
-            insts.push(game_render.Scene3DInstance {
-                pos: [px, cy + 0.46f32, pz],
-                shape: travertine_box,
-                quat: id_q,
-                scale: [0.23f32, 0.18f32, 0.23f32],
-                color_rgba: stone_rgba,
-                material: stone_mat,
-            })
-            insts.push(game_render.Scene3DInstance {
-                pos: [px, cy + 0.665f32, pz],
-                shape: travertine_box,
-                quat: id_q,
-                scale: [0.275f32, 0.032f32, 0.275f32],
-                color_rgba: rim_rgba,
-                material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
-            })
-        }
-    }
-
-    // Animated rippling emerald-teal basin water surface
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.45f32, cz],
-        shape: water_box,
-        quat: id_q,
-        scale: [2.04f32, 0.04f32, 2.04f32],
-        color_rgba: game_core.rgba_from_rgb(0x143e48u32),
-        material: [0.025f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-
-    // Stepped circular pedestal foot emerging from pool water
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.49f32, cz],
-        shape: travertine_cyl,
-        quat: id_q,
-        scale: [0.76f32, 0.08f32, 0.76f32],
-        color_rgba: step_rgba,
-        material: [0.56f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-
-    // Central sculpted fluted travertine pedestal
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 0.90f32, cz],
-        shape: travertine_col,
-        quat: id_q,
-        scale: [0.52f32, 0.42f32, 0.52f32],
-        color_rgba: rim_rgba,
-        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-
-    // Carved upper circular travertine splash bowl & overhanging collar rim beneath the gold cradle
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 1.25f32, cz],
-        shape: travertine_cyl,
-        quat: id_q,
-        scale: [0.68f32, 0.055f32, 0.68f32],
-        color_rgba: stone_rgba,
-        material: [0.54f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 1.34f32, cz],
-        shape: travertine_cyl,
-        quat: id_q,
-        scale: [0.79f32, 0.055f32, 0.79f32],
-        color_rgba: rim_rgba,
-        material: [0.52f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-    // Shallow shimmering upper water dish inside the splash collar
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 1.395f32, cz],
-        shape: water_cyl,
-        quat: id_q,
-        scale: [0.71f32, 0.018f32, 0.71f32],
-        color_rgba: game_core.rgba_from_rgb(0x1b5260u32),
-        material: [0.022f32, 0.02f32, 0.0f32, 1.0f32],
-    })
-
-    // Brushed gold collar cradling the hero gazing orb
-    insts.push(game_render.Scene3DInstance {
-        pos: [cx, cy + 1.47f32, cz],
-        shape: gold_cyl,
-        quat: id_q,
-        scale: [0.58f32, 0.06f32, 0.58f32],
-        color_rgba: game_core.rgba_from_rgb(0xf5b842u32),
-        material: [0.18f32, 0.94f32, 0.0f32, 1.0f32],
-    })
-
-    // Four ornamental cardinal brushed-gold spout nozzles on the upper splash collar
-    let cardinal_az: [f32; 4] = [0.0f32, 3.14159265f32, -1.57079633f32, 1.57079633f32]
-    let cardinal_dx: [f32; 4] = [1.0f32, -1.0f32, 0.0f32, 0.0f32]
-    let cardinal_dz: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, -1.0f32]
-    let y0 = cy + 1.34f32
-
-    for k in 0u64..4u64 {
-        let az = cardinal_az[k]
-        let dx = cardinal_dx[k]
-        let dz = cardinal_dz[k]
-
-        // Small projecting brushed-gold spout nozzle at cardinal rim
-        let q_spout = math.Quat.mul(
-            math.Quat.from_rotation_y(az),
-            math.Quat.from_rotation_z(-1.57079633f32),
-        ).normalize_or_identity()
-        insts.push(game_render.Scene3DInstance {
-            pos: [cx + dx * 0.77f32, y0, cz + dz * 0.77f32],
-            shape: gold_cyl,
-            quat: [q_spout.x, q_spout.y, q_spout.z, q_spout.w],
-            scale: [0.036f32, 0.055f32, 0.036f32],
-            color_rgba: game_core.rgba_from_rgb(0xe8ad3au32),
-            material: [0.22f32, 0.92f32, 0.0f32, 1.0f32],
-        })
-    }
 }
 
 /// Multi-tier projecting classical cornice, carved dentil molding blocks, stepped central
@@ -1073,40 +892,40 @@ priv fn world_push_coastal_headlands(mut insts: Vec<game_render.Scene3DInstance>
         // Outer coastal bluff mass (x = -102, z = +-56)
         let q0 = math.Quat.from_rotation_y(sgn * 0.22f32)
         insts.push(game_render.Scene3DInstance {
-            pos: [-102.0f32, 2.8f32, sgn * 56.0f32],
+            pos: [-102.0f32, 1.8f32, sgn * 56.0f32],
             shape: rock_shape,
             quat: [q0.x, q0.y, q0.z, q0.w],
-            scale: [12.0f32, 3.8f32, 15.0f32],
+            scale: [12.0f32, 4.8f32, 15.0f32],
             color_rgba: game_core.rgba_from_rgb(0x6e7378u32),
             material: rock_mat,
         })
         // Mid coastal headland ridge (x = -94, z = +-47)
         let q1 = math.Quat.from_rotation_y(sgn * -0.16f32)
         insts.push(game_render.Scene3DInstance {
-            pos: [-94.0f32, 2.1f32, sgn * 47.0f32],
+            pos: [-94.0f32, 1.1f32, sgn * 47.0f32],
             shape: rock_shape,
             quat: [q1.x, q1.y, q1.z, q1.w],
-            scale: [11.0f32, 2.8f32, 13.5f32],
+            scale: [11.0f32, 3.8f32, 13.5f32],
             color_rgba: game_core.rgba_from_rgb(0x767a7eu32),
             material: rock_mat,
         })
         // Lower stepped limestone terrace promontory (x = -88, z = +-39)
         let q2 = math.Quat.from_rotation_y(sgn * 0.28f32)
         insts.push(game_render.Scene3DInstance {
-            pos: [-88.0f32, 1.25f32, sgn * 39.0f32],
+            pos: [-88.0f32, 0.25f32, sgn * 39.0f32],
             shape: rock_shape,
             quat: [q2.x, q2.y, q2.z, q2.w],
-            scale: [9.5f32, 1.75f32, 11.0f32],
+            scale: [9.5f32, 2.75f32, 11.0f32],
             color_rgba: game_core.rgba_from_rgb(0x7d8082u32),
             material: rock_mat,
         })
         // Seaward rocky point dipping gently into the bay (x = -86, z = +-32)
         let q3 = math.Quat.from_rotation_y(sgn * -0.24f32)
         insts.push(game_render.Scene3DInstance {
-            pos: [-86.0f32, 0.52f32, sgn * 32.0f32],
+            pos: [-86.0f32, -0.48f32, sgn * 32.0f32],
             shape: rock_shape,
             quat: [q3.x, q3.y, q3.z, q3.w],
-            scale: [7.5f32, 0.85f32, 8.0f32],
+            scale: [7.5f32, 1.85f32, 8.0f32],
             color_rgba: game_core.rgba_from_rgb(0x787b7eu32),
             material: rock_mat,
         })
@@ -1203,7 +1022,8 @@ pub fn WorldDemo.build_scene(
         }
     }
 
-    // 3. Keep West horizon cleanly open through all 3 Roman arches over the sparkling Mediterranean sea.
+    // 3. The sea, which shows through the three Roman arches.
+    push_sea(mut insts)
 
     // 4. Data-driven Villa Solis architectural entities, planters, benches & twilight lanterns
     let travertine_box = game_render.shape_with_mat(MESH_BEVEL_BOX | shadow_flag, game_render.MAT_TRAVERTINE)
@@ -1216,7 +1036,7 @@ pub fn WorldDemo.build_scene(
         let q_arr = [q.x, q.y, q.z, q.w]
 
         if e.kind == "fountain" {
-            world_push_fountain(mut insts, e.pos.x, e.pos.y, e.pos.z, shadow_flag)
+            push_fountain(mut insts, shadow_flag)
         } else if e.kind == "arch" {
             insts.push(game_render.Scene3DInstance {
                 pos: [e.pos.x, e.pos.y, e.pos.z],
