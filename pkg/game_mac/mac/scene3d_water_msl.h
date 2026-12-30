@@ -1235,7 +1235,7 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
             vec2 l1 = w_lace(p - flow * (fract(p0 + 0.5) * 2.2) + floor(cyc + 0.5) * vec2(0.71, 0.37) + 0.9, dx, dy, d, sun_h);
             torn = mix(l1, l0, w0);
         } else {
-            torn = w_lace(p + ripple * 0.02 + WP(3).xy * (t * 0.03), dx, dy, d, sun_h);
+            torn = w_lace(p + ripple * 0.02 - WP(3).xy * (t * 0.03), dx, dy, d, sun_h);
         }
         c = mix(c, foam_light * torn.y, torn.x);
         a = mix(a, 1.0, torn.x);
