@@ -12,8 +12,8 @@ Lock {
       name: "android_updater_kit"
       url: "https://github.com/alexgorbatchev/android-updater-kit.git"
       version: "0.6.0"
-      commit: "ba36ad4c54475590bd9fdc39a8fb9a1c277e0681"
-      hash: "blake3:3269d0e4db184e3be143fe8ad83910f3e593ab9e5d4d6d365393d0c59c256c19"
+      commit: "e94b4f8d43c65143ecb88f2745a7b3a223d1722f"
+      hash: "blake3:2f760d0773c8ca42fc67ed0c427947c13663512f4343ff28ec2c5f127b38dad1"
       path: "blood"
       allow_ffi: true
     }
