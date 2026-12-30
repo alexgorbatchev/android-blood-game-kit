@@ -292,7 +292,7 @@ pub fn Water.params(w: Water) -> Vec<f32> {
     let (grow, wide) = lap_growth(if w.sea > 0.0f32 { w.sea } else { 0.0f32 })
     let bodies = if w.bodies.len() < MAX_BODIES { w.bodies.len() } else { MAX_BODIES }
     put(mut out, 32u64, grow, wide, w.cycles, bodies.to_f32())
-    put(mut out, 33u64, l.ring_life, w.level, if w.live_reflections { 1.0f32 } else { 0.0f32 }, 0.0f32)
+    put(mut out, 33u64, l.ring_life, w.level, if w.live_reflections { 1.0f32 } else { 0.0f32 }, l.relief)
     for i in 0u64..bodies {
         let b = w.bodies[i]
         put(mut out, 34u64 + i, b.x, b.z, if b.hexagon { -b.radius } else { b.radius }, b.reflect)

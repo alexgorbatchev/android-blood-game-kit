@@ -1101,6 +1101,13 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     // Grazing flanks catch more skylight, opposite flanks face the bed.
     float facing = dot(field.zw + laps.yz, L.xz * 2.0 - V.xz * 3.2);
     body *= 1.0 + facing / (1.0 + abs(facing) * 1.65);
+    vec3 crests = vec3(0.0);
+    if (WP(33).w > 0.0) {
+        // Ripples in the body itself, for eyes too high above the water to catch its reflections.
+        float lean = dot(ripple + wind_slope * 4.0, sun_h * 0.75 - vh * 0.65);
+        body *= 1.0 + WP(33).w * 0.75 * lean / (1.0 + abs(lean));
+        crests = light * mix(shallow, vec3(1.0), 0.6) * (WP(33).w * 0.4 * smoothstep(0.55, 1.5, lean));
+    }
 
     // Glitter: a normalised lobe on the rippled normal that widens where ripples go below a pixel.
     vec3 glitter = vec3(0.0);
@@ -1166,7 +1173,7 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         float gb = DETAIL_GRAD(p / 0.47 - t * 0.03, dx / 0.47, dy / 0.47).z;
         glow = WP(30).rgb * (min(field.y, 1.0) * WP(14).y * (0.03 + 0.4 * smoothstep(0.42, 0.8, ga * 0.55 + gb * 0.45)));
     }
-    c += glitter + glow;
+    c += glitter + glow + crests;
     a = w_sat(a + dot(glitter + glow, vec3(0.33)));
 
     // Foam: breaking crests, the waterline, riffles over shallow beds, what wakes leave, and the

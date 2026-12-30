@@ -536,6 +536,15 @@ test "a slow raft leaves foam at its stern only, and a resting one leaves none" 
     assert bow < 0.02f32 * stern
 }
 
+test "only a look that asks for it shades its ripples from above" {
+    let slot = 33u64 * 4u64 + 3u64
+    let w = Water.new(WaterLook.lake(), island_map(), still_field())
+    assert w.params()[slot] == 0.0f32
+    w.set_look(WaterLook { relief: 0.8 })
+    assert w.params()[slot] == 0.8f32
+    assert WaterLook.lake().blend(WaterLook { relief: 0.8 }, 0.5f32).relief == 0.4f32
+}
+
 test "the level and the hulls reach the slots that the shader reads" {
     let w = Water.new(WaterLook.lake(), island_map(), still_field())
     let still = w.params()

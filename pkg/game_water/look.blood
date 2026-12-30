@@ -80,6 +80,9 @@ pub struct WaterLook {
     pub glow: u32 = 0x4fd8c8u32
     /// Share of the longest range that the rings round a hexagon travel, 0.1..1.
     pub ring_life: f32 = 0.35f32
+    /// How strongly ripples show in the water's own colour, 0..1. Reflections and glitter carry them at eye
+    /// level; from high above, over a model say, there is little of either and the water looks still.
+    pub relief: f32 = 0.0f32
 }
 
 /// What the renderer spends on the water. The look stays the same, the detail in it changes.
@@ -295,5 +298,6 @@ pub fn WaterLook.blend(a: WaterLook, b: WaterLook, t: f32) -> WaterLook {
         wake_glow: mix(a.wake_glow, b.wake_glow, t),
         glow: blend_rgb(a.glow, b.glow, t),
         ring_life: mix(a.ring_life, b.ring_life, t),
+        relief: mix(a.relief, b.relief, t),
     }
 }
