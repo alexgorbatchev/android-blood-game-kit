@@ -1090,7 +1090,7 @@ void w_surface(vec3 wp, vec2 p, float rim, vec3 eye, float shadow, OUT(vec4) col
     float cos_t = sqrt(1.0 - (1.0 - V.y * V.y) / 1.777);
     float hit = gap >= 0.0 ? min(max(gap, 0.0), depth) : depth;
     // What stands close behind the water there is the inside of the model's own cut side.
-    hit = mix(hit, depth, smoothstep(0.0, 0.12, rim));
+    hit = mix(hit, depth, smoothstep(0.0, 0.4, rim) * smoothstep(0.1, 0.5, depth));
     float path = hit / max(cos_t, 0.05) + hit;
     float absorb = WP(0).w;
     float T = exp(-absorb * path);
