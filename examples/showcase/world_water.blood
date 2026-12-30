@@ -35,6 +35,7 @@ pub struct WorldWater {
     /// Whether the renderer has the meshes, and whether it draws this water at the moment.
     built: bool = false
     shown: bool = false
+    field_sent: u64 = 0u64
     texels: Vec<f32> = []
 }
 
@@ -126,15 +127,19 @@ pub fn WorldWater.upload(mut w: WorldWater, detail: u32) needs { game_render.Sce
     }
     if !w.shown {
         w.shown = true
+        w.field_sent = 0u64
         let n = w.water.map.n.to_u32()
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_MAP, n, n, w.water.map.texels(1.0f32))
         let none: [f32; 4] = [0.0f32; 4]
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, 1u32, 1u32, none)
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, 1u32, 1u32, none)
     }
-    let n = w.water.field.n.to_u32()
-    w.water.field.write_texels(mut w.texels)
-    let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
+    if w.water.field.turn != w.field_sent {
+        w.field_sent = w.water.field.turn
+        let n = w.water.field.n.to_u32()
+        w.water.field.write_texels(mut w.texels)
+        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
+    }
     w.water.quality = world_water_quality(detail)
     game_render.Scene3D.set_water(w.water.params())
 }
@@ -166,7 +171,7 @@ fn send_world_meshes() needs { game_render.Scene3D } {
     let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_DISH, dish.verts, dish.inds)
     let jet = jet_mesh()
     let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_JET, jet.verts, jet.inds)
-    let (sea_verts, sea_inds) = game_water.surface_mesh(180u64, SEA_REACH, 1.2f32)
+    let (sea_verts, sea_inds) = game_water.surface_mesh(96u64, SEA_REACH, 2.2f32)
     let _ = game_render.Scene3D.upload_mesh(WORLD_MESH_SEA, sea_verts, sea_inds)
     let side = MOSAIC_SIZE.to_u32()
     let _ = game_render.Scene3D.upload_texture(TEX_WORLD_MOSAIC, side, side, mosaic_texels())

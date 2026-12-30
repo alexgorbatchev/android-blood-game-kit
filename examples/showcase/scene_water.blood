@@ -201,6 +201,15 @@ pub struct BoatTrail {
     pub lifetime: f32 = 2.25f32
 }
 
+const TUFT_Z_MIN: f32 = -160.0f32
+const TUFT_Z_STEP: f32 = 4.0f32
+const TUFT_Z_BINS: u64 = 64u64
+
+fn tuft_bin(z: f32) -> u64 {
+    let b = ((z - TUFT_Z_MIN) / TUFT_Z_STEP).floor().to_i64()
+    if b < 0i64 { 0u64 } else if b >= TUFT_Z_BINS.to_i64() { TUFT_Z_BINS - 1u64 } else { b.to_u64() }
+}
+
 pub struct WaterDemo {
     pub which: WaterScene = .Island
     pub water: game_water.Water
@@ -232,6 +241,7 @@ pub struct WaterDemo {
     stops: Vec<[f32; 3]> = []
     firs: Vec<[f32; 4]> = []
     tufts: Vec<[f32; 4]> = []
+    tuft_bins: Vec<Vec<u32>> = []
     lamps: Vec<[f32; 3]> = []
     /// Seconds that each lantern has burned. 0 is dark.
     lit: [f32; 5] = [0.0f32; 5]
@@ -239,6 +249,8 @@ pub struct WaterDemo {
     built: bool = false
     uploaded: bool = false
     foam_sent: u64 = 0u64
+    field_sent: u64 = 0u64
+    trail_sent: u64 = 0u64
     detail_sent: bool = false
     /// Whether the renderer draws water at the moment.
     shown: bool = false
@@ -448,6 +460,7 @@ fn WaterDemo.build(mut w: WaterDemo) {
     w.stops.clear()
     w.firs.clear()
     w.tufts.clear()
+    w.tuft_bins.clear()
     w.lamps.clear()
     w.ground.clear()
     w.extras.clear()
@@ -716,13 +729,19 @@ fn WaterDemo.build_tarn(mut w: WaterDemo, mut k: PropKit) {
         let h = 3.0f32 + 6.4f32 * k.rand()
         w.firs.push([x, tarn_height(x, z) - 0.03f32 * h, z, h])
     }
+    for _ in 0u64..TUFT_Z_BINS {
+        let bin: Vec<u32> = []
+        w.tuft_bins.push(move bin)
+    }
     for _ in 0u32..15000u32 {
         let z = 48.0f32 - 194.0f32 * k.rand()
         let side = if k.rand() < 0.5f32 { 1.0f32 } else { -1.0f32 }
         let x = tarn_center(z) + (tarn_width(z) + 13.0f32 * k.rand().pow(1.3f32)) * side
         let y = tarn_height(x, z)
         if k.rand() > smooth(0.1f32, 0.4f32, y) { continue }
+        let idx = w.tufts.len().to_u32()
         w.tufts.push([x, y, z, 0.8f32 + 0.6f32 * k.rand()])
+        w.tuft_bins[tuft_bin(z)].push(idx)
     }
     let still = k.finish()
     w.movers.push(raft_with_duck(mut k, 1.15f32, true))
@@ -1364,7 +1383,7 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
         let size = game_water.DETAIL_SIZE.to_u32()
         let texels = game_water.detail_texels()
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_DETAIL, size, size, texels)
-        let (verts, inds) = game_water.surface_mesh(236u64, w.water.view_range, 0.13f32)
+        let (verts, inds) = game_water.surface_mesh(144u64, w.water.view_range, 0.22f32)
         let _ = game_render.Scene3D.upload_mesh(WATER_MESH_SURFACE, verts, inds)
         let k = PropKit.new()
         let rain = rain_mesh(mut k)
@@ -1393,11 +1412,16 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
         let none: [f32; 4] = [0.0f32; 4]
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FOAM, 1u32, 1u32, none)
         w.foam_sent = 0u64
+        w.field_sent = 0u64
+        w.trail_sent = 0u64
         let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, 1u32, 1u32, none)
     }
-    let n = w.water.field.n.to_u32()
-    w.water.field.write_texels(mut w.texels)
-    let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
+    if w.water.field.turn != w.field_sent {
+        w.field_sent = w.water.field.turn
+        let n = w.water.field.n.to_u32()
+        w.water.field.write_texels(mut w.texels)
+        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_FIELD, n, n, w.texels)
+    }
     if w.water.foam is .Some(f) {
         let side = f.n.to_u32()
         if w.water.quality.drifting_foam && f.turn != w.foam_sent {
@@ -1406,8 +1430,11 @@ pub fn WaterDemo.upload(mut w: WaterDemo) needs { game_render.Scene3D } {
         }
     }
     if w.water.trail is .Some(t) {
-        let side = t.n.to_u32()
-        let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, side, side, t.texels)
+        if t.turn != w.trail_sent {
+            w.trail_sent = t.turn
+            let side = t.n.to_u32()
+            let _ = game_render.Scene3D.upload_water_texture(game_render.WATER_TEX_TRAIL, side, side, t.texels)
+        }
     }
     game_render.Scene3D.set_water(w.water.params())
     w.shown = true
@@ -1475,26 +1502,56 @@ fn WaterDemo.plant(w: WaterDemo, eye: math.Vec3, ahead: math.Vec3, cast: u32, mu
     let (wx, wz) = w.water.look.wind_dir()
     let force = 0.05f32 + 0.5f32 * (1.0f32 - w.water.look.calm)
     let lean_axis = math.Vec3.new(wz, 0.0f32, -wx)
-    for i in 0u64..w.tufts.len() {
-        if left == 0u32 { break }
-        let g = w.tufts[i]
-        let dx = g[0] - eye.x
-        let dz = g[2] - eye.z
-        if dx.abs() > reach || dz.abs() > reach { continue }
-        let far = hypot2(dx, dz)
-        // Each tuft shrinks away at a distance of its own.
-        let keep = reach * (0.45f32 + 0.55f32 * ((i * 37u64) % 101u64).to_f32() / 101.0f32)
-        let size = g[3] * 1.5f32 * (1.0f32 - smooth(keep - 4.0f32, keep, far))
-        if size < 0.05f32 || dx * ahead.x + dz * ahead.z < 0.3f32 * far { continue }
-        left -= 1u32
-        // Gusts travel down the wind.
-        let gust = smooth(-0.3f32, 0.9f32, ((g[0] * wx + g[2] * wz) * 0.21f32 - w.time * 1.7f32 +
-            1.6f32 * ((g[2] * wx - g[0] * wz) * 0.13f32 + w.time * 0.31f32).sin()).sin())
-        let sway = force * (0.25f32 + 0.75f32 * gust) + 0.08f32 * force * (i.to_f32() + w.time * 2.3f32).sin()
-        let turn = math.Quat.mul(math.Quat.from_axis_angle(lean_axis, -sway), rot_y(i.to_f32() * 1.7f32))
-        let blade = solid(game_render.shape_with_tex(WATER_MESH_TUFT, TEX_WATER_PROPS), [g[0] - ox, g[1], g[2] - oz], turn, [size, size, size], 0.95f32)
-        blade.color_rgba = game_core.rgba_from_rgb(mix_rgb(0x3b5922u32, 0x6b8036u32, sward(g[0], g[2])))
-        insts.push(blade)
+    let b0 = tuft_bin(eye.z - reach)
+    let b1 = tuft_bin(eye.z + reach)
+    let has_bins = w.tuft_bins.len() == TUFT_Z_BINS
+    if has_bins {
+        for b in b0..=b1 {
+            if left == 0u32 { break }
+            let bin = w.tuft_bins[b]
+            for bi in 0u64..bin.len() {
+                if left == 0u32 { break }
+                let i = bin[bi].to_u64()
+                let g = w.tufts[i]
+                let dx = g[0] - eye.x
+                let dz = g[2] - eye.z
+                if dx.abs() > reach || dz.abs() > reach { continue }
+                let far = hypot2(dx, dz)
+                // Each tuft shrinks away at a distance of its own.
+                let keep = reach * (0.45f32 + 0.55f32 * ((i * 37u64) % 101u64).to_f32() / 101.0f32)
+                let size = g[3] * 1.5f32 * (1.0f32 - smooth(keep - 4.0f32, keep, far))
+                if size < 0.05f32 || dx * ahead.x + dz * ahead.z < 0.3f32 * far { continue }
+                left -= 1u32
+                // Gusts travel down the wind.
+                let gust = smooth(-0.3f32, 0.9f32, ((g[0] * wx + g[2] * wz) * 0.21f32 - w.time * 1.7f32 +
+                    1.6f32 * ((g[2] * wx - g[0] * wz) * 0.13f32 + w.time * 0.31f32).sin()).sin())
+                let sway = force * (0.25f32 + 0.75f32 * gust) + 0.08f32 * force * (i.to_f32() + w.time * 2.3f32).sin()
+                let turn = math.Quat.mul(math.Quat.from_axis_angle(lean_axis, -sway), rot_y(i.to_f32() * 1.7f32))
+                let blade = solid(game_render.shape_with_tex(WATER_MESH_TUFT, TEX_WATER_PROPS), [g[0] - ox, g[1], g[2] - oz], turn, [size, size, size], 0.95f32)
+                blade.color_rgba = game_core.rgba_from_rgb(mix_rgb(0x3b5922u32, 0x6b8036u32, sward(g[0], g[2])))
+                insts.push(blade)
+            }
+        }
+    } else {
+        for i in 0u64..w.tufts.len() {
+            if left == 0u32 { break }
+            let g = w.tufts[i]
+            let dx = g[0] - eye.x
+            let dz = g[2] - eye.z
+            if dx.abs() > reach || dz.abs() > reach { continue }
+            let far = hypot2(dx, dz)
+            let keep = reach * (0.45f32 + 0.55f32 * ((i * 37u64) % 101u64).to_f32() / 101.0f32)
+            let size = g[3] * 1.5f32 * (1.0f32 - smooth(keep - 4.0f32, keep, far))
+            if size < 0.05f32 || dx * ahead.x + dz * ahead.z < 0.3f32 * far { continue }
+            left -= 1u32
+            let gust = smooth(-0.3f32, 0.9f32, ((g[0] * wx + g[2] * wz) * 0.21f32 - w.time * 1.7f32 +
+                1.6f32 * ((g[2] * wx - g[0] * wz) * 0.13f32 + w.time * 0.31f32).sin()).sin())
+            let sway = force * (0.25f32 + 0.75f32 * gust) + 0.08f32 * force * (i.to_f32() + w.time * 2.3f32).sin()
+            let turn = math.Quat.mul(math.Quat.from_axis_angle(lean_axis, -sway), rot_y(i.to_f32() * 1.7f32))
+            let blade = solid(game_render.shape_with_tex(WATER_MESH_TUFT, TEX_WATER_PROPS), [g[0] - ox, g[1], g[2] - oz], turn, [size, size, size], 0.95f32)
+            blade.color_rgba = game_core.rgba_from_rgb(mix_rgb(0x3b5922u32, 0x6b8036u32, sward(g[0], g[2])))
+            insts.push(blade)
+        }
     }
 }
 

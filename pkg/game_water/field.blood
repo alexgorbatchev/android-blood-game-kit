@@ -28,6 +28,8 @@ pub struct WakeField {
     pub flows: bool = false
     pub scratch: Vec<f32>
     pub debt: f32 = 0.0f32
+    /// Monotonic counter incremented whenever the field contents change.
+    pub turn: u64 = 1u64
 }
 
 /// Something round that stands in the water.
@@ -93,6 +95,7 @@ pub fn WakeField.add_solid(mut f: WakeField, solid: (f32, f32) -> bool) {
         }
     }
     f.find_rims()
+    f.turn += 1u64
 }
 
 /// Stands a post in the water.
@@ -100,6 +103,7 @@ pub fn WakeField.add_post(mut f: WakeField, p: Post) {
     f.posts.push(p)
     f.stamp(p)
     f.find_rims()
+    f.turn += 1u64
 }
 
 /// Marks the cells of a post and the foam round it.
@@ -179,6 +183,7 @@ pub fn WakeField.follow(mut f: WakeField, x: f32, z: f32) -> bool {
     }
     for k in 0u64..f.posts.len() { f.stamp(f.posts[k]) }
     f.find_rims()
+    f.turn += 1u64
     true
 }
 
@@ -220,6 +225,7 @@ pub fn WakeField.splash(mut f: WakeField, x: f32, z: f32, radius: f32, strength:
             f.foam[c] = clamp01(f.foam[c] + g * strength * 5.0f32)
         }
     }
+    f.turn += 1u64
 }
 
 /// Pushes the water down under a disc for one step of `dt`, without foam: the bow of a slow boat.
@@ -237,6 +243,7 @@ pub fn WakeField.press(mut f: WakeField, x: f32, z: f32, radius: f32, strength: 
             f.height[c] = f.height[c] - push * (-(dx * dx + dz * dz) * 2.0f32).exp()
         }
     }
+    f.turn += 1u64
 }
 
 pub fn WakeField.add_foam(mut f: WakeField, x: f32, z: f32, radius: f32, amount: f32) {
@@ -252,13 +259,13 @@ pub fn WakeField.add_foam(mut f: WakeField, x: f32, z: f32, radius: f32, amount:
             if g > f.foam[c] { f.foam[c] = g }
         }
     }
+    f.turn += 1u64
 }
 
 /// 1 inside the footprint, falling to 0 over `soft` metres outside it.
-fn cover(b: Footprint, x: f32, z: f32, soft: f32) -> f32 {
+fn cover_sc(b: Footprint, s: f32, c: f32, x: f32, z: f32, soft: f32) -> f32 {
     let dx = x - b.x
     let dz = z - b.z
-    let (s, c) = std.f32.sin_cos(b.yaw)
     let along = dx * s + dz * c
     let across = dx * c - dz * s
     let ax = across.abs() - b.half_w
@@ -282,26 +289,28 @@ pub fn WakeField.move_body(mut f: WakeField, from: Footprint, to: Footprint, dt:
     let r = to.half_l + to.half_w + soft + moved
     let (i0, i1) = span(f.x0, f.cell, f.n, to.x, r)
     let (j0, j1) = span(f.z0, f.cell, f.n, to.z, r)
+    let (sf, cf) = std.f32.sin_cos(from.yaw)
+    let (st, ct) = std.f32.sin_cos(to.yaw)
     for j in j0..=j1 {
         let z = f.z0 + j.to_f32() * f.cell
         for i in i0..=i1 {
             let c = j * f.n + i
             if f.kind[c] == 1u8 { continue }
             let x = f.x0 + i.to_f32() * f.cell
-            let change = cover(from, x, z, soft) * from.draft - cover(to, x, z, soft) * to.draft
+            let change = cover_sc(from, sf, cf, x, z, soft) * from.draft - cover_sc(to, st, ct, x, z, soft) * to.draft
             f.height[c] = f.height[c] - change
         }
     }
+    f.turn += 1u64
     let speed = moved / dt
     let churn = foam * ramp(0.12f32, 1.2f32, speed)
     if churn > 0.02f32 {
-        let (s, c) = std.f32.sin_cos(to.yaw)
-        let back = if step_x * s + step_z * c >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let back = if step_x * st + step_z * ct >= 0.0f32 { -1.0f32 } else { 1.0f32 }
         for k in 0u64..3u64 {
             let edge = k != 1u64
             let side = (k.to_f32() - 1.0f32) * to.half_w * 0.86f32
-            let fx = to.x + s * back * to.half_l + c * side
-            let fz = to.z + c * back * to.half_l - s * side
+            let fx = to.x + st * back * to.half_l + ct * side
+            let fz = to.z + ct * back * to.half_l - st * side
             let r = if edge { f.cell + to.half_w * 0.18f32 } else { f.cell + to.half_w * 0.42f32 }
             f.add_foam(fx, fz, r, if edge { churn } else { churn * 0.62f32 })
         }
@@ -315,6 +324,7 @@ pub fn WakeField.step(mut f: WakeField, dt: f32, contact_foam: f32, incident: (f
     while f.debt >= FIELD_STEP {
         f.debt -= FIELD_STEP
         substep(mut f, contact_foam, incident)
+        f.turn += 1u64
     }
 }
 
@@ -354,6 +364,7 @@ fn substep(mut f: WakeField, contact_foam: f32, incident: (f32, f32) -> f32) {
         }
     }
     let rim = n / 10u64
+    let rim_scale = 0.10f32 / rim.to_f32()
     for j in 1u64..(n - 1u64) {
         let ej = if j < n - 1u64 - j { j } else { n - 1u64 - j }
         for i in 1u64..(n - 1u64) {
@@ -361,7 +372,7 @@ fn substep(mut f: WakeField, contact_foam: f32, incident: (f32, f32) -> f32) {
             // Waves die out in a rim, so the border of the window never sends them back.
             let ei = if i < n - 1u64 - i { i } else { n - 1u64 - i }
             let e = if ei < ej { ei } else { ej }
-            let calm = if e < rim { 0.90f32 + 0.10f32 * e.to_f32() / rim.to_f32() } else { 1.0f32 }
+            let calm = if e < rim { 0.90f32 + e.to_f32() * rim_scale } else { 1.0f32 }
             let h = (f.height[c] + f.velocity[c]) * calm
             f.height[c] = if h > 0.35f32 { 0.35f32 } else if h < -0.35f32 { -0.35f32 } else { h }
             f.velocity[c] = f.velocity[c] * calm

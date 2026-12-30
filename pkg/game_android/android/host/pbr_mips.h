@@ -84,12 +84,34 @@ static void pbr_resample(
     }
 }
 
-// The chain of a `w` by `h` RGBA8 picture, or NULL without memory. The caller frees it.
-static uint8_t *pbr_build_chain(const uint8_t *rgba, uint32_t w, uint32_t h, bool is_srgb) {
-    uint8_t *chain = malloc(pbr_mip_texels(PBR_TEX_MIPS) * 4u);
-    if (!chain) return NULL;
-    (void)pthread_once(&g_pbr_srgb_once, pbr_init_srgb);
-    pbr_resample(rgba, w, h, chain, PBR_TEX_DIM, PBR_TEX_DIM);
+// Encodes finite-difference height slopes from `.r` into `.r` (dh/du) and `.a` (dh/dv) at 1/255
+// precision centered at 128 so shaders read height gradients in 1 fetch instead of 3. Because
+// forward differences telescope under 2x2 box filtering, standard mip generation preserves exact
+// mip-attenuated gradients (2^-m) at every mip level.
+static void pbr_encode_ormh_grad(uint8_t *rgba, uint32_t dim) {
+    uint8_t *h = malloc((size_t)dim * (size_t)dim);
+    if (!h) return;
+    for (size_t i = 0u; i < (size_t)dim * (size_t)dim; i++) h[i] = rgba[i * 4u];
+    for (uint32_t y = 0u; y < dim; y++) {
+        uint32_t yn = (y + 1u < dim) ? (y + 1u) : 0u;
+        const uint8_t *row = h + (size_t)y * dim;
+        const uint8_t *rown = h + (size_t)yn * dim;
+        uint8_t *out = rgba + (size_t)y * dim * 4u;
+        for (uint32_t x = 0u; x < dim; x++) {
+            uint32_t xn = (x + 1u < dim) ? (x + 1u) : 0u;
+            int h0 = (int)row[x];
+            int dx = (int)row[xn] - h0;
+            int dy = (int)rown[x] - h0;
+            if (dx < -127) dx = -127; else if (dx > 127) dx = 127;
+            if (dy < -127) dy = -127; else if (dy > 127) dy = 127;
+            out[x * 4u + 0u] = (uint8_t)(128 + dx);
+            out[x * 4u + 3u] = (uint8_t)(128 + dy);
+        }
+    }
+    free(h);
+}
+
+static void pbr_build_mips_from_base(uint8_t *chain, bool is_srgb) {
     const uint8_t *src = chain;
     for (uint32_t m = 1u; m < PBR_TEX_MIPS; m++) {
         const size_t from = PBR_TEX_DIM >> (m - 1u), dim = PBR_TEX_DIM >> m;
@@ -109,6 +131,25 @@ static uint8_t *pbr_build_chain(const uint8_t *rgba, uint32_t w, uint32_t h, boo
         }
         src = dst;
     }
+}
+
+// The chain of a `w` by `h` RGBA8 picture, or NULL without memory. The caller frees it.
+static uint8_t *pbr_build_chain(const uint8_t *rgba, uint32_t w, uint32_t h, bool is_srgb) {
+    uint8_t *chain = malloc(pbr_mip_texels(PBR_TEX_MIPS) * 4u);
+    if (!chain) return NULL;
+    (void)pthread_once(&g_pbr_srgb_once, pbr_init_srgb);
+    pbr_resample(rgba, w, h, chain, PBR_TEX_DIM, PBR_TEX_DIM);
+    pbr_build_mips_from_base(chain, is_srgb);
+    return chain;
+}
+
+// Builds an ORMH mip chain with precomputed height gradients in .r (dh/du) and .a (dh/dv).
+static uint8_t *pbr_build_ormh_chain(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    uint8_t *chain = malloc(pbr_mip_texels(PBR_TEX_MIPS) * 4u);
+    if (!chain) return NULL;
+    pbr_resample(rgba, w, h, chain, PBR_TEX_DIM, PBR_TEX_DIM);
+    pbr_encode_ormh_grad(chain, PBR_TEX_DIM);
+    pbr_build_mips_from_base(chain, false);
     return chain;
 }
 

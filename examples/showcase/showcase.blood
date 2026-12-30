@@ -1001,10 +1001,11 @@ pub fn upload_scene(mut m: Model) needs { game_render.Scene3D, game_platform.Pla
 }
 
 pub fn record_stats(mut m: Model, now_ns: u64, ui_ms_override: f32) needs { game_render.Scene3D } {
+    m.scene_status = game_render.Scene3D.status()
+    if !m.show_stats { return }
     if m.chip.len() == 0u64 {
         m.chip = game_render.gpu_chip_name()
     }
-    m.scene_status = game_render.Scene3D.status()
     let tel = game_render.HostTelemetry {}
     game_render.Scene3D.telemetry(mut tel)
     let (bodies, awake, contacts, joints, islands) = match m.scene {
@@ -1310,6 +1311,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ToggleStats => {
             m.show_stats = !m.show_stats
+            if m.show_stats { m.stats.restart() }
             m.settings_dirty = true
         }
         .SetDetail(step) => {

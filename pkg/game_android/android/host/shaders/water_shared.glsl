@@ -69,20 +69,34 @@ vec4 w_field(vec2 p) {
 
 // --- Waves ---
 
-// Sums the waves in slots first..first+count-1. A wave shorter than a few samples fades out.
-float w_wave_sum(vec2 p, int first, int count, float amp, float spacing, OUT(vec2) slope) {
+// Sums wave heights only (vertex stage: skips 10 wasted cos() slope evaluations).
+float w_wave_height(vec2 p, int first, int count, float amp, float spacing) {
     float h = 0.0;
-    slope = vec2(0.0);
     if (amp <= 0.0) return 0.0;
     for (int i = first; i < first + count; i++) {
         vec4 w = WP(i);
-        float len = 6.2831853 / max(length(w.xy), 1e-4);
+        if (w.z <= 0.0) continue;
+        float len = 6.2831853 * inversesqrt(max(dot(w.xy, w.xy), 1e-8));
+        if (spacing >= len * 0.45) continue;
         float a = w.z * amp * (1.0 - smoothstep(len * 0.18, len * 0.45, spacing));
-        float th = dot(w.xy, p) + w.w;
-        h += a * sin(th);
-        slope += w.xy * (a * cos(th));
+        h += a * sin(dot(w.xy, p) + w.w);
     }
     return h;
+}
+
+// Sums wave slopes only (fragment stage: skips 10 wasted sin() height evaluations).
+vec2 w_wave_slope(vec2 p, int first, int count, float amp, float spacing) {
+    vec2 slope = vec2(0.0);
+    if (amp <= 0.0) return slope;
+    for (int i = first; i < first + count; i++) {
+        vec4 w = WP(i);
+        if (w.z <= 0.0) continue;
+        float len = 6.2831853 * inversesqrt(max(dot(w.xy, w.xy), 1e-8));
+        if (spacing >= len * 0.45) continue;
+        float a = w.z * amp * (1.0 - smoothstep(len * 0.18, len * 0.45, spacing));
+        slope += w.xy * (a * cos(dot(w.xy, p) + w.w));
+    }
+    return slope;
 }
 
 float w_wind_shelter(float depth) {
@@ -253,6 +267,8 @@ vec3 w_laps(vec2 p, float depth, float grid, bool hulls, INOUT(Lap) lap) {
     lap.force = 0.0;
     lap.grad = vec2(0.0);
     int count = int(WP(32).w);
+    int afloat = hulls ? int(WP(42).w) : 0;
+    if (count <= 0 && afloat <= 0) return vec3(0.0);
     float wide = WP(32).y;
     for (int i = 0; i < count; i++) {
         vec4 body = WP(34 + i);
@@ -277,7 +293,6 @@ vec3 w_laps(vec2 p, float depth, float grid, bool hulls, INOUT(Lap) lap) {
             w_lap_join(lap, d, away, l - 0.9129 * r, dir, sea);
         }
     }
-    int afloat = hulls ? int(WP(42).w) : 0;
     for (int i = 0; i < afloat; i++) {
         vec4 size = WP(44 + 2 * i);
         // Under way, the rings give way to the wake.
@@ -329,16 +344,67 @@ vec3 w_laps(vec2 p, float depth, float grid, bool hulls, INOUT(Lap) lap) {
     return vec3(leaving * (a - LAP_MEAN) + swing * (b - LAP_MEAN), slope) * size;
 }
 
+// Height-only lapping for the vertex stage (skips 4x hexagon finite-diff & slope trig).
+float w_laps_height(vec2 p, float depth, float grid) {
+    int count = int(WP(32).w);
+    if (count <= 0) return 0.0;
+    Lap lap;
+    lap.way = 1e9;
+    lap.spacing = 1.0;
+    lap.share = 0.0;
+    lap.range = 1.0;
+    lap.ring = 0.0;
+    lap.beat = 0.0;
+    lap.come = 0.0;
+    lap.force = 0.0;
+    lap.grad = vec2(0.0);
+    float wide = WP(32).y;
+    for (int i = 0; i < count; i++) {
+        vec4 body = WP(34 + i);
+        float r = abs(body.z);
+        vec2 to = p - body.xy;
+        float l = length(to);
+        float spacing = 0.18 + (clamp(0.42 * sqrt(r), 0.25, 1.5) - 0.18) * wide;
+        if (l - r > spacing * 6.8) continue;
+        vec2 dir = to / max(l, 1e-4);
+        float life = body.z < 0.0 ? WP(33).x : 1.0;
+        vec3 sea = vec3(spacing, body.w * WP(32).x, life * (1.6 + 3.0 * wide));
+        if (body.z >= 0.0) {
+            w_lap_join(lap, max(l - r, 0.0), dir, l - r, dir, sea);
+        } else {
+            float d = max(w_hexagon(to, r), 0.0);
+            w_lap_join(lap, d, dir, l - 0.9129 * r, dir, sea);
+        }
+    }
+    lap.share *= smoothstep(0.02, 0.2, depth);
+    if (lap.way >= lap.range || lap.share <= 0.0) return 0.0;
+    float s = lap.way;
+    float t = WP(6).w;
+    float beat = -WP(32).z;
+    float a0 = dot(p, vec2(2.3, 1.1)) + 0.35 * t;
+    float a1 = dot(p, vec2(-1.9, 3.1)) - 0.5 * t + 1.7;
+    beat += 0.025 * sin(a0) + 0.015 * sin(a1);
+    float gone_x = w_lap_clock(s + beat).x;
+    float come_x = w_lap_clock(beat - s / 2.2).x;
+    float th = dot(p, vec2(0.83, -1.12)) + 2.1 * (s + beat) + 0.9;
+    float force = 0.74 + 0.26 * sin(th);
+    float fade = 1.0 - s / lap.range;
+    float cell = grid * length(lap.grad);
+    float leaving = force * fade * fade * (1.0 - smoothstep(0.3, 0.55, cell));
+    float decay = 1.2 * exp(-0.55 * s) * (1.0 - smoothstep(0.8, 1.4, cell));
+    float swing = decay * min(1.0, lap.range - s);
+    float size = 0.23 * lap.spacing * lap.share;
+    return (leaving * (w_lap_ridge(gone_x) - LAP_MEAN) + swing * (w_lap_ridge(come_x) - LAP_MEAN)) * size;
+}
+
 // Everything that moves the surface, for the vertex stage.
 float w_height(vec2 p, float spacing) {
     vec4 m = w_map(p);
     float depth = -m.x;
-    vec2 unused;
-    float h = w_wave_sum(p, 16, 6, w_wind_shelter(depth), spacing, unused);
-    h += w_wave_sum(p, 22, 4, smoothstep(WP(6).x, WP(6).y, depth), spacing, unused);
+    float h = w_wave_height(p, 16, 6, w_wind_shelter(depth), spacing);
+    h += w_wave_height(p, 22, 4, smoothstep(WP(6).x, WP(6).y, depth), spacing);
     h += w_surf(p, m.y, depth).x;
-    Lap lap;
-    h += w_laps(p, depth, spacing, false, lap).x;
+    h += w_laps_height(p, depth, spacing);
     return h + w_field(p).x;
 }
 
@@ -353,11 +419,12 @@ vec2 w_ripple_layer(vec2 p, vec2 flow, vec2 vel, float scale, float period, floa
     float p1 = fract(c1);
     vec2 j0 = fract(floor(c0) * vec2(0.618, 0.414) + salt);
     vec2 j1 = fract(floor(c1) * vec2(0.618, 0.414) + salt + 0.5);
+    float inv_scale = 1.0 / scale;
     vec2 base = p - vel * WP(6).w;
-    vec2 gx = dx / scale;
-    vec2 gy = dy / scale;
-    vec2 a0 = DETAIL_GRAD((base - flow * (p0 * period)) / scale + j0, gx, gy).xy;
-    vec2 a1 = DETAIL_GRAD((base - flow * (p1 * period)) / scale + j1, gx, gy).xy;
+    vec2 gx = dx * inv_scale;
+    vec2 gy = dy * inv_scale;
+    vec2 a0 = DETAIL_GRAD((base - flow * (p0 * period)) * inv_scale + j0, gx, gy).xy;
+    vec2 a1 = DETAIL_GRAD((base - flow * (p1 * period)) * inv_scale + j1, gx, gy).xy;
     float w = abs(1.0 - 2.0 * p0);
     return mix(a0, a1, w) * inversesqrt(w * w + (1.0 - w) * (1.0 - w));
 }
@@ -450,17 +517,24 @@ vec3 w_lap_foam(vec2 p, Lap lap, float footprint, vec2 dx, vec2 dy) {
 // under way it piles up at the bow and streams off the stern.
 float w_hull_foam(vec2 p, vec2 dx, vec2 dy) {
     int count = int(WP(42).w);
+    if (count <= 0) return 0.0;
     float foam = 0.0;
     float t = WP(6).w;
+    bool clump_ready = false;
+    float clump = 0.0;
+    float wave_p = 0.8 + 0.2 * sin(1.9 * t + 2.3 * dot(p, vec2(0.83, -1.12)));
     for (int i = 0; i < count; i++) {
-        vec4 size = WP(44 + 2 * i);
         vec4 hull = w_hull(p, i);
         if (hull.x > 1.0) continue;
+        vec4 size = WP(44 + 2 * i);
+        if (!clump_ready) {
+            clump = DETAIL_GRAD(p / 1.6 + vec2(0.011, 0.007) * t, dx / 1.6, dy / 1.6).w;
+            clump_ready = true;
+        }
         float way = smoothstep(0.15, 1.3, size.z);
         float ends = 0.5 * smoothstep(0.2, 0.9, hull.y) + 0.8 * smoothstep(0.3, 1.0, -hull.y);
-        float clump = DETAIL_GRAD(p / 1.6 + vec2(0.011, 0.007) * t, dx / 1.6, dy / 1.6).w;
         float reach = clamp(0.55 * sqrt(size.x * abs(size.y)), 0.2, 0.42);
-        reach *= 0.8 + 0.2 * sin(1.9 * t + 2.3 * dot(p, vec2(0.83, -1.12))) + way * ends;
+        reach *= wave_p + way * ends;
         float edge = 1.0 - smoothstep(0.3 * reach, reach, hull.x + reach * 0.8 * (0.5 - clump));
         foam = max(foam, edge * size.w);
     }
@@ -598,14 +672,22 @@ vec3 w_key_dir(OUT(vec3) radiance) {
     return moon;
 }
 
+vec2 w_rot(vec2 v, float ca, float sa) {
+    return vec2(v.x * ca - v.y * sa, v.x * sa + v.y * ca);
+}
+
 // Where the sunlight or moonlight that reaches a point under water came through the surface. Water
 // bends it steeply down, so even a low sun lights the bed of a pool.
-vec3 w_light_entry(vec3 wp) {
+vec3 w_light_entry_l(vec3 wp, vec3 L) {
     float under = w_level() - wp.y;
     if (under <= 0.0) return wp;
+    vec2 slant = L.xz * (1.0 / 1.333);
+    return vec3(wp.xz + slant * (under * inversesqrt(max(1.0 - dot(slant, slant), 0.1))), w_level()).xzy;
+}
+
+vec3 w_light_entry(vec3 wp) {
     vec3 unused;
-    vec2 slant = w_key_dir(unused).xz / 1.333;
-    return vec3(wp.xz + slant * (under / sqrt(max(1.0 - dot(slant, slant), 0.1))), w_level()).xzy;
+    return w_light_entry_l(wp, w_key_dir(unused));
 }
 
 // Where the shadow map holds a point: xy its place on the map, z its depth. The light is parallel,
@@ -631,30 +713,30 @@ float w_sunlit(vec3 place, vec2 offset, float bias) {
     return place.z - bias <= SHADOW_DEPTH(place.xy + offset) ? 1.0 : 0.0;
 }
 
-// The i-th of n points spread evenly over a disc, turned from pixel to pixel.
-vec2 w_disc(int i, float n, float turn) {
-    float angle = float(i) * 2.39996323 + turn;
-    return vec2(cos(angle), sin(angle)) * sqrt((float(i) + 0.5) / n);
-}
-
 // How much sun reaches the surface.
 float w_surface_shadow(vec3 wp) {
+    if (!SHADOWS_ON) return 1.0;
     vec3 place = w_shade_place(wp + vec3(0.0, 0.014, 0.0));
     float known = w_shade_known(place);
     if (known <= 0.0) return 1.0;
     float radius = 0.03 * w_shade_scale();
     float turn = SHADOW_TURN;
-    float lit = 0.0;
-    for (int i = 0; i < 4; i++) {
-        lit += w_sunlit(place, w_disc(i, 4.0, turn) * radius, 0.0006);
-    }
-    return mix(1.0, lit / 4.0, known);
+    float ca = cos(turn) * radius;
+    float sa = sin(turn) * radius;
+    float lit = w_sunlit(place, w_rot(vec2(+0.353553, +0.000000), ca, sa), 0.0006)
+              + w_sunlit(place, w_rot(vec2(-0.451544, +0.413652), ca, sa), 0.0006)
+              + w_sunlit(place, w_rot(vec2(+0.069116, -0.787542), ca, sa), 0.0006)
+              + w_sunlit(place, w_rot(vec2(+0.569142, +0.742346), ca, sa), 0.0006);
+    return mix(1.0, lit * 0.25, known);
 }
 
 // How much sun reaches the bed. Waves spread the light on its way down, so a shadow grows softer and
 // fainter with depth, less so in clear water.
 float w_bed_shadow(vec3 wp, float ndl) {
-    vec3 entry = w_light_entry(wp);
+    if (!SHADOWS_ON) return 1.0;
+    vec3 unused;
+    vec3 L = w_key_dir(unused);
+    vec3 entry = w_light_entry_l(wp, L);
     vec3 top = w_shade_place(entry);
     float under = max(w_level() - wp.y, 0.0);
     float strength = (1.0 - 0.22 * smoothstep(0.0, 0.3, under))
@@ -663,47 +745,82 @@ float w_bed_shadow(vec3 wp, float ndl) {
     float bias = 0.00055 + 0.0011 * (1.0 - ndl);
     float scale = w_shade_scale();
     float turn = SHADOW_TURN;
-    float n = SIMPLE_SHADING ? 4.0 : 11.0;
+    float ca0 = cos(turn);
+    float sa0 = sin(turn);
     float radius = (0.015 + 0.16 * min(under, 2.0)) * scale;
-    float lit = 0.0;
-    for (int i = 0; i < int(n); i++) {
-        lit += w_sunlit(top, w_disc(i, n, turn) * radius, bias);
+    float ca = ca0 * radius;
+    float sa = sa0 * radius;
+    float lit_avg;
+    if (SIMPLE_SHADING) {
+        float lit = w_sunlit(top, w_rot(vec2(+0.353553, +0.000000), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.451544, +0.413652), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.069116, -0.787542), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.569142, +0.742346), ca, sa), bias);
+        lit_avg = lit * 0.25;
+    } else {
+        float lit = w_sunlit(top, w_rot(vec2(+0.213201, +0.000000), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.272292, +0.249441), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.041679, -0.474906), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.343206, +0.447651), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.629825, -0.111407), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.596625, -0.379524), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.199559, +0.742351), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.380581, -0.732786), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.825710, +0.301548), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(-0.859013, +0.354588), ca, sa), bias)
+                  + w_sunlit(top, w_rot(vec2(+0.414101, -0.884910), ca, sa), bias);
+        lit_avg = lit * (1.0 / 11.0);
     }
-    // What stands on the bed also hides the sun with the part of it that is under water. Look for it
-    // from close to the bed, but not so far down that a low sun would draw a second shadow.
-    vec3 unused;
-    vec3 L = w_key_dir(unused);
+    // What stands on the bed also hides the sun with the part of it that is under water.
     float across = length(L.xz);
-    float spread = across / max(L.y, 0.05) - across / sqrt(1.777 - across * across);
+    float spread = across / max(L.y, 0.05) - across * inversesqrt(1.777 - across * across);
     float share = min(under, 0.5 / max(spread, 0.05)) / max(under, 1e-4);
     vec3 low = w_shade_place(mix(entry, wp, share));
-    float near_n = SIMPLE_SHADING ? 2.0 : 5.0;
     radius = (0.015 + 0.06 * min(under, 2.0)) * scale;
-    float foot = 0.0;
-    for (int i = 0; i < int(near_n); i++) {
-        foot += w_sunlit(mix(low, top, 0.45 * (float(i) + 0.5) / near_n), w_disc(i, near_n, turn) * radius, bias);
+    ca = ca0 * radius;
+    sa = sa0 * radius;
+    float foot_avg;
+    if (SIMPLE_SHADING) {
+        float foot = w_sunlit(mix(low, top, 0.1125), w_rot(vec2(+0.500000, +0.000000), ca, sa), bias)
+                   + w_sunlit(mix(low, top, 0.3375), w_rot(vec2(-0.638580, +0.584992), ca, sa), bias);
+        foot_avg = foot * 0.5;
+    } else {
+        float foot = w_sunlit(mix(low, top, 0.045), w_rot(vec2(+0.316228, +0.000000), ca, sa), bias)
+                   + w_sunlit(mix(low, top, 0.135), w_rot(vec2(-0.403874, +0.369981), ca, sa), bias)
+                   + w_sunlit(mix(low, top, 0.225), w_rot(vec2(+0.061819, -0.704399), ca, sa), bias)
+                   + w_sunlit(mix(low, top, 0.315), w_rot(vec2(+0.509056, +0.663974), ca, sa), bias)
+                   + w_sunlit(mix(low, top, 0.405), w_rot(vec2(-0.934181, -0.165244), ca, sa), bias);
+        foot_avg = foot * 0.2;
     }
-    return mix(1.0, min(lit / n, foot / near_n), strength);
+    return mix(1.0, min(lit_avg, foot_avg), strength);
 }
 
 // How much sun reaches the water that one looks through, down to `deep` metres. This joins the
 // shadow on the bed to the thing that floats above it.
-float w_column_shadow(vec3 wp, vec3 V, float deep) {
-    vec3 down = refract(-V, vec3(0.0, 1.0, 0.0), 0.75);
+float w_column_shadow(vec3 wp, vec3 V, float deep, vec3 L) {
+    if (!SHADOWS_ON) return 1.0;
     vec3 still = vec3(wp.x, w_level(), wp.z);
     vec3 top = w_shade_place(still);
-    vec3 low = w_shade_place(w_light_entry(still + down * (deep / max(0.2, -down.y))));
     float known = w_shade_known(top);
     if (known <= 0.0) return 1.0;
+    vec3 down = refract(-V, vec3(0.0, 1.0, 0.0), 0.75);
+    vec3 low = w_shade_place(w_light_entry_l(still + down * (deep / max(0.2, -down.y)), L));
     float scale = w_shade_scale();
     float turn = SHADOW_TURN;
-    float n = SIMPLE_SHADING ? 3.0 : 5.0;
-    float lit = 0.0;
-    for (int i = 0; i < int(n); i++) {
-        float part = (float(i) + 0.5) / n;
-        lit += w_sunlit(mix(top, low, part), w_disc(i, n, turn) * ((0.03 + 0.16 * deep * part) * scale), 0.0006);
+    float ca = cos(turn) * scale;
+    float sa = sin(turn) * scale;
+    if (SIMPLE_SHADING) {
+        float lit = w_sunlit(mix(top, low, 0.166667), w_rot(vec2(+0.408248, +0.000000), ca, sa) * (0.03 + 0.026667 * deep), 0.0006)
+                  + w_sunlit(mix(top, low, 0.500000), w_rot(vec2(-0.521399, +0.477644), ca, sa) * (0.03 + 0.080000 * deep), 0.0006)
+                  + w_sunlit(mix(top, low, 0.833333), w_rot(vec2(+0.079808, -0.909376), ca, sa) * (0.03 + 0.133333 * deep), 0.0006);
+        return mix(1.0, lit * (1.0 / 3.0), known);
     }
-    return mix(1.0, lit / n, known);
+    float lit = w_sunlit(mix(top, low, 0.1), w_rot(vec2(+0.316228, +0.000000), ca, sa) * (0.03 + 0.016 * deep), 0.0006)
+              + w_sunlit(mix(top, low, 0.3), w_rot(vec2(-0.403874, +0.369981), ca, sa) * (0.03 + 0.048 * deep), 0.0006)
+              + w_sunlit(mix(top, low, 0.5), w_rot(vec2(+0.061819, -0.704399), ca, sa) * (0.03 + 0.080 * deep), 0.0006)
+              + w_sunlit(mix(top, low, 0.7), w_rot(vec2(+0.509056, +0.663974), ca, sa) * (0.03 + 0.112 * deep), 0.0006)
+              + w_sunlit(mix(top, low, 0.9), w_rot(vec2(-0.934181, -0.165244), ca, sa) * (0.03 + 0.144 * deep), 0.0006);
+    return mix(1.0, lit * 0.2, known);
 }
 
 vec3 w_sky_fill() {
@@ -727,36 +844,43 @@ vec3 w_body_light(vec3 key, float sun_y, float open) {
     return mix(light, vec3(dot(light, vec3(0.2126, 0.7152, 0.0722))), 0.9);
 }
 
-vec3 w_fog(vec3 color, vec3 view_dir, float dist, float y) {
+vec3 w_fog_k(vec3 color, vec3 view_dir, float dist, float y, vec3 L, vec3 rad) {
     float density = max(FRAME(atmo_sky_zenith_fog).w, 0.0);
+    if (density <= 0.0) return color;
     float f = clamp(1.0 - exp(-max(dist - 4.5, 0.0) * density * 0.55 * exp(-max(y, 0.0) * 0.14)), 0.0, 0.72);
     vec3 fog = mix(FRAME(atmo_sky_horiz_exp).rgb, FRAME(atmo_sky_zenith_fog).rgb,
                    clamp(0.32 + max(view_dir.y, 0.0) * 0.45, 0.0, 0.65));
-    vec3 rad;
-    vec3 L = w_key_dir(rad);
-    fog += rad * (pow(max(dot(view_dir, L), 0.0), 5.0) * 0.22);
+    float vl = max(dot(view_dir, L), 0.0);
+    float vl2 = vl * vl;
+    fog += rad * (vl2 * vl2 * vl * 0.22);
     return mix(color, fog, f);
 }
 
 // Diffuse light from the point lights at p.
 vec3 w_lamp_diffuse(vec3 p, vec3 N) {
+    if (FRAME(point_col_int)[0].w + FRAME(point_col_int)[1].w +
+        FRAME(point_col_int)[2].w + FRAME(point_col_int)[3].w <= 0.05) return vec3(0.0);
     vec3 sum = vec3(0.0);
     for (int i = 0; i < 4; i++) {
         vec4 pr = FRAME(point_pos_radius)[i];
         vec4 ci = FRAME(point_col_int)[i];
         if (pr.w <= 0.2 || ci.w <= 0.05) continue;
         vec3 to_l = pr.xyz - p;
-        float d = length(to_l);
-        if (d >= pr.w) continue;
+        float d2 = dot(to_l, to_l);
+        if (d2 >= pr.w * pr.w) continue;
+        float d = sqrt(d2);
         float r = d / pr.w;
-        float win = max(1.0 - r * r * r * r, 0.0);
-        sum += ci.rgb * (ci.w * 1.4 * win * win / (d * d + 0.28) * max(dot(N, to_l / max(d, 1e-4)), 0.0));
+        float r2 = r * r;
+        float win = max(1.0 - r2 * r2, 0.0);
+        sum += ci.rgb * (ci.w * 1.4 * win * win / (d2 + 0.28) * max(dot(N, to_l / max(d, 1e-4)), 0.0));
     }
     return sum;
 }
 
 // Streaks under the point lights: narrow across the view, long towards the viewer.
 vec3 w_lamp_streaks(vec3 p, vec3 V, vec3 R, vec2 ripple, float rough) {
+    if (FRAME(point_col_int)[0].w + FRAME(point_col_int)[1].w +
+        FRAME(point_col_int)[2].w + FRAME(point_col_int)[3].w <= 0.05) return vec3(0.0);
     vec3 sum = vec3(0.0);
     vec2 across = w_unit(vec3(-V.z, 0.0, V.x), vec3(1.0, 0.0, 0.0)).xz;
     float grain = dot(ripple, normalize(V.xz + vec2(1e-5)));
@@ -783,11 +907,14 @@ vec3 w_lamp_streaks(vec3 p, vec3 V, vec3 R, vec2 ripple, float rough) {
 
 // What lies behind the surface, bent by the waves. Alpha is unused.
 // gap: how far below the surface it lies (m), negative where nothing below water shows.
-vec4 w_under(vec3 wp, vec3 V, vec3 N, float depth, float dist, OUT(float) gap) {
-    vec4 here = SCENE_AT(PROJECT(wp));
+vec4 w_under(vec3 wp, vec3 V, vec3 N, float dist, vec4 here, OUT(float) gap) {
     gap = wp.y - here.w;
     if (gap < -0.003 || dist > 90.0) {
         gap = -1.0;
+        return here;
+    }
+    // Deep opaque water fully absorbs the refracted bed; skip the second full-res fetch.
+    if (gap * WP(0).w > 4.5 && (WP(42).x <= 0.0 || gap >= 2.6)) {
         return here;
     }
     vec3 up = vec3(0.0, 1.0, 0.0);
@@ -822,15 +949,21 @@ vec3 w_mirror(vec3 wp, vec3 V, vec2 tilt, float blur) {
     float scale = WP(14).x;
     vec2 last = vec2(scale) - 3.0 * FRAME(screen_params).xy;
     // A small image is blurred by at least a pixel or so of its own, or its pixels would show.
-    vec2 r = max(vec2(exp2(min(blur, 5.0)) / 1500.0), 2.6 * FRAME(screen_params).xy / scale);
-    vec3 sum = MIRROR_TEX(clamp(uv * scale, vec2(0.002), last)) * 2.0;
-    for (int i = 0; i < 8; i++) {
-        float ring = i < 4 ? 0.55 : 1.0;
-        float angle = 0.7853982 * float(i * 2) + (i < 4 ? 0.0 : 0.7853982);
-        vec2 off = vec2(cos(angle), sin(angle)) * (r * ring);
-        sum += MIRROR_TEX(clamp((uv + off) * scale, vec2(0.002), last));
-    }
-    return min(sum / 10.0, vec3(4.0));
+    vec2 r = max(vec2(exp2(min(blur, 5.0)) * (1.0 / 1500.0)), 2.6 * FRAME(screen_params).xy / scale);
+    vec2 uv_s = uv * scale;
+    vec2 rs55 = r * (0.55 * scale);
+    vec2 rs71 = r * (0.70710678 * scale);
+    vec2 lo = vec2(0.002);
+    vec3 sum = MIRROR_TEX(clamp(uv_s, lo, last)) * 2.0;
+    sum += MIRROR_TEX(clamp(uv_s + vec2( rs55.x, 0.0), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2( 0.0, rs55.y), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2(-rs55.x, 0.0), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2( 0.0,-rs55.y), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2( rs71.x, rs71.y), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2(-rs71.x, rs71.y), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2(-rs71.x,-rs71.y), lo, last));
+    sum += MIRROR_TEX(clamp(uv_s + vec2( rs71.x,-rs71.y), lo, last));
+    return min(sum * 0.1, vec3(4.0));
 }
 
 // Shades the open water. `color` is premultiplied by its alpha.
@@ -841,9 +974,10 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     vec3 to_eye = eye - wp;
     float dist = length(to_eye);
     vec3 V = to_eye / max(dist, 1e-4);
-    vec3 key;
-    vec3 L = w_key_dir(key);
-    key *= smoothstep(-0.02, 0.06, L.y);
+    vec3 key_raw;
+    vec3 L = w_key_dir(key_raw);
+    vec3 key = key_raw * smoothstep(-0.02, 0.06, L.y);
+    vec2 sun_h = normalize(L.xz + vec2(1e-5));
     float t = WP(6).w;
 
     vec4 m = w_map(p);
@@ -853,10 +987,8 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
 
     // Slope: swell, wind waves, surf, wakes, lapping, rain and ripples.
     float shelter = mix(1.0, smoothstep(0.2, 3.0, depth), WP(5).x);
-    vec2 swell_slope;
-    vec2 wind_slope;
-    w_wave_sum(p, 22, 4, smoothstep(WP(6).x, WP(6).y, depth), fp, swell_slope);
-    w_wave_sum(p, 16, 6, w_wind_shelter(depth), fp, wind_slope);
+    vec2 swell_slope = w_wave_slope(p, 22, 4, smoothstep(WP(6).x, WP(6).y, depth), fp);
+    vec2 wind_slope = w_wave_slope(p, 16, 6, w_wind_shelter(depth), fp);
     vec4 surf = w_surf(p, sd, depth);
     vec2 seaward = surf.w > 0.0 ? w_seaward(p) : vec2(0.0);
     vec4 field = w_field(p);
@@ -893,7 +1025,7 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     slope += wind_slope + seaward * surf.y + field.zw + laps.yz;
     vec3 swell_n = normalize(vec3(-swell_slope.x, 1.0, -swell_slope.y));
     vec3 N = normalize(vec3(-slope.x - swell_slope.x, 1.0, -slope.y - swell_slope.y));
-    if (WP(42).y > 0.0) {
+    if (WP(42).y > 0.0 && fp < 0.06 && ripple_amt > 0.0) {
         // Capillaries, carried about by the longer ripples.
         vec2 dir = vec2(0.866 * WP(3).x - 0.5 * WP(3).y, 0.5 * WP(3).x + 0.866 * WP(3).y);
         vec2 fine = DETAIL_GRAD((p - dir * (0.55 * t)) / 1.7 + ripple * 0.045, dx / 1.7, dy / 1.7).xy;
@@ -909,10 +1041,14 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     // mirror, screen-space reflections add the scenery afterwards.
     float glassy = WP(5).y;
     float ndv = max(dot(N, V), 0.0);
-    float F = 0.02 + 0.98 * pow(1.0 - min(1.0, ndv + rough * 0.14), 5.0);
+    float ft = 1.0 - min(1.0, ndv + rough * 0.14);
+    float ft2 = ft * ft;
+    float F = 0.02 + 0.98 * (ft2 * ft2 * ft);
     F = mix(F, 1.0, w_sat(glassy * (1.0 - 0.75 * paw_mask * step(0.001, WP(3).w) + 0.5 * paw_shim)
                           * (1.0 - 0.6 * rough * (1.0 - 0.7 * paw_shim))));
     F = w_sat(F * WP(5).z);
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y);
     vec3 refl;
     // The mirror image belongs to the still level. Water at another height shows the sky.
     bool in_mirror = WP(14).x > 0.0 && abs(wp.y - w_level()) < 0.8;
@@ -923,30 +1059,27 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         tilt -= laps.yz * mix(-1.0, 1.5, smoothstep(0.1, 1.1, lap.way));
         refl = w_mirror(wp, V, tilt, WP(15).w + 1.6 * paw_mask * WP(5).y * step(0.001, WP(3).w) + 3.0 * rough);
     } else {
-        vec3 R0 = reflect(-V, N);
-        R0.y = abs(R0.y);
         float sky_rough = 0.12 + 0.3 * rough;
-        refl = min(SKY_REFLECTION(R0, sky_rough) - w_sun_image(R0, sky_rough) * smoothstep(0.2, 0.6, V.y), vec3(2.5));
+        refl = min(SKY_REFLECTION(R, sky_rough) - w_sun_image(R, sky_rough) * smoothstep(0.2, 0.6, V.y), vec3(2.5));
         refl = max(refl, vec3(0.0));
         if (WP(27).y > 0.0) {
             // Scenery out of reach of the screen-space pass, seen from the middle of the scene.
-            vec3 from_probe = wp - vec3(0.0, 2.25, 0.0) + R0 * WP(27).z;
+            vec3 from_probe = wp - vec3(0.0, 2.25, 0.0) + R * WP(27).z;
             refl = mix(refl, min(SCENERY_REFLECTION(from_probe, 2.0 * rough), vec3(4.0)), WP(27).y);
         }
     }
     vec3 horizon = FRAME(atmo_sky_horiz_exp).rgb * max(FRAME(atmo_sky_params).w, 0.0);
     vec3 zenith = FRAME(atmo_sky_zenith_fog).rgb * max(FRAME(atmo_sky_params).w, 0.0);
     refl = mix(refl, mix(horizon, zenith, 0.4), 0.3 * paw_shim * (1.0 - 0.65 * smoothstep(80.0, 320.0, dist)));
-    vec3 R = reflect(-V, N);
-    R.y = abs(R.y);
 
     // Body: the deeper the water, the more of its own colour and the less of the bed.
     float gap = -1.0;
     float straight = -1.0;
     vec4 under = vec4(0.0);
     if (WP(13).z > 0.0) {
-        straight = wp.y - SCENE_AT(PROJECT(wp)).w;
-        under = w_under(wp, V, N, depth, dist, gap);
+        vec4 here_s = SCENE_HERE();
+        straight = wp.y - here_s.w;
+        under = w_under(wp, V, N, dist, here_s, gap);
     }
     float cos_t = sqrt(1.0 - (1.0 - V.y * V.y) / 1.777);
     float hit = gap >= 0.0 ? min(max(gap, 0.0), depth) : depth;
@@ -955,13 +1088,13 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     float T = exp(-absorb * path);
     float deep_k = 1.0 - exp(-absorb * depth * 1.4);
     float open = mix(0.55, 1.0, shadow);
-    float within = mix(0.55, 1.0, w_column_shadow(wp, V, min(hit, 1.6)));
+    float within = mix(0.55, 1.0, w_column_shadow(wp, V, min(hit, 1.6), L));
     vec3 light = w_body_light(key, L.y, within);
     vec3 shallow = WP(1).rgb;
     vec3 body = mix(shallow, WP(0).rgb, deep_k) * light;
     // Sun through the wave faces that lean towards the viewer.
     vec2 vh = normalize(V.xz + vec2(1e-5));
-    float to_sun = max(dot(vh, -normalize(L.xz + vec2(1e-5))), 0.0);
+    float to_sun = max(dot(vh, -sun_h), 0.0);
     float face = clamp(dot(N.xz, vh) * 5.0 + 0.15, 0.0, 1.0);
     body += key * shallow * (WP(5).w * (0.02 + 0.10 * to_sun * to_sun) * face * within);
 
@@ -970,22 +1103,27 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     body *= 1.0 + facing / (1.0 + abs(facing) * 1.65);
 
     // Glitter: a normalised lobe on the rippled normal that widens where ripples go below a pixel.
-    vec3 H = normalize(L + V);
-    float sh = mix(WP(4).z, 150.0, rough * smoothstep(0.05, 0.6, fp / max(WP(4).x, 1e-3)));
-    float spec = min(pow(max(dot(N, H), 0.0), sh) * (sh + 8.0) / 70.0, 3.0);
-    // Seen from above, single facets would show as white blots.
-    spec *= mix(1.0, 0.03, smoothstep(0.3, 0.7, V.y));
-    vec3 glitter = key * (spec * 0.9 * WP(4).w * smoothstep(0.004, 0.05, 0.025 + ripple_amt) * shadow);
-    if (WP(42).y > 0.0) {
-        // The disc of the sun on every facet, widened by how much the normal varies within a pixel.
-        vec3 hx = DFDX(N);
-        vec3 hy = DFDY(N);
-        float width2 = min(0.00024 + 0.45 * (dot(hx, hx) + dot(hy, hy)), 1.0);
+    vec3 glitter = vec3(0.0);
+    if (WP(4).w > 0.0 && shadow > 0.001) {
+        vec3 H = normalize(L + V);
         float nh = max(dot(N, H), 0.0);
-        float ggx = 1.0 + (width2 - 1.0) * nh * nh;
-        float lobe = width2 / (3.14159265 * ggx * ggx);
-        vec3 disc = key * (WP(4).w * shadow * min(6.0, 0.012 * lobe) * smoothstep(0.0, 0.1, L.y));
-        glitter = mix(glitter, disc, WP(42).y);
+        if (WP(42).y < 0.999) {
+            float sh = mix(WP(4).z, 150.0, rough * smoothstep(0.05, 0.6, fp / max(WP(4).x, 1e-3)));
+            float spec = min(pow(nh, sh) * (sh + 8.0) / 70.0, 3.0);
+            // Seen from above, single facets would show as white blots.
+            spec *= mix(1.0, 0.03, smoothstep(0.3, 0.7, V.y));
+            glitter = key * (spec * 0.9 * WP(4).w * smoothstep(0.004, 0.05, 0.025 + ripple_amt) * shadow);
+        }
+        if (WP(42).y > 0.0) {
+            // The disc of the sun on every facet, widened by how much the normal varies within a pixel.
+            vec3 hx = DFDX(N);
+            vec3 hy = DFDY(N);
+            float width2 = min(0.00024 + 0.45 * (dot(hx, hx) + dot(hy, hy)), 1.0);
+            float ggx = 1.0 + (width2 - 1.0) * nh * nh;
+            float lobe = width2 / (3.14159265 * ggx * ggx);
+            vec3 disc = key * (WP(4).w * shadow * min(6.0, 0.012 * lobe) * smoothstep(0.0, 0.1, L.y));
+            glitter = mix(glitter, disc, WP(42).y);
+        }
     }
     glitter += w_lamp_streaks(wp, V, R, ripple, max(rough, 0.35));
 
@@ -1001,7 +1139,9 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         float bounce = smoothstep(0.005, 0.23, dot(under.rgb, vec3(0.21, 0.72, 0.07)));
         vec3 seen = mix(scatter * mix(0.48, 1.0, bounce), under.rgb * 1.3, pass);
         // Dark things in the mirror image show strongly, bright sky hardly hides the bed.
-        float mirror = w_sat(WP(5).z * (0.038 + 0.962 * pow(1.0 - ndv, 5.0)));
+        float om = 1.0 - ndv;
+        float om2 = om * om;
+        float mirror = w_sat(WP(5).z * (0.038 + 0.962 * (om2 * om2 * om)));
         float dark = 1.0 - smoothstep(0.025, 0.25, dot(refl, vec3(0.21, 0.72, 0.07)));
         mirror += dark * (1.0 - mirror) * 0.76 * smoothstep(1.0, 3.0, WP(5).z) * (in_mirror ? 1.0 : 0.0);
         c = mix(c + (1.0 - a) * under.rgb, mix(seen, refl, mirror), clear);
@@ -1030,8 +1170,9 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     a = w_sat(a + dot(glitter + glow, vec3(0.33)));
 
     // Foam: breaking crests, the waterline, riffles over shallow beds, what wakes leave, and the
-    // water's edge on whatever stands in it.
-    vec3 foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * open) + w_lamp_diffuse(wp, N));
+    // water's edge on whatever stands in it. Compute foam_light lazily only when foam is present.
+    vec3 foam_light = vec3(0.0);
+    bool foam_light_ready = false;
     float far = 1.0 - smoothstep(60.0, 140.0, dist);
     float speed = length(flow);
     float contact = 0.0;
@@ -1051,7 +1192,9 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         vec4 moved = w_carried(p, known);
         float cover = mix(min(1.0, surf.z * 1.3), moved.x + moved.y * (1.0 - moved.x), known) * (1.0 - smoothstep(30.0, 95.0, dist));
         if (cover > 0.01) {
-            vec2 torn = w_lace(p - moved.zw, dx, dy, cover, normalize(L.xz + vec2(1e-5)));
+            foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * open) + w_lamp_diffuse(wp, N));
+            foam_light_ready = true;
+            vec2 torn = w_lace(p - moved.zw, dx, dy, cover, sun_h);
             float k = torn.x * carry * smoothstep(0.0, 0.02, depth) * smoothstep(0.0, 0.3, WP(9).x + 0.3 * surf.z);
             c = mix(c, foam_light * torn.y, k);
             a = mix(a, 1.0, k);
@@ -1067,11 +1210,14 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
     d = max(d, w_hull_foam(p, dx, dy));
     d *= far * smoothstep(0.0, 0.03, depth);
     if (d > 0.01) {
+        if (!foam_light_ready) {
+            foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * open) + w_lamp_diffuse(wp, N));
+            foam_light_ready = true;
+        }
         d = pow(min(d, 1.0), WP(42).z);
         float cyc = t / 2.2;
         float p0 = fract(cyc);
         float w0 = 1.0 - abs(1.0 - 2.0 * p0);
-        vec2 sun_h = normalize(L.xz + vec2(1e-5));
         vec2 torn;
         if (speed > 0.02) {
             vec2 l0 = w_lace(p - flow * (p0 * 2.2) + floor(cyc) * vec2(0.71, 0.37), dx, dy, d, sun_h);
@@ -1084,23 +1230,31 @@ void w_surface(vec3 wp, vec2 p, vec3 eye, float shadow, OUT(vec4) color, OUT(vec
         a = mix(a, 1.0, torn.x);
     }
     if (lap.share > 0.0 && lap.way < lap.range) {
+        if (!foam_light_ready) {
+            foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * open) + w_lamp_diffuse(wp, N));
+            foam_light_ready = true;
+        }
         // Light gathers under the crest of a ring and thins out under its trough.
         vec3 marks = w_lap_foam(p, lap, fp, dx, dy);
         c *= 1.0 - 0.36 * marks.z;
-        float focus = laps.x * 9.0 - dot(laps.yz, normalize(L.xz + vec2(1e-5))) * 2.4;
+        float focus = laps.x * 9.0 - dot(laps.yz, sun_h) * 2.4;
         c *= 1.0 + focus / (1.0 + abs(focus) * 1.65);
         c = mix(c, foam_light * mix(shallow, vec3(0.8, 1.0, 1.0), 0.65) * a, 0.85 * marks.x);
         c = mix(c, foam_light, marks.y);
         a = mix(a, 1.0, marks.y);
     }
     if (trail.x + trail.y > 0.0) {
+        if (!foam_light_ready) {
+            foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * open) + w_lamp_diffuse(wp, N));
+            foam_light_ready = true;
+        }
         a = mix(a, 1.0, 0.62 * trail.y);
         c = mix(c, foam_light * mix(shallow, vec3(0.8, 1.0, 1.0), 0.45) * a, 0.62 * trail.y);
         a = mix(a, 1.0, 0.94 * trail.x);
         c = mix(c, foam_light * vec3(0.96, 1.0, 1.0) * a, 0.94 * trail.x);
     }
 
-    vec3 fogged = max(w_fog(c / max(a, 1e-3), -V, dist, 0.0), vec3(0.0));
+    vec3 fogged = max(w_fog_k(c / max(a, 1e-3), -V, dist, 0.0, L, key_raw), vec3(0.0));
     float edge = 1.0 - smoothstep(WP(15).x, WP(15).y, dist);
     a *= edge;
     color = vec4(fogged * a, a);
@@ -1125,20 +1279,24 @@ vec3 w_shore(vec3 wp, vec3 N, vec3 albedo, vec3 eye, float shadow, OUT(vec2) rou
     vec3 to_eye = eye - wp;
     float dist = length(to_eye);
     vec3 V = to_eye / max(dist, 1e-4);
-    vec3 key;
-    vec3 L = w_key_dir(key);
-    key *= smoothstep(-0.02, 0.06, L.y);
+    vec3 key_raw;
+    vec3 L = w_key_dir(key_raw);
+    vec3 key = key_raw * smoothstep(-0.02, 0.06, L.y);
     vec2 sun_h = normalize(L.xz + vec2(1e-5));
     float fine = 1.0 - smoothstep(12.0, 45.0, dist);
 
-    // Dry ground: broad mottling, wind ripples and grain.
+    // Dry ground: broad mottling, wind ripples and grain (skip grain/speck fetches when sandy*fine == 0).
     vec4 broad = DETAIL_GRAD(p / 9.0, dx / 9.0, dy / 9.0);
-    vec4 grain = DETAIL_GRAD(p / 0.7, dx / 0.7, dy / 0.7);
-    vec4 speck = DETAIL_GRAD(w_turn(p) / 0.23, w_turn(dx) / 0.23, w_turn(dy) / 0.23);
     float sandy = WP(13).w;
     albedo *= 0.86 + 0.28 * broad.z;
-    albedo *= 1.0 + sandy * fine * (0.22 * (speck.w - 0.5) + 0.10 * grain.x);
-    vec2 bump = (grain.xy * 0.10 + broad.xy * 0.10) * sandy * fine;
+    vec2 bump = vec2(0.0);
+    float sf = sandy * fine;
+    if (sf > 0.001) {
+        vec4 grain = DETAIL_GRAD(p / 0.7, dx / 0.7, dy / 0.7);
+        vec4 speck = DETAIL_GRAD(w_turn(p) / 0.23, w_turn(dx) / 0.23, w_turn(dy) / 0.23);
+        albedo *= 1.0 + sf * (0.22 * (speck.w - 0.5) + 0.10 * grain.x);
+        bump = (grain.xy * 0.10 + broad.xy * 0.10) * sf;
+    }
 
     vec4 bank = w_map(p);
     float sd = bank.y;
@@ -1154,7 +1312,6 @@ vec3 w_shore(vec3 wp, vec3 N, vec3 albedo, vec3 eye, float shadow, OUT(vec2) rou
     float rain = WP(6).z * (1.0 - smoothstep(35.0, 70.0, dist));
     float run = WP(8).z;
     float flatness = smoothstep(0.80, 0.985, N.y);
-    vec2 rip = DETAIL_GRAD(p / 4.5 + WP(7).x * vec2(0.16, -0.23), dx / 4.5, dy / 4.5).xy;
     if (run > 0.0 && rise > -0.35 && rise < 0.3 && WP(12).x > 0.5) {
         vec4 fleck = DETAIL_GRAD(p / 2.8, dx / 2.8, dy / 2.8);
         float limit = max(0.0001, WP(9).w * flatness);
@@ -1211,38 +1368,50 @@ vec3 w_shore(vec3 wp, vec3 N, vec3 albedo, vec3 eye, float shadow, OUT(vec2) rou
     vec3 lamps = w_lamp_diffuse(wp, n);
     vec3 ground = albedo * (1.0 - 0.42 * wet) * (ambient + sun_lit * (1.0 + 1.5 * caust) + lamps);
 
-    // The film: a thin wedge of shallow water with the sky in it.
-    vec3 film_n = normalize(vec3(-0.12 * rip.x, 1.0, -0.12 * rip.y));
-    vec3 R = reflect(-V, film_n);
-    R.y = abs(R.y);
-    vec3 sky = min(SKY_REFLECTION(R, 0.15), vec3(4.0));
-    float fres = 0.02 + 0.75 * pow(1.0 - w_sat(dot(V, film_n)), 4.0);
-    vec3 light = w_body_light(key, L.y, mix(0.55, 1.0, shadow));
-    vec3 film = mix(mix(ground, WP(2).rgb * light, 0.30 * thick), sky, fres);
-    vec3 c = mix(ground, film, cover * dry_side);
-    c = mix(c, sky, wet * (1.0 - cover) * fres * 0.45 * dry_side);
-    float align_sun = w_sat(dot(R, L));
-    c += key * ((pow(align_sun, 48.0) * 0.05 + pow(align_sun, 340.0) * 0.5 * cover) * wet * shadow * dry_side);
-    vec3 foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * shadow) + lamps);
+    // The film: a thin wedge of shallow water with the sky in it (skipped on dry ground).
+    vec3 c = ground;
     float carry = WP(14).z;
     lace *= 1.0 - carry;
-    if (carry > 0.0 && run > 0.0 && rise > -0.05 && rise < 0.3 && dist < 95.0) {
-        // Foam that the bores bring in, carried with the film and left behind when it drains.
-        float known;
-        vec4 moved = w_carried(p - w_seaward(p) * (inland - ashore), known);
-        float over = max(cover, 1.0 - smoothstep(-0.004, 0.0, rise));
-        float d = max(moved.x * over, ahead);
-        d = mix(ahead, d + moved.y * (1.0 - d) * max(over, damp), known);
-        float here;
-        vec2 torn = w_lace(p - w_carried(p, here).zw, dx, dy, w_sat(d), sun_h);
-        c = mix(c, foam_light * torn.y, torn.x * dry_side * carry * w_sat(WP(9).x * 2.5));
+    bool need_rip = (wet > 0.001 && dry_side > 0.001) || lace > 0.01;
+    vec2 rip = need_rip ? DETAIL_GRAD(p / 4.5 + WP(7).x * vec2(0.16, -0.23), dx / 4.5, dy / 4.5).xy : vec2(0.0);
+    if (wet > 0.001 && dry_side > 0.001) {
+        vec3 film_n = normalize(vec3(-0.12 * rip.x, 1.0, -0.12 * rip.y));
+        vec3 R = reflect(-V, film_n);
+        R.y = abs(R.y);
+        vec3 sky = min(SKY_REFLECTION(R, 0.15), vec3(4.0));
+        float ft = 1.0 - w_sat(dot(V, film_n));
+        float ft2 = ft * ft;
+        float fres = 0.02 + 0.75 * (ft2 * ft2);
+        vec3 light = w_body_light(key, L.y, mix(0.55, 1.0, shadow));
+        vec3 film = mix(mix(ground, WP(2).rgb * light, 0.30 * thick), sky, fres);
+        c = mix(ground, film, cover * dry_side);
+        c = mix(c, sky, wet * (1.0 - cover) * fres * 0.45 * dry_side);
+        float align_sun = w_sat(dot(R, L));
+        if (align_sun > 0.65) {
+            c += key * ((pow(align_sun, 48.0) * 0.05 + pow(align_sun, 340.0) * 0.5 * cover) * wet * shadow * dry_side);
+        }
     }
-    if (lace > 0.01) {
-        vec2 torn = w_lace(p + rip * 0.013, dx, dy, w_sat(lace * 1.1), sun_h);
-        c = mix(c, foam_light * torn.y, torn.x * w_sat(WP(9).x * 1.4));
+    bool do_carry = carry > 0.0 && run > 0.0 && rise > -0.05 && rise < 0.3 && dist < 95.0;
+    if (do_carry || lace > 0.01) {
+        vec3 foam_light = WP(26).rgb * (w_sky_fill() * 1.05 + key * ((0.10 + 0.30 * max(L.y, 0.0)) * shadow) + lamps);
+        if (do_carry) {
+            // Foam that the bores bring in, carried with the film and left behind when it drains.
+            float known;
+            vec4 moved = w_carried(p - w_seaward(p) * (inland - ashore), known);
+            float over = max(cover, 1.0 - smoothstep(-0.004, 0.0, rise));
+            float d = max(moved.x * over, ahead);
+            d = mix(ahead, d + moved.y * (1.0 - d) * max(over, damp), known);
+            float here;
+            vec2 torn = w_lace(p - w_carried(p, here).zw, dx, dy, w_sat(d), sun_h);
+            c = mix(c, foam_light * torn.y, torn.x * dry_side * carry * w_sat(WP(9).x * 2.5));
+        }
+        if (lace > 0.01) {
+            vec2 torn = w_lace(p + rip * 0.013, dx, dy, w_sat(lace * 1.1), sun_h);
+            c = mix(c, foam_light * torn.y, torn.x * w_sat(WP(9).x * 1.4));
+        }
     }
 
     float sheen = max(cover, 0.6 * rain);
     rough_refl = vec2(mix(0.9, 0.16, sheen * dry_side), 0.40 * sheen * dry_side);
-    return max(w_fog(c, -V, dist, wp.y), vec3(0.0));
+    return max(w_fog_k(c, -V, dist, wp.y, L, key_raw), vec3(0.0));
 }

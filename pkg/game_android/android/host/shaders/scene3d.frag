@@ -52,6 +52,10 @@ const uint MAT_FROSTED_GLASS = 7u;
 const uint MAT_WOOD          = 8u;
 const uint MAT_TERRACOTTA    = 9u;
 
+// Specialization mode: 0 = full (all materials incl. MAT_WATER), 1 = simple lit (MAT_DEFAULT),
+// 2 = unlit, 3 = lit PBR excluding MAT_WATER, 4 = lit scanned-PBR only (strips procedural fallback).
+layout(constant_id = 0) const uint kPipeMode = 0u;
+
 #include "scene3d_common.glsl"
 
 float hash21(vec2 p) {
@@ -278,22 +282,24 @@ float D_GGX(float NdotH, float roughness) {
     return a2 / max(PI * denom * denom, 1e-6);
 }
 
-float G_SchlickGGX(float NdotX, float k) {
-    return NdotX / max(NdotX * (1.0 - k) + k, 1e-6);
-}
-
-float G_Smith(float NdotV, float NdotL, float roughness) {
+// Combined G_Smith / (4 * NdotV * NdotL): cancels NdotV * NdotL identically
+float Vis_SchlickGGX(float NdotV, float NdotL, float roughness) {
     float r = roughness + 1.0;
-    float k = (r * r) / 8.0;
-    return G_SchlickGGX(NdotV, k) * G_SchlickGGX(NdotL, k);
+    float k = (r * r) * 0.125;
+    float one_m_k = 1.0 - k;
+    return 0.25 / max((NdotV * one_m_k + k) * (NdotL * one_m_k + k), 1e-6);
 }
 
 vec3 F_Schlick(float cosTheta, vec3 F0) {
-    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float t = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float t2 = t * t;
+    return F0 + (1.0 - F0) * (t2 * t2 * t);
 }
 
 vec3 F_SchlickRoughness(float cosTheta, vec3 F0, float roughness) {
-    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float t = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float t2 = t * t;
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * (t2 * t2 * t);
 }
 
 // Lagarde specular occlusion (kills specular IBL light leaks in shadowed stone & metal crevices)
@@ -314,12 +320,12 @@ vec3 eval_pbr_light(
     float HdotV = max(dot(H, V), 0.0);
 
     float D = D_GGX(NdotH, roughness);
-    float G = G_Smith(NdotV, NdotL, roughness);
+    float Vis = Vis_SchlickGGX(NdotV, NdotL, roughness);
     vec3 F = F_Schlick(HdotV, F0);
 
-    vec3 spec_brdf = min((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4), vec3(12.0)) * spec_scale;
+    vec3 spec_brdf = min((D * Vis) * F, vec3(12.0)) * spec_scale;
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    return (kD * albedo / PI + spec_brdf) * radiance * NdotL;
+    return (kD * albedo * (1.0 / PI) + spec_brdf) * (radiance * NdotL);
 }
 
 // Brian Karis Representative-Point Sphere Area Light PBR (exact Metal parity)
@@ -335,7 +341,7 @@ vec3 eval_pbr_sphere_point_light(
         vec3 H_d = safe_normalize(pL + V, N);
         vec3 F_d = F_Schlick(max(dot(H_d, V), 0.0), F0);
         vec3 kD = (vec3(1.0) - F_d) * (1.0 - metallic);
-        diff = (kD * albedo / PI) * NdotL_d;
+        diff = (kD * albedo * (1.0 / PI)) * NdotL_d;
     }
 
     vec3 centerToRay = dot(to_l, R) * R - to_l;
@@ -350,20 +356,31 @@ vec3 eval_pbr_sphere_point_light(
         float NdotH = max(dot(N, H_s), 0.0);
         float HdotV = max(dot(H_s, V), 0.0);
         float D = D_GGX(NdotH, alpha_prime);
-        float G = G_Smith(NdotV, NdotL_s, alpha_prime);
+        float Vis = Vis_SchlickGGX(NdotV, NdotL_s, alpha_prime);
         vec3 F_s = F_Schlick(HdotV, F0);
-        vec3 spec_brdf = min((D * G * F_s) / max(4.0 * NdotV * NdotL_s, 1e-4), vec3(12.0));
+        vec3 spec_brdf = min((D * Vis) * F_s, vec3(12.0));
         spec = spec_brdf * NdotL_s;
     }
     return (diff + spec) * radiance;
 }
 
 vec3 eval_foliage_sss(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float sh) {
-    float wrap_ndl = max((dot(N, L) + 0.38) / 1.38, 0.0);
-    float back = pow(clamp(dot(V, -L), 0.0, 1.0), 3.0);
+    float wrap_ndl = max((dot(N, L) + 0.38) * (1.0 / 1.38), 0.0);
+    float bv = clamp(dot(V, -L), 0.0, 1.0);
+    float back = bv * bv * bv;
     vec3 sss_tint = albedo * vec3(1.38, 1.48, 0.52);
     return sss_tint * radiance * (0.20 * wrap_ndl * sh + 0.68 * back * mix(0.28, 1.0, sh));
 }
+
+const vec2 kVogel12[12] = vec2[12](
+    vec2(+0.204124, +0.000000), vec2(-0.260699, +0.238822), vec2(+0.039904, -0.454688), vec2(+0.328595, +0.428593),
+    vec2(-0.603011, -0.106664), vec2(+0.571225, -0.363367), vec2(-0.191064, +0.710747), vec2(-0.364379, -0.701590),
+    vec2(+0.790557, +0.288710), vec2(-0.822442, +0.339492), vec2(+0.396472, -0.847237), vec2(+0.292982, +0.934074)
+);
+
+const vec2 kVogel4[4] = vec2[4](
+    vec2(+0.353553, +0.000000), vec2(-0.451544, +0.413652), vec2(+0.069116, -0.787542), vec2(+0.569142, +0.742346)
+);
 
 // Pass 2: 4x6 Omnidirectional Point-Light Cube Shadow Atlas (2304x1536, 384x384 per tile)
 // Exact Metal v5 parity: near_p = 0.18, constant 0.032m major-axis bias, 12-tap rotated Vogel-disk PCF
@@ -404,17 +421,23 @@ float sample_point_shadow(int li, vec3 world_pos, vec3 N, vec3 light_pos, float 
     vec2 clamp_hi = tile_min + tile_size - tile_tex * 0.5;
 
     float a = ign_noise(gl_FragCoord.xy + vec2(float(li) * 19.3, 7.1)) * (2.0 * PI);
-    vec2 pcf_rad = tile_tex * mix(0.55, 2.20, clamp(ma / 7.5, 0.0, 1.0));
+    float ca = cos(a);
+    float sa = sin(a);
+    vec2 pcf_rad = tile_tex * mix(0.55, 2.20, clamp(ma * (1.0 / 7.5), 0.0, 1.0));
+    mat2 rot_p = mat2(ca * pcf_rad.x, sa * pcf_rad.y, -sa * pcf_rad.x, ca * pcf_rad.y);
     float vis = 0.0;
-    int taps = simple_shading() ? 4 : 12;
-    for (int k = 0; k < taps; k++) {
-        float r = sqrt((float(k) + 0.5) / float(taps));
-        float theta = float(k) * GOLDEN_ANGLE + a;
-        vec2 rot = vec2(cos(theta), sin(theta)) * r * pcf_rad;
-        float sd = texture(u_point_shadow_atlas, clamp(base_uv + rot, clamp_lo, clamp_hi)).r;
+    if (simple_shading()) {
+        for (int k = 0; k < 4; k++) {
+            float sd = texture(u_point_shadow_atlas, clamp(base_uv + rot_p * kVogel4[k], clamp_lo, clamp_hi)).r;
+            vis += (ref_z <= sd) ? 1.0 : 0.0;
+        }
+        return vis * 0.25;
+    }
+    for (int k = 0; k < 12; k++) {
+        float sd = texture(u_point_shadow_atlas, clamp(base_uv + rot_p * kVogel12[k], clamp_lo, clamp_hi)).r;
         vis += (ref_z <= sd) ? 1.0 : 0.0;
     }
-    return vis / float(taps);
+    return vis * (1.0 / 12.0);
 }
 
 // Pass 3: Box-Projected Parallax Correction against courtyard bounds (-13,-0.2,-13)..(13,11,13)
@@ -449,9 +472,7 @@ vec3 eval_point_air_scatter(vec3 eye, vec3 view_dir, float max_dist, float sun_i
         if (d2 > pr.w * pr.w) continue;
         float d_perp = sqrt(d2);
         float s = sqrt(d2 + 0.07);
-        float a0 = atan((0.0 - t_c) / s);
-        float a1 = atan((max_dist - t_c) / s);
-        float integral = max(a1 - a0, 0.0) / max(s, 0.14);
+        float integral = max(atan(max_dist * s, s * s - t_c * (max_dist - t_c)), 0.0) / max(s, 0.14);
         float env = exp(-d_perp * 2.65);
         acc += ci.rgb * (ci.w * integral * env * 0.0072 * night_boost);
     }
@@ -586,10 +607,14 @@ void eval_procedural_material(
         float horiz_mask = smoothstep(0.68, 0.92, N.y);
         float fnt_dist = length(wp.xz);
         float range_mask = (fnt_dist < 3.55) ? ((1.0 - smoothstep(2.55, 3.65, fnt_dist)) * horiz_mask) : 0.0;
-        float puddle_noise = fbm3_2d(wp.xz * 0.48 + vec2(4.7, -2.3)) * 1.142857
-                           + (1.0 - smoothstep(2.45, 3.55, fnt_dist)) * 0.16;
-        float puddle_mask = smoothstep(0.74, 0.80, puddle_noise) * range_mask;
-        float damp_rim = smoothstep(0.66, 0.76, puddle_noise) * range_mask;
+        float puddle_mask = 0.0;
+        float damp_rim = 0.0;
+        if (range_mask > 0.001) {
+            float puddle_noise = fbm3_2d(wp.xz * 0.48 + vec2(4.7, -2.3)) * 1.142857
+                               + (1.0 - smoothstep(2.45, 3.55, fnt_dist)) * 0.16;
+            puddle_mask = smoothstep(0.74, 0.80, puddle_noise) * range_mask;
+            damp_rim = smoothstep(0.66, 0.76, puddle_noise) * range_mask;
+        }
 
         // Weathered limestone roughness breakup (0.46..0.86); localized splash puddles drop to 0.055 & wet albedo
         float r_mix = clamp(0.32 * (1.0 - grain) + 0.28 * grit + 0.20 * wear_patch + 0.20 * prnd, 0.0, 1.0);
@@ -733,23 +758,24 @@ void eval_procedural_material(
     }
 }
 
-// Derivative-Free Triplanar Height-Map PBR Array Sampling (512x512x8, ZERO Mesh Tangents, ZERO dFdx/dFdy!)
+// Derivative-Free Triplanar Height-Map PBR Array Sampling (512x512x8, precomputed dh/du in .r & dh/dv in .a!)
 struct PbrTriSample {
     vec3 albedo;
-    vec3 ormh;       // .r = height, .g = roughness, .b = micro-AO
-    vec3 world_grad; // exact 3-tap height gradient in world space
+    vec3 ormh;       // .r = unused, .g = roughness, .b = micro-AO
+    vec3 world_grad; // precomputed height gradient in world space (1 fetch per axis instead of 3)
 };
 
 PbrTriSample sample_pbr_triplanar(uint layer, float scale, vec3 wp, vec3 geom_N) {
-    vec3 an = abs(geom_N);
-    vec3 w = pow(max(an, vec3(1e-4)), vec3(4.0));
+    vec3 an = max(abs(geom_N), vec3(1e-4));
+    vec3 w = an * an;
+    w = w * w;
     w /= max(w.x + w.y + w.z, 1e-5);
     if (simple_shading()) {
         // Only the texture that faces the surface most.
         w = (w.x > w.y && w.x > w.z) ? vec3(1.0, 0.0, 0.0) : (w.y > w.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
     }
 
-    const float du = 1.0 / 512.0;
+    const float kGradZero = 128.0 / 255.0;
     float lf = float(layer);
     vec3 alb = vec3(0.0);
     vec3 ormh = vec3(0.0);
@@ -758,32 +784,26 @@ PbrTriSample sample_pbr_triplanar(uint layer, float scale, vec3 wp, vec3 geom_N)
     if (w.x > 0.01) {
         vec2 uv = vec2(wp.z, -wp.y) * scale;
         vec3 a = texture(u_pbr_albedo, vec3(uv, lf)).rgb;
-        vec3 o = texture(u_pbr_ormh, vec3(uv, lf)).rgb;
-        float hx = texture(u_pbr_ormh, vec3(uv + vec2(du, 0.0), lf)).r;
-        float hy = texture(u_pbr_ormh, vec3(uv + vec2(0.0, du), lf)).r;
+        vec4 o = texture(u_pbr_ormh, vec3(uv, lf));
         alb  += a * w.x;
-        ormh += o * w.x;
-        grad += vec3(0.0, -(hy - o.r), hx - o.r) * w.x;
+        ormh += o.rgb * w.x;
+        grad += vec3(0.0, -(o.a - kGradZero), o.r - kGradZero) * w.x;
     }
     if (w.y > 0.01) {
         vec2 uv = vec2(wp.x, wp.z) * scale;
         vec3 a = texture(u_pbr_albedo, vec3(uv, lf)).rgb;
-        vec3 o = texture(u_pbr_ormh, vec3(uv, lf)).rgb;
-        float hx = texture(u_pbr_ormh, vec3(uv + vec2(du, 0.0), lf)).r;
-        float hy = texture(u_pbr_ormh, vec3(uv + vec2(0.0, du), lf)).r;
+        vec4 o = texture(u_pbr_ormh, vec3(uv, lf));
         alb  += a * w.y;
-        ormh += o * w.y;
-        grad += vec3(hx - o.r, 0.0, hy - o.r) * w.y;
+        ormh += o.rgb * w.y;
+        grad += vec3(o.r - kGradZero, 0.0, o.a - kGradZero) * w.y;
     }
     if (w.z > 0.01) {
         vec2 uv = vec2(wp.x, -wp.y) * scale;
         vec3 a = texture(u_pbr_albedo, vec3(uv, lf)).rgb;
-        vec3 o = texture(u_pbr_ormh, vec3(uv, lf)).rgb;
-        float hx = texture(u_pbr_ormh, vec3(uv + vec2(du, 0.0), lf)).r;
-        float hy = texture(u_pbr_ormh, vec3(uv + vec2(0.0, du), lf)).r;
+        vec4 o = texture(u_pbr_ormh, vec3(uv, lf));
         alb  += a * w.z;
-        ormh += o * w.z;
-        grad += vec3(hx - o.r, -(hy - o.r), 0.0) * w.z;
+        ormh += o.rgb * w.z;
+        grad += vec3(o.r - kGradZero, -(o.a - kGradZero), 0.0) * w.z;
     }
 
     PbrTriSample out_s;
@@ -870,10 +890,14 @@ void eval_pbr_material(
         float horiz_mask = smoothstep(0.68, 0.92, N.y);
         float fnt_dist = length(wp.xz);
         float range_mask = (fnt_dist < 3.55) ? ((1.0 - smoothstep(2.55, 3.65, fnt_dist)) * horiz_mask) : 0.0;
-        float puddle_noise = fbm3_2d(wp.xz * 0.48 + vec2(4.7, -2.3)) * 1.142857
-                           + (1.0 - smoothstep(2.45, 3.55, fnt_dist)) * 0.16;
-        float puddle_mask = smoothstep(0.74, 0.80, puddle_noise) * range_mask;
-        float damp_rim = smoothstep(0.66, 0.76, puddle_noise) * range_mask;
+        float puddle_mask = 0.0;
+        float damp_rim = 0.0;
+        if (range_mask > 0.001) {
+            float puddle_noise = fbm3_2d(wp.xz * 0.48 + vec2(4.7, -2.3)) * 1.142857
+                               + (1.0 - smoothstep(2.45, 3.55, fnt_dist)) * 0.16;
+            puddle_mask = smoothstep(0.74, 0.80, puddle_noise) * range_mask;
+            damp_rim = smoothstep(0.66, 0.76, puddle_noise) * range_mask;
+        }
 
         float dry_rough = clamp(mix(0.38, 0.88, s.ormh.g), 0.38, 0.88);
         albedo *= mix(1.0, 0.48, damp_rim);
@@ -970,7 +994,9 @@ void eval_pbr_material(
         return;
     }
 
-    eval_procedural_material(mat_id, wp, cam_dist, cloud_time, emissive, N, albedo, roughness, metallic, F0);
+    if (kPipeMode != 4u) {
+        eval_procedural_material(mat_id, wp, cam_dist, cloud_time, emissive, N, albedo, roughness, metallic, F0);
+    }
 }
 
 void main() {
@@ -980,11 +1006,12 @@ void main() {
 
     bool is_floor        = (v_flags & 0x100u) != 0u;
     bool is_alpha        = (v_flags & 0x400u) != 0u;
-    bool is_unlit        = (v_flags & 0x800u) != 0u;
+    bool is_unlit        = (kPipeMode == 2u) ? true : ((kPipeMode == 1u || kPipeMode == 3u || kPipeMode == 4u) ? false : ((v_flags & 0x800u) != 0u));
     bool shadow_is_moon  = (v_flags & 16u) != 0u;
     bool cubemap_pass    = (v_flags & 32u) != 0u;
     bool env_cube_ready  = (v_flags & 64u) != 0u;
-    uint mat_id          = (v_flags >> 12u) & 0xFu;
+    uint mat_id          = (kPipeMode == 1u) ? MAT_DEFAULT : ((v_flags >> 12u) & 0xFu);
+    bool is_water_mat    = (kPipeMode == 0u) && (mat_id == MAT_WATER);
     uint pbr_layer_mask  = floatBitsToUint(ubo.screen_params.w);
 
     // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
@@ -1054,7 +1081,7 @@ void main() {
 
         out_N = N;
         out_rough = roughness;
-        if (mat_id == MAT_WATER) {
+        if (is_water_mat) {
             out_refl = 0.85; // Water: strong Fresnel SSR for Roman arches, columns & sky
         } else if (metallic >= 0.20) {
             out_refl = 0.60 + 0.40 * metallic; // Metallic SSR (gazing orb = 1.0, gold = 0.988)
@@ -1073,7 +1100,7 @@ void main() {
         vec3 moon_L = safe_normalize(ubo.atmo_moon_dir_int.xyz, -sun_L);
         float moon_int = max(ubo.atmo_moon_dir_int.w, 0.0);
 
-        if (mat_id == MAT_WATER) {
+        if (is_water_mat) {
             // =========================================================================
             // MAT_WATER: True Physical Translucent Deep Fountain Water + Layer 7 Mosaic + Chromatic Caustics
             // =========================================================================
@@ -1112,16 +1139,14 @@ void main() {
             float wall_ao = 1.0 - smoothstep(1.62, 2.08, edge_dist) * 0.40;
             mosaic_col *= mix(0.60, 1.0, ped_ao) * wall_ao;
 
-            // RGB Chromatic-Dispersion underwater caustics projected along live light direction (+-0.018 wave-slope prism split)
+            // RGB Chromatic-Dispersion underwater caustics projected along live light direction (evaluated lazily only when lit)
             vec3 dom_L = sky_on ? ((sun_int >= moon_int) ? sun_L : moon_L)
                                 : safe_normalize(ubo.light_dir_amb.xyz, vec3(0.46, 0.82, 0.34));
             vec2 caust_proj = floor_wp.xz - dom_L.xz * (0.48 / max(dom_L.y, 0.25));
             vec2 slope_dir = safe_normalize(vec3(N.x, 0.0, N.z), vec3(1.0, 0.0, 0.0)).xz;
             vec2 disp_off = slope_dir * (0.018 * (0.40 + 12.0 * length(N.xz)));
-            float caust_r = eval_water_caustics(caust_proj + disp_off, cloud_time);
-            float caust_g = eval_water_caustics(caust_proj, cloud_time);
-            float caust_b = eval_water_caustics(caust_proj - disp_off, cloud_time);
-            vec3 caust_rgb = vec3(caust_r, caust_g, caust_b);
+            vec3 caust_rgb = vec3(0.0);
+            bool caust_ready = false;
 
             // Refracted directional shadow sampled just above water surface (+0.02m) to eliminate lower fountain step self-shadowing blotches
             vec3 floor_sh_wp = vec3(floor_wp.x, v_world_pos.y + 0.02, floor_wp.z);
@@ -1137,7 +1162,18 @@ void main() {
                     float f_sun_sh_eff = cubemap_pass ? max(f_sun_sh, 0.65) : f_sun_sh;
                     float s_sun_sh = shadow_is_moon ? 1.0 : sample_shadow_pcss(v_light_clip, max(dot(N, sun_L), 0.0));
                     vec3 sun_rad = ubo.atmo_sun_col_size.rgb * sun_int;
-                    vec3 caust_vis = caust_rgb * smoothstep(0.45, 0.90, f_sun_sh_eff);
+                    vec3 caust_vis = vec3(0.0);
+                    if (f_sun_sh_eff > 0.45) {
+                        if (!caust_ready) {
+                            caust_rgb = vec3(
+                                eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                eval_water_caustics(caust_proj, cloud_time),
+                                eval_water_caustics(caust_proj - disp_off, cloud_time)
+                            );
+                            caust_ready = true;
+                        }
+                        caust_vis = caust_rgb * smoothstep(0.45, 0.90, f_sun_sh_eff);
+                    }
                     floor_irr += sun_rad * (f_sun_ndl * f_sun_sh_eff) * (vec3(1.0) + caust_vis * 1.15);
                     vec3 sun_spec = eval_pbr_light(N, V, sun_L, sun_rad, vec3(0.0), 0.055, 0.0, vec3(0.02), 1.0) * s_sun_sh;
                     water_spec += min(sun_spec, vec3(4.5));
@@ -1162,7 +1198,19 @@ void main() {
                     float f_moon_sh = shadow_is_moon ? sample_shadow_pcss(floor_lc, f_moon_ndl) : 1.0;
                     float s_moon_sh = shadow_is_moon ? sample_shadow_pcss(v_light_clip, max(dot(N, moon_L), 0.0)) : 1.0;
                     vec3 moon_rad = ubo.atmo_moon_col_stars.rgb * moon_int;
-                    floor_irr += moon_rad * (f_moon_ndl * f_moon_sh) * (vec3(1.0) + caust_rgb * (0.08 * smoothstep(0.45, 0.90, f_moon_sh)));
+                    vec3 m_caust = vec3(0.0);
+                    if (f_moon_sh > 0.45) {
+                        if (!caust_ready) {
+                            caust_rgb = vec3(
+                                eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                eval_water_caustics(caust_proj, cloud_time),
+                                eval_water_caustics(caust_proj - disp_off, cloud_time)
+                            );
+                            caust_ready = true;
+                        }
+                        m_caust = caust_rgb * (0.08 * smoothstep(0.45, 0.90, f_moon_sh));
+                    }
+                    floor_irr += moon_rad * (f_moon_ndl * f_moon_sh) * (vec3(1.0) + m_caust);
                     water_spec += min(eval_pbr_light(N, V, moon_L, moon_rad, vec3(0.0), 0.055, 0.0, vec3(0.02), 1.0) * s_moon_sh, vec3(4.5));
                 }
                 if (env_cube_ready && !cubemap_pass) {
@@ -1179,6 +1227,14 @@ void main() {
                 float f_key_sh = sample_shadow_pcss(floor_lc, max(key_L.y, 0.0));
                 float s_key_sh = sample_shadow_pcss(v_light_clip, max(dot(N, key_L), 0.0));
                 vec3 key_rad = vec3(1.0, 0.97, 0.93) * 2.65;
+                if (!caust_ready) {
+                    caust_rgb = vec3(
+                        eval_water_caustics(caust_proj + disp_off, cloud_time),
+                        eval_water_caustics(caust_proj, cloud_time),
+                        eval_water_caustics(caust_proj - disp_off, cloud_time)
+                    );
+                    caust_ready = true;
+                }
                 floor_irr += key_rad * (max(key_L.y, 0.0) * mix(0.08, 1.0, f_key_sh)) * (vec3(1.0) + caust_rgb * 1.10);
                 floor_irr += vec3(0.22, 0.29, 0.42) * (ubo.light_dir_amb.w * ambient_scale);
                 water_spec += min(eval_pbr_light(N, V, key_L, key_rad, vec3(0.0), 0.055, 0.0, vec3(0.02), 1.0) * s_key_sh, vec3(4.5));
@@ -1192,17 +1248,30 @@ void main() {
                 vec4 ci = ubo.point_col_int[i];
                 if (pr.w > 0.2 && ci.w > 0.05) {
                     vec3 to_l = pr.xyz - v_world_pos;
-                    float dist = length(to_l);
-                    if (dist < pr.w) {
+                    float dist2 = dot(to_l, to_l);
+                    if (dist2 < pr.w * pr.w) {
+                        float dist = sqrt(dist2);
                         vec3 pL = to_l / max(dist, 1e-4);
-                        float atten = 1.0 / (dist * dist + 0.28);
+                        float atten = 1.0 / (dist2 + 0.28);
                         float r_ratio = clamp(dist / pr.w, 0.0, 1.0);
                         float r2 = r_ratio * r_ratio;
                         float win = max(1.0 - r2 * r2, 0.0);
                         atten *= win * win;
                         float pt_sh = sample_point_shadow(i, pt_floor_wp, floor_N, pr.xyz, pr.w);
                         vec3 p_rad = ci.rgb * (ci.w * atten * 4.4);
-                        floor_irr += p_rad * (max(pL.y, 0.0) * pt_sh) * (vec3(1.0) + caust_rgb * (0.18 * smoothstep(0.45, 0.90, pt_sh)));
+                        vec3 p_caust = vec3(0.0);
+                        if (pt_sh > 0.45) {
+                            if (!caust_ready) {
+                                caust_rgb = vec3(
+                                    eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                    eval_water_caustics(caust_proj, cloud_time),
+                                    eval_water_caustics(caust_proj - disp_off, cloud_time)
+                                );
+                                caust_ready = true;
+                            }
+                            p_caust = caust_rgb * (0.18 * smoothstep(0.45, 0.90, pt_sh));
+                        }
+                        floor_irr += p_rad * (max(pL.y, 0.0) * pt_sh) * (vec3(1.0) + p_caust);
                         // Karis sphere area dual-lobe golden ripple streaks from Midnight lanterns
                         water_spec += eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, vec3(0.0), 0.045, 0.0, vec3(0.02), 0.28) * pt_sh;
                         water_spec += eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad * 0.50, vec3(0.0), 0.115, 0.0, vec3(0.02), 0.28) * pt_sh;
@@ -1388,44 +1457,49 @@ void main() {
                 lit += kD_ibl * albedo * hemi * micro_ao + F_ibl * refl_studio * mix(0.9, 0.22, roughness * roughness);
             }
 
-            // 4. Omnidirectional Shadowed Karis Sphere Area Point Lights (r = 0.28m, 12-tap 384x384 atlas) + Warm Indirect Bounce (0.040) + Courtyard GI
-            vec3 pt_courtyard_gi = vec3(0.0);
-            for (int i = 0; i < 4; i++) {
-                vec4 pr = ubo.point_pos_radius[i];
-                vec4 ci = ubo.point_col_int[i];
-                if (pr.w > 0.2 && ci.w > 0.05) {
-                    pt_courtyard_gi += ci.rgb * (ci.w * 0.0026);
-                    vec3 to_l = pr.xyz - v_world_pos;
-                    float dist = length(to_l);
-                    if (dist < pr.w) {
-                        vec3 pL = to_l / max(dist, 1e-4);
-                        float atten = 1.0 / (dist * dist + 0.28);
-                        float r_ratio = clamp(dist / pr.w, 0.0, 1.0);
-                        float r2 = r_ratio * r_ratio;
-                        float win = max(1.0 - r2 * r2, 0.0);
-                        atten *= win * win;
-                        float pt_sh = sample_point_shadow(i, v_world_pos, N, pr.xyz, pr.w);
-                        float up_cos = -pL.y;
-                        float cap_mask = 1.0 - smoothstep(0.01, 0.15, up_cos);
-                        vec3 p_rad = ci.rgb * (ci.w * atten * 4.4 * cap_mask);
-                        vec3 pt_lit = eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, albedo * dir_ao, spec_r, metallic, F0, 0.28) * pt_sh;
-                        if (mat_id == MAT_BRUSHED_GOLD) {
-                            pt_lit = min(pt_lit, vec3(1.35));
-                        }
-                        lit += pt_lit;
-                        // Warm indirect lantern bounce (cleanly capped above pyramid hoods so upper frieze stays cool moonlit)
-                        vec3 bounce_pt = ci.rgb * (ci.w * atten * 0.040 * mix(0.18, 1.0, cap_mask)) * albedo * (1.0 - metallic) * micro_ao
-                                       * (0.45 + 0.55 * clamp(-N.y * 0.5 + 0.5, 0.0, 1.0));
-                        lit += bounce_pt;
-                        if (mat_id == MAT_FOLIAGE) {
-                            lit += eval_foliage_sss(N, V, pL, p_rad, albedo, pt_sh);
+            // Active point lights: compute cap_mask & facing BEFORE 12-tap shadow atlas fetch
+            if (ubo.point_col_int[0].w + ubo.point_col_int[1].w + ubo.point_col_int[2].w + ubo.point_col_int[3].w > 0.05) {
+                vec3 pt_courtyard_gi = vec3(0.0);
+                for (int i = 0; i < 4; i++) {
+                    vec4 pr = ubo.point_pos_radius[i];
+                    vec4 ci = ubo.point_col_int[i];
+                    if (pr.w > 0.2 && ci.w > 0.05) {
+                        pt_courtyard_gi += ci.rgb * (ci.w * 0.0026);
+                        vec3 to_l = pr.xyz - v_world_pos;
+                        float dist2 = dot(to_l, to_l);
+                        if (dist2 < pr.w * pr.w) {
+                            float dist = sqrt(dist2);
+                            vec3 pL = to_l / max(dist, 1e-4);
+                            float atten = 1.0 / (dist2 + 0.28);
+                            float r_ratio = clamp(dist / pr.w, 0.0, 1.0);
+                            float r2 = r_ratio * r_ratio;
+                            float win = max(1.0 - r2 * r2, 0.0);
+                            atten *= win * win;
+                            float up_cos = -pL.y;
+                            float cap_mask = 1.0 - smoothstep(0.01, 0.15, up_cos);
+                            if (cap_mask > 0.001 && (mat_id == MAT_FOLIAGE || dot(N, to_l) > -0.28)) {
+                                float pt_sh = sample_point_shadow(i, v_world_pos, N, pr.xyz, pr.w);
+                                vec3 p_rad = ci.rgb * (ci.w * atten * 4.4 * cap_mask);
+                                vec3 pt_lit = eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, albedo * dir_ao, spec_r, metallic, F0, 0.28) * pt_sh;
+                                if (mat_id == MAT_BRUSHED_GOLD) {
+                                    pt_lit = min(pt_lit, vec3(1.35));
+                                }
+                                lit += pt_lit;
+                                if (mat_id == MAT_FOLIAGE) {
+                                    lit += eval_foliage_sss(N, V, pL, p_rad, albedo, pt_sh);
+                                }
+                            }
+                            // Warm indirect lantern bounce (cleanly capped above pyramid hoods so upper frieze stays cool moonlit)
+                            vec3 bounce_pt = ci.rgb * (ci.w * atten * 0.040 * mix(0.18, 1.0, cap_mask)) * albedo * (1.0 - metallic) * micro_ao
+                                           * (0.45 + 0.55 * clamp(-N.y * 0.5 + 0.5, 0.0, 1.0));
+                            lit += bounce_pt;
                         }
                     }
                 }
+                // Physical warm lantern courtyard bounce GI on dielectrics (attenuated above lantern hoods so upper frieze stays cool)
+                float hood_gi_mask = mix(0.18, 1.0, 1.0 - smoothstep(3.35, 4.25, v_world_pos.y));
+                lit += pt_courtyard_gi * hood_gi_mask * albedo * (1.0 - metallic) * micro_ao * (0.55 + 0.45 * clamp(-N.y * 0.5 + 0.5, 0.0, 1.0));
             }
-            // Physical warm lantern courtyard bounce GI on dielectrics (attenuated above lantern hoods so upper frieze stays cool)
-            float hood_gi_mask = mix(0.18, 1.0, 1.0 - smoothstep(3.35, 4.25, v_world_pos.y));
-            lit += pt_courtyard_gi * hood_gi_mask * albedo * (1.0 - metallic) * micro_ao * (0.55 + 0.45 * clamp(-N.y * 0.5 + 0.5, 0.0, 1.0));
         }
 
         // 5. HDR Emissive (smoothly graded Frosted Glass amber core keeps wrought-iron mullions crisp)

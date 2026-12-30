@@ -44,6 +44,7 @@ layout(set = 2, binding = 3) uniform sampler2D u_field;
 #define FOAM_TEX(uv) vec4(0.0)
 #define TRAIL_TEX(uv) vec4(0.0)
 #define SCENE_AT(uv) vec4(0.0)
+#define SCENE_HERE() vec4(0.0)
 #define MIRROR_TEX(uv) vec3(0.0)
 #define PROJECT(p) vec2(0.0)
 #define PROJECT_FLAT(p) vec2(0.0)
@@ -68,6 +69,7 @@ layout(set = 2, binding = 7) uniform sampler2D u_mirror;
 #define FOAM_TEX(uv) textureLod(u_foam, uv, 0.0)
 #define TRAIL_TEX(uv) textureLod(u_trail, uv, 0.0)
 #define SCENE_AT(uv) scene_at(uv)
+#define SCENE_HERE() scene_here()
 #define MIRROR_TEX(uv) textureLod(u_mirror, uv, 0.0).rgb
 #define PROJECT(p) project_uv(p, floatBitsToUint(ubo.eye_and_flags.w) & 3u)
 #define PROJECT_FLAT(p) project_uv(p, 0u)
@@ -105,6 +107,11 @@ vec2 project_uv(vec3 p, uint rot) {
 vec4 scene_at(vec2 uv) {
     ivec2 size = textureSize(u_scene, 0);
     return texelFetch(u_scene, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0);
+}
+
+vec4 scene_here() {
+    ivec2 size = textureSize(u_scene, 0);
+    return texelFetch(u_scene, clamp(ivec2(gl_FragCoord.xy), ivec2(0), size - 1), 0);
 }
 
 #endif

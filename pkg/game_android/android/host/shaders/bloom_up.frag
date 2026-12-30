@@ -10,21 +10,11 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 void main() {
-    vec2 d = pc.params.xy * pc.params.z;
-
-    // 9-tap tent filter (pipeline blends additively onto destination mip)
-    vec3 a = texture(u_src, clamp(v_uv + vec2(-d.x, -d.y), vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 b = texture(u_src, clamp(v_uv + vec2( 0.0, -d.y), vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 c = texture(u_src, clamp(v_uv + vec2( d.x, -d.y), vec2(0.0005), vec2(0.9995))).rgb;
-
-    vec3 d0 = texture(u_src, clamp(v_uv + vec2(-d.x,  0.0), vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 e  = texture(u_src, clamp(v_uv,                   vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 f  = texture(u_src, clamp(v_uv + vec2( d.x,  0.0), vec2(0.0005), vec2(0.9995))).rgb;
-
-    vec3 g = texture(u_src, clamp(v_uv + vec2(-d.x,  d.y), vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 h = texture(u_src, clamp(v_uv + vec2( 0.0,  d.y), vec2(0.0005), vec2(0.9995))).rgb;
-    vec3 i = texture(u_src, clamp(v_uv + vec2( d.x,  d.y), vec2(0.0005), vec2(0.9995))).rgb;
-
-    vec3 sum = e * 4.0 + (b + d0 + f + h) * 2.0 + (a + c + g + i);
-    out_color = vec4(max(sum * (1.0 / 16.0), vec3(0.0)), 1.0);
+    vec2 ht = pc.params.xy * (0.5 * pc.params.z);
+    // 4-tap bilinear Kawase tent is algebraically identical to the 9-tap Jimenez tent filter (55% fewer fetches).
+    mediump vec3 s0 = texture(u_src, v_uv + vec2(-ht.x, -ht.y)).rgb;
+    mediump vec3 s1 = texture(u_src, v_uv + vec2( ht.x, -ht.y)).rgb;
+    mediump vec3 s2 = texture(u_src, v_uv + vec2(-ht.x,  ht.y)).rgb;
+    mediump vec3 s3 = texture(u_src, v_uv + vec2( ht.x,  ht.y)).rgb;
+    out_color = vec4(max((s0 + s1 + s2 + s3) * 0.25, vec3(0.0)), 1.0);
 }

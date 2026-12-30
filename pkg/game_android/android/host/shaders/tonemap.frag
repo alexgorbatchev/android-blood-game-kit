@@ -139,14 +139,18 @@ void main() {
     vec4 scene = texture(u_hdr_color, v_uv);
     vec3 hdr = max(scene.rgb, vec3(0.0));
     float depth = texture(u_depth, v_uv).r;
-    vec2 ao_cs = texture(u_gtao, v_uv).rg;
-    float ao = ao_cs.r;
-    float contact_vis = ao_cs.g;
-    vec3 bloom_col = max(texture(u_bloom, v_uv).rgb, vec3(0.0));
+    vec3 ao_cs_d = texture(u_gtao, v_uv).rgb;
+    float ao = ao_cs_d.r;
+    float contact_vis = ao_cs_d.g;
+    float bloom_strength = clamp(ubo.atmo_gnd_amb_bloom.w, 0.0, 2.0);
+    vec3 bloom_col = (bloom_strength > 0.001) ? max(texture(u_bloom, v_uv).rgb, vec3(0.0)) : vec3(0.0);
 
     bool sky_on = ubo.atmo_sky_params.x > 0.5;
     vec3 sun_dir = safe_normalize(ubo.atmo_sun_dir_int.xyz, vec3(0.46, 0.82, 0.34));
     float sun_int = max(ubo.atmo_sun_dir_int.w, 0.0);
+
+    bool has_ssgi = (flags & 512u) == 0u;
+    bool has_ssr  = (flags & 1024u) == 0u;
 
     // Apply sharpened GTAO + 6-tap contact shadows + denoised SSGI bounce + denoised SSR reflections (exact Metal v11 parity)
     if (depth < 0.9999) {
@@ -154,65 +158,61 @@ void main() {
         float ao_curved = pow(clamp(ao, 0.0, 1.0), 1.85);
         float ao_weight = mix(0.92, 0.06, smoothstep(1.2, 4.8, luma));
         float cs_weight = mix(0.90, 0.06, smoothstep(1.4, 5.0, luma));
-        // Both belong to the solid surface, so glass and sprites in front of it take only their share.
         hdr *= mix(1.0, mix(1.0, ao_curved, ao_weight) * mix(1.0, contact_vis, cs_weight), clamp(scene.a, 0.0, 1.0));
 
-        vec4 nr = texture(u_gbuf_nr, v_uv);
-        vec3 N = oct_decode(nr.rg);
-        float roughness = nr.b;
-        float refl_mask = nr.a;
+        if (has_ssgi || has_ssr) {
+            vec4 nr = texture(u_gbuf_nr, v_uv);
+            float roughness = nr.b;
+            float refl_mask = nr.a;
 
-        // Energy-conserving single-bounce SSGI indirect diffuse light (0.42 day / 0.28 night; preserves Golden Hour cool shadows)
-        vec3 ssgi = max(texture(u_ssgi_blur, v_uv).rgb, vec3(0.0));
-        float hl_damp = mix(1.0, 0.25, smoothstep(0.8, 3.2, luma));
-        float gi_mat_w = 1.0 - clamp(refl_mask, 0.0, 1.0) * 0.85;
-        float gh_c = (sky_on && sun_int > 0.25 && sun_dir.y < 0.36)
-            ? ((1.0 - smoothstep(0.14, 0.36, sun_dir.y)) * smoothstep(0.25, 0.85, sun_int))
-            : 0.0;
-        vec3 gi_tint = mix(vec3(1.0), vec3(0.54, 0.76, 1.32), gh_c * (1.0 - smoothstep(0.10, 0.55, luma)));
-        float ssgi_strength = mix(0.28, 0.42, smoothstep(0.15, 1.2, sun_int)) * mix(1.0, 0.48, gh_c);
-        hdr += ssgi * gi_tint * (ssgi_strength * gi_mat_w * hl_damp * mix(0.45, 1.0, ao_curved));
-
-        // Fresnel-weighted Screen-Space Reflections blended smoothly over live HDR cubemap
-        vec4 ssr = texture(u_ssr_blur, v_uv);
-        if (ssr.a > 0.005 && refl_mask > 0.02 && roughness < 0.42) {
-            vec3 P = reconstruct_world(v_uv, depth, rot);
-            vec3 V = safe_normalize(ubo.eye_and_flags.xyz - P, vec3(0.0, 0.0, 1.0));
-            float NdotV = max(dot(N, V), 1e-4);
-            vec3 ssr_col = max(ssr.rgb, vec3(0.0));
-            float ssr_w;
-            if (refl_mask > 0.78 && roughness < 0.08) {
-                // Calm fountain water & mirror reflectors: crisp architectural SSR (urn, Roman arches, columns, lanterns)
-                ssr_w = clamp(ssr.a * mix(0.55, 0.92, pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 2.5)), 0.0, 0.92);
-            } else if (refl_mask >= 0.60) {
-                // Metallic reflectors: crisp reflections; brushed gold tints warm
-                float metal_f = (refl_mask - 0.60) * 2.5;
-                float fresnel_w = mix(0.45, 0.90, pow(clamp(1.0 - NdotV, 0.0, 1.0), 2.8))
-                                * (1.0 - smoothstep(0.04, 0.42, roughness))
-                                * mix(0.65, 1.0, metal_f);
-                float satin_t = smoothstep(0.06, 0.14, roughness);
-                if (satin_t > 0.01) {
-                    vec3 c_tint = clamp(hdr / max(max(hdr.r, max(hdr.g, hdr.b)), 0.04), vec3(0.35), vec3(1.0));
-                    ssr_col = mix(ssr_col, ssr_col * mix(vec3(1.0), c_tint, 0.65), satin_t);
-                }
-                ssr_w = clamp(ssr.a * fresnel_w, 0.0, 0.92);
-            } else {
-                // Dielectric glossy reflectors: wet stone meniscus & puddles (0.42)
-                float diel_s = clamp(refl_mask * 2.0, 0.0, 1.0);
-                float fresnel_w = clamp(0.14 + 0.80 * pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.5), 0.14, 0.88) * diel_s;
-                ssr_w = clamp(ssr.a * fresnel_w, 0.0, 0.92);
+            if (has_ssgi) {
+                vec3 ssgi = max(texture(u_ssgi_blur, v_uv).rgb, vec3(0.0));
+                float hl_damp = mix(1.0, 0.25, smoothstep(0.8, 3.2, luma));
+                float gi_mat_w = 1.0 - clamp(refl_mask, 0.0, 1.0) * 0.85;
+                float gh_c = (sky_on && sun_int > 0.25 && sun_dir.y < 0.36)
+                    ? ((1.0 - smoothstep(0.14, 0.36, sun_dir.y)) * smoothstep(0.25, 0.85, sun_int))
+                    : 0.0;
+                vec3 gi_tint = mix(vec3(1.0), vec3(0.54, 0.76, 1.32), gh_c * (1.0 - smoothstep(0.10, 0.55, luma)));
+                float ssgi_strength = mix(0.28, 0.42, smoothstep(0.15, 1.2, sun_int)) * mix(1.0, 0.48, gh_c);
+                hdr += ssgi * gi_tint * (ssgi_strength * gi_mat_w * hl_damp * mix(0.45, 1.0, ao_curved));
             }
-            hdr = mix(hdr, ssr_col, ssr_w);
+
+            if (has_ssr && refl_mask > 0.02 && roughness < 0.42) {
+                vec4 ssr = texture(u_ssr_blur, v_uv);
+                if (ssr.a > 0.005) {
+                    vec3 N = oct_decode(nr.rg);
+                    vec3 P = reconstruct_world(v_uv, depth, rot);
+                    vec3 V = safe_normalize(ubo.eye_and_flags.xyz - P, vec3(0.0, 0.0, 1.0));
+                    float NdotV = max(dot(N, V), 1e-4);
+                    vec3 ssr_col = max(ssr.rgb, vec3(0.0));
+                    float ssr_w;
+                    if (refl_mask > 0.78 && roughness < 0.08) {
+                        ssr_w = clamp(ssr.a * mix(0.55, 0.92, pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 2.5)), 0.0, 0.92);
+                    } else if (refl_mask >= 0.60) {
+                        float metal_f = (refl_mask - 0.60) * 2.5;
+                        float fresnel_w = mix(0.45, 0.90, pow(clamp(1.0 - NdotV, 0.0, 1.0), 2.8))
+                                        * (1.0 - smoothstep(0.04, 0.42, roughness))
+                                        * mix(0.65, 1.0, metal_f);
+                        float satin_t = smoothstep(0.06, 0.14, roughness);
+                        if (satin_t > 0.01) {
+                            vec3 c_tint = clamp(hdr / max(max(hdr.r, max(hdr.g, hdr.b)), 0.04), vec3(0.35), vec3(1.0));
+                            ssr_col = mix(ssr_col, ssr_col * mix(vec3(1.0), c_tint, 0.65), satin_t);
+                        }
+                        ssr_w = clamp(ssr.a * fresnel_w, 0.0, 0.92);
+                    } else {
+                        float diel_s = clamp(refl_mask * 2.0, 0.0, 1.0);
+                        float fresnel_w = clamp(0.14 + 0.80 * pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.5), 0.14, 0.88) * diel_s;
+                        ssr_w = clamp(ssr.a * fresnel_w, 0.0, 0.92);
+                    }
+                    hdr = mix(hdr, ssr_col, ssr_w);
+                }
+            }
         }
     }
 
-    // Subtle Golden Hour 12-tap radial volumetric crepuscular god-rays streaming through distant arches (depth-masked off foreground)
+    // Subtle Golden Hour 12-tap radial volumetric crepuscular god-rays (reuses gtao.b cam_dist!)
     if (pc.sun_uv_strength.z > 0.001) {
-        float cam_dist = 100.0;
-        if (depth < 0.9999) {
-            vec3 P_ray = reconstruct_world(v_uv, depth, rot);
-            cam_dist = length(ubo.eye_and_flags.xyz - P_ray);
-        }
+        float cam_dist = (depth < 0.9999 && ao_cs_d.b > 0.001) ? ao_cs_d.b : 100.0;
         float depth_mask = smoothstep(6.5, 15.0, cam_dist);
         if (depth_mask > 0.001) {
             vec2 sun_uv = pc.sun_uv_strength.xy;
@@ -246,18 +246,17 @@ void main() {
     }
 
     // Add 5-mip energy-conserving Jimenez HDR bloom (exact Metal v11 0.072 mix + punchy Noon day exposure)
-    float bloom_strength = clamp(ubo.atmo_gnd_amb_bloom.w, 0.0, 2.0);
     float day_exp = mix(1.0, 1.12, smoothstep(1.5, 5.0, sun_int) * smoothstep(0.22, 0.48, sun_dir.y));
     float exposure = max(ubo.atmo_sky_horiz_exp.w, 0.05) * day_exp;
     hdr += bloom_col * (0.072 * bloom_strength);
 
-    // Subtle optical edge chromatic aberration (0.35px radial R/B offset toward screen corners)
+    // Subtle optical edge chromatic aberration (reuses already-fetched `scene.rb`, saving 2 full-res fetches)
     vec2 rad_dir = v_uv - 0.5;
     float rad2 = dot(rad_dir, rad_dir);
     if (rad2 > 0.03) {
         vec2 ca_off = rad_dir * (0.70 * rad2) * ubo.screen_params.xy;
-        float dr = max(texture(u_hdr_color, v_uv + ca_off).r, 0.0) - max(texture(u_hdr_color, v_uv).r, 0.0);
-        float db = max(texture(u_hdr_color, v_uv - ca_off).b, 0.0) - max(texture(u_hdr_color, v_uv).b, 0.0);
+        float dr = max(texture(u_hdr_color, v_uv + ca_off).r, 0.0) - max(scene.r, 0.0);
+        float db = max(texture(u_hdr_color, v_uv - ca_off).b, 0.0) - max(scene.b, 0.0);
         hdr.r = max(hdr.r + dr * 0.55, 0.0);
         hdr.b = max(hdr.b + db * 0.55, 0.0);
     }
@@ -275,8 +274,8 @@ void main() {
     float srgb_luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
     float grain_env = smoothstep(0.02, 0.25, srgb_luma) * (1.0 - smoothstep(0.78, 0.98, srgb_luma));
     float grain = (ign_noise(gl_FragCoord.xy + vec2(ubo.atmo_sky_params.z * 37.0, 11.3)) - 0.5) * 0.010 * grain_env;
-    float n1 = hash21(gl_FragCoord.xy);
-    float n2 = hash21(gl_FragCoord.xy + vec2(13.7, 29.3));
+    float n1 = ign_noise(gl_FragCoord.xy);
+    float n2 = ign_noise(gl_FragCoord.xy + vec2(13.7, 29.3));
     float dither = (n1 + n2 - 1.0) / 255.0;
     srgb = clamp(srgb + vec3(grain + dither), 0.0, 1.0);
 

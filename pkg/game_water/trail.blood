@@ -23,6 +23,8 @@ pub struct FoamTrail {
     pub texels: Vec<f32>
     /// Metres sailed.
     pub way: f32 = 0.0f32
+    /// Monotonic counter incremented whenever `texels` changes.
+    pub turn: u64 = 1u64
     clock: f32 = 0.0f32
     pace: f32 = 0.0f32
     /// Oldest point first.
@@ -52,6 +54,7 @@ pub fn FoamTrail.clear(mut t: FoamTrail) {
     t.path.clear()
     t.pace = 0.0f32
     for i in 0u64..t.texels.len() { t.texels[i] = 0.0f32 }
+    t.turn += 1u64
 }
 
 /// Moves the boat to (x, z), with its bow along `yaw` (0 is +z).
@@ -129,6 +132,7 @@ fn FoamTrail.draw(mut t: FoamTrail) {
         t.strip(b, a, age_b, age_a, force_b, force)
     }
     t.part_strands()
+    t.turn += 1u64
 }
 
 /// Fills the cells beside the path from `b` to `a`, unless a newer piece has them.
@@ -184,16 +188,21 @@ fn FoamTrail.part_strands(mut t: FoamTrail) {
         for i in 1u64..(t.n - 1u64) {
             let o = j * row + i * 4u64
             if t.texels[o + 2u64] == 0.0f32 { continue }
-            for di in [0u64, 4u64, 8u64] {
-                for dj in [0u64, row, row * 2u64] {
-                    if t.texels[o - row - 4u64 + di + dj + 2u64] == 0.0f32 { t.texels[o + 3u64] = 0.0f32 }
-                }
+            let up = o - row
+            let dn = o + row
+            if t.texels[up - 2u64] == 0.0f32 || t.texels[up + 2u64] == 0.0f32 || t.texels[up + 6u64] == 0.0f32 ||
+                t.texels[o - 2u64] == 0.0f32 || t.texels[o + 6u64] == 0.0f32 ||
+                t.texels[dn - 2u64] == 0.0f32 || t.texels[dn + 2u64] == 0.0f32 || t.texels[dn + 6u64] == 0.0f32 {
+                t.texels[o + 3u64] = 0.0f32
             }
-            for q in [o + 4u64, o + row] {
-                if t.texels[q + 2u64] != 0.0f32 && (t.texels[o] - t.texels[q]).abs() > 1.6f32 {
-                    t.texels[o + 3u64] = 0.0f32
-                    t.texels[q + 3u64] = 0.0f32
-                }
+            let r_off = o + 4u64
+            if t.texels[r_off + 2u64] != 0.0f32 && (t.texels[o] - t.texels[r_off]).abs() > 1.6f32 {
+                t.texels[o + 3u64] = 0.0f32
+                t.texels[r_off + 3u64] = 0.0f32
+            }
+            if t.texels[dn + 2u64] != 0.0f32 && (t.texels[o] - t.texels[dn]).abs() > 1.6f32 {
+                t.texels[o + 3u64] = 0.0f32
+                t.texels[dn + 3u64] = 0.0f32
             }
         }
     }

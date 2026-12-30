@@ -25,6 +25,7 @@ declare -a NAMES=(
     "cubemap_prefilter.frag:k_scene3d_cubemap_prefilter_frag_spv"
     "gtao.frag:k_scene3d_gtao_frag_spv"
     "gtao_blur.frag:k_scene3d_gtao_blur_frag_spv"
+    "half_hz.frag:k_scene3d_half_hz_frag_spv"
     "ssr.frag:k_scene3d_ssr_frag_spv"
     "ssr_blur.frag:k_scene3d_ssr_blur_frag_spv"
     "ssgi.frag:k_scene3d_ssgi_frag_spv"

@@ -185,10 +185,117 @@ fn capture_world_turn(mut m: showcase.Model, args: Vec<str>, mut t_ns: u64, w: u
     true
 }
 
+fn bench_one(
+    mut m: showcase.Model,
+    label: str,
+    mut t_ns: u64,
+    w: u32,
+    h: u32,
+    warmup: u32,
+    frames: u32,
+) -> bool needs {
+    game_render.Scene3D,
+    game_mac.MacHost,
+    game_platform.PlatformHost,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let byte_len = w.to_u64() * h.to_u64() * 4u64
+    let rgba: Vec<u8> = Vec.filled(byte_len, 0u8)
+    for _ in 0u32..warmup {
+        t_ns += 16_666_667u64
+        m.vp_w = 430.0f32
+        m.vp_h = 860.0f32
+        showcase.step_physics(mut m, t_ns)
+        m.vp_w = w.to_f32()
+        m.vp_h = h.to_f32()
+        showcase.upload_scene(mut m)
+        if !game_mac.MacHost.render_rgba(w, h, mut rgba.view_of_mut()) { return false }
+    }
+    let step_ns: u64 = 0u64
+    let up_ns: u64 = 0u64
+    let ren_ns: u64 = 0u64
+    let tel0 = game_render.HostTelemetry {}
+    game_render.Scene3D.telemetry(mut tel0)
+    let gpu_before = tel0.gpu_time_ns
+    for _ in 0u32..frames {
+        t_ns += 16_666_667u64
+        m.vp_w = 430.0f32
+        m.vp_h = 860.0f32
+        let a = std.sys.Clock.now()
+        showcase.step_physics(mut m, t_ns)
+        let b = std.sys.Clock.now()
+        m.vp_w = w.to_f32()
+        m.vp_h = h.to_f32()
+        showcase.upload_scene(mut m)
+        let c = std.sys.Clock.now()
+        if !game_mac.MacHost.render_rgba(w, h, mut rgba.view_of_mut()) { return false }
+        let d = std.sys.Clock.now()
+        step_ns += b - a
+        up_ns += c - b
+        ren_ns += d - c
+    }
+    let tel1 = game_render.HostTelemetry {}
+    game_render.Scene3D.telemetry(mut tel1)
+    let gpu_after = tel1.gpu_time_ns
+    let f = frames.to_f64()
+    let s_ms = step_ns.to_f64() / 1_000_000.0 / f
+    let u_ms = up_ns.to_f64() / 1_000_000.0 / f
+    let r_ms = ren_ns.to_f64() / 1_000_000.0 / f
+    let g_ms = (gpu_after - gpu_before).to_f64() / 1_000_000.0 / f
+    let tot_ms = s_ms + u_ms + r_ms
+    std.sys.Stdio.eprintln("BENCH ${label}: total=${tot_ms}ms step=${s_ms}ms upload=${u_ms}ms render_wall=${r_ms}ms gpu=${g_ms}ms")
+    true
+}
+
+fn run_bench(mut m: showcase.Model, mut t_ns: u64, w: u32, h: u32) -> u8 needs {
+    game_render.Scene3D,
+    game_mac.MacHost,
+    game_platform.PlatformHost,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    m.vp_w = 430.0f32
+    m.vp_h = 860.0f32
+    showcase.prepare_headless_scene(mut m, .Pile)
+    for _ in 0u32..120u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "pile", mut t_ns, w, h, 10u32, 30u32) { return 2u8 }
+
+    showcase.prepare_headless_world(mut m, game_core.TimePreset.GoldenHour)
+    for _ in 0u32..40u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "world_golden", mut t_ns, w, h, 10u32, 30u32) { return 3u8 }
+
+    showcase.prepare_headless_world(mut m, game_core.TimePreset.Midnight)
+    for _ in 0u32..40u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "world_night", mut t_ns, w, h, 10u32, 30u32) { return 4u8 }
+
+    showcase.prepare_headless_water(mut m, showcase.WaterScene.from_index(0u64))
+    m.sea.set_quality(2u64)
+    for _ in 0u32..120u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "water_0_open", mut t_ns, w, h, 10u32, 30u32) { return 5u8 }
+
+    showcase.prepare_headless_water(mut m, showcase.WaterScene.from_index(4u64))
+    m.sea.set_quality(2u64)
+    for _ in 0u32..120u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "water_4_boat", mut t_ns, w, h, 10u32, 30u32) { return 6u8 }
+
+    showcase.prepare_headless_water(mut m, showcase.WaterScene.from_index(8u64))
+    m.sea.set_quality(2u64)
+    for _ in 0u32..120u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "water_8_tarn", mut t_ns, w, h, 10u32, 30u32) { return 7u8 }
+
+    showcase.prepare_headless_water(mut m, showcase.WaterScene.from_index(9u64))
+    m.sea.set_quality(2u64)
+    for _ in 0u32..120u32 { t_ns += 16_666_667u64; showcase.step_physics(mut m, t_ns) }
+    if !bench_one(mut m, "water_9_beach", mut t_ns, w, h, 10u32, 30u32) { return 8u8 }
+
+    0u8
+}
+
 /// Renders every scene, or only the water scenes when the first argument is `water`. Further
 /// arguments pick single water scenes; see `WaterShot`. `world` renders World 3D from anywhere; see
 /// `capture_world_turn`.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         defer game_mac.MacHost.shutdown()
         let _ = try { std.sys.Fs.create_dir(".tmp")?; true } catch { _ => false }
@@ -205,6 +312,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
             let step = std.num.parse_u64(args[0][7u64..]) catch { _ => 0u64 }
             m.detail.restore(step.to_u32())
             args = args.slice(1u64, args.len())
+        }
+        if args.len() > 0u64 && args[0] == "bench" {
+            return run_bench(mut m, mut t_ns, w, h)
         }
         if args.len() > 0u64 && args[0] == "world" {
             return if capture_world_turn(mut m, args, mut t_ns, w, h, out_dir) { 0u8 } else { 11u8 }

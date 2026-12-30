@@ -70,6 +70,14 @@ vec3 reconstruct_world(vec2 uv, float depth, uint rot) {
     return wp.xyz / w;
 }
 
+float fast_view_z(float depth, float m23, float m33, bool is_persp, float ortho_span) {
+    if (is_persp) {
+        float w = m23 * depth + m33;
+        return 1.0 / ((w >= 0.0) ? max(w, 1e-6) : min(w, -1e-6));
+    }
+    return depth * ortho_span;
+}
+
 void main() {
     ivec2 dsz = max(textureSize(u_depth, 0), ivec2(1));
     ivec2 px = min(ivec2(gl_FragCoord.xy) * 2, dsz - ivec2(1));
@@ -80,7 +88,6 @@ void main() {
 
     float d = texelFetch(u_depth, px, 0).r;
     if (d >= 0.9999) {
-        // Sky pixel: ao = 1.0, contact_vis = 1.0, cam_dist = 0.0
         out_color = vec4(1.0, 1.0, 0.0, 1.0);
         return;
     }
@@ -89,50 +96,72 @@ void main() {
     uint rot = flags & 3u;
 
     vec3 eye = ubo.eye_and_flags.xyz;
-    vec3 P = reconstruct_world(uv, d, rot);
+    vec3 c0_v = ubo.inv_view_proj[0].xyz;
+    vec3 c1_v = ubo.inv_view_proj[1].xyz;
+    vec3 c2_v = ubo.inv_view_proj[2].xyz;
+    vec3 c3_v = ubo.inv_view_proj[3].xyz;
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6;
+    float ortho_span = is_persp ? 1.0 : length(c2_v);
+
+    vec2 clip_c = unrotate_ndc(uv * 2.0 - 1.0, rot);
+    vec3 base_xy = c0_v * clip_c.x + c1_v * clip_c.y + c3_v;
+    float wc = m23 * d + m33;
+    float inv_wc = 1.0 / ((wc >= 0.0) ? max(wc, 1e-6) : min(wc, -1e-6));
+    vec3 P = (base_xy + c2_v * d) * inv_wc;
     vec3 to_eye = eye - P;
     float cam_dist = length(to_eye);
+    if (cam_dist >= 140.0) {
+        out_color = vec4(1.0, 1.0, cam_dist, 1.0);
+        return;
+    }
     vec3 V = to_eye / max(cam_dist, 1e-4);
 
-    // Exact per-pixel bumped surface normal from MRT #1 GBuffer (zero depth-derivative faceting or halos)
     vec4 nr = texelFetch(u_gbuf_nr, px, 0);
     vec3 N = oct_decode(nr.rg);
     if (dot(N, V) < 0.0) {
         N = safe_normalize(N - V * dot(N, V) + V * 0.05, V);
     }
 
-    // 1. 8-direction x 3-step Horizon GTAO (~1.15m world-space radius — exact Metal v5 parity)
     const float RADIUS_M = 1.15;
     vec3 up_ref = abs(V.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 side = normalize(cross(up_ref, V));
-    vec4 c0 = ubo.view_proj * vec4(P, 1.0);
+    vec2 p0 = uv * 2.0 - 1.0;
     vec4 c1 = ubo.view_proj * vec4(P + side * RADIUS_M, 1.0);
-    vec2 p0 = rotate_ndc(c0.xy / max(abs(c0.w), 1e-4), rot);
     vec2 p1 = rotate_ndc(c1.xy / max(abs(c1.w), 1e-4), rot);
     vec2 px_delta = (p1 - p0) * 0.5 * vec2(w_f, h_f);
     float max_px_r = max(w_f, h_f) * 0.13;
     float px_radius = clamp(length(px_delta), 3.0, max_px_r);
     vec2 rad_uv = px_radius * texel;
 
-    // Interleaved gradient noise per half-res pixel (exact Metal seeds)
     float ign1 = ign_noise(gl_FragCoord.xy);
     float ign2 = ign_noise(gl_FragCoord.xy + vec2(17.3, 29.7));
     float inv_r2 = 1.0 / (RADIUS_M * RADIUS_M);
 
+    bool simple = (flags & 256u) != 0u;
+    int dirs = simple ? 4 : 8;
+    float phi0 = ign1 * (2.0 * PI / float(dirs));
+    vec2 rot_v = vec2(cos(phi0), sin(phi0));
+    float step_c = simple ? 0.0 : 0.70710678;
+    float step_s = simple ? 1.0 : 0.70710678;
+
     float occ = 0.0;
-    // Set while the GPU cannot keep up.
-    int dirs = (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u ? 4 : 8;
     for (int dir = 0; dir < dirs; dir++) {
-        float phi = (float(dir) + ign1) * (2.0 * PI / float(dirs));
-        vec2 dir_uv = vec2(cos(phi), sin(phi)) * rad_uv;
+        vec2 dir_uv = rot_v * rad_uv;
+        vec2 d_clip = unrotate_ndc(dir_uv * 2.0, rot);
+        vec3 dir_xyz = c0_v * d_clip.x + c1_v * d_clip.y;
         float max_h = 0.0;
         for (int st = 1; st <= 3; st++) {
             float frac_s = (float(st) - 0.55 + ign2 * 0.45) * (1.0 / 3.0);
-            vec2 suv = uv + dir_uv * (frac_s * frac_s);
+            float f2 = frac_s * frac_s;
+            vec2 suv = uv + dir_uv * f2;
             if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;
             float sd = texture(u_depth, suv).r;
             if (sd >= 0.9999) continue;
-            vec3 S = reconstruct_world(suv, sd, rot);
+            float ws = m23 * sd + m33;
+            float inv_ws = 1.0 / ((ws >= 0.0) ? max(ws, 1e-6) : min(ws, -1e-6));
+            vec3 S = (base_xy + dir_xyz * f2 + c2_v * sd) * inv_ws;
             vec3 delta = S - P;
             float dist2 = dot(delta, delta);
             float falloff = clamp(1.0 - dist2 * inv_r2, 0.0, 1.0);
@@ -141,15 +170,15 @@ void main() {
             max_h = max(max_h, clamp(h_cos, 0.0, 1.0) * falloff);
         }
         occ += max_h;
+        rot_v = vec2(rot_v.x * step_c - rot_v.y * step_s, rot_v.x * step_s + rot_v.y * step_c);
     }
 
     float ao = pow(clamp(1.0 - (occ / float(dirs)) * 1.18, 0.0, 1.0), 1.35);
-    // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
     ao = mix(ao, 1.0, smoothstep(60.0, 140.0, cam_dist));
 
-    // 2. 6-Tap Screen-Space Contact Shadow March (~0.45m along primary directional light — exact Metal v5 parity)
+    // 6-tap screen-space contact shadow march using clip-space interpolation + fast linear Z
     float contact_vis = 1.0;
-    if ((flags & 8u) != 0u) {
+    if ((flags & 8u) != 0u && cam_dist < 34.0) {
         vec3 L = ubo.light_dir_amb.xyz;
         if (ubo.atmo_sky_params.x > 0.5) {
             if (ubo.atmo_sun_dir_int.w > 0.05 && ubo.atmo_sun_dir_int.y > 0.02) {
@@ -162,18 +191,21 @@ void main() {
         float ndl_cs = dot(N, L);
         if (ndl_cs > 0.04) {
             const float CS_LEN = 0.45;
+            vec4 cs_start = ubo.view_proj * vec4(P + N * 0.016, 1.0);
+            vec4 cs_delta = ubo.view_proj * vec4(L * CS_LEN, 0.0);
+            float sec_c = is_persp ? (cam_dist / max(inv_wc, 1e-4)) : 1.0;
             float hit = 0.0;
             for (int k = 1; k <= 6; k++) {
                 float t_frac = (float(k) - 0.35 + ign2 * 0.55) * (1.0 / 6.0);
-                vec3 Q = P + N * 0.016 + L * (t_frac * CS_LEN);
-                vec4 c_ray = ubo.view_proj * vec4(Q, 1.0);
+                vec4 c_ray = cs_start + cs_delta * t_frac;
                 if (c_ray.w <= 1e-4) break;
                 vec2 uv_ray = rotate_ndc(c_ray.xy / c_ray.w, rot) * 0.5 + 0.5;
                 if (uv_ray.x < 0.0 || uv_ray.x > 1.0 || uv_ray.y < 0.0 || uv_ray.y > 1.0) break;
                 float sd = texture(u_depth, uv_ray).r;
                 if (sd >= 0.9999) continue;
-                vec3 Ps = reconstruct_world(uv_ray, sd, rot);
-                float depth_diff = length(Q - eye) - length(Ps - eye);
+                float depth_diff = is_persp
+                    ? (c_ray.w - fast_view_z(sd, m23, m33, true, 1.0)) * sec_c
+                    : (c_ray.z - sd) * ortho_span;
                 if (depth_diff > 0.008 && depth_diff < 0.08) {
                     float fade_t = 1.0 - t_frac * 0.45;
                     float fade_th = 1.0 - smoothstep(0.055, 0.08, depth_diff);
@@ -185,6 +217,5 @@ void main() {
         }
     }
 
-    // Store AO in .r, crisp contact shadow visibility in .g, metric view distance in .b
     out_color = vec4(ao, contact_vis, cam_dist, 1.0);
 }

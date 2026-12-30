@@ -20,6 +20,9 @@ layout(set = 0, binding = 0) uniform FrameUbo {
     vec4 screen_params;
 } ubo;
 
+layout(set = 0, binding = 6) uniform sampler3D u_sky_noise_3d;
+layout(set = 0, binding = 7) uniform sampler2D u_sky_noise_2d;
+
 layout(location = 0) in vec2 v_ndc;
 layout(location = 1) flat in uint v_flags;
 
@@ -171,20 +174,23 @@ float ray_sphere_dist(float r0, float Vy, float R) {
     return max(-b + sqrt(disc), 0.0);
 }
 
-// True 3D Volumetric Cumulus Density Field (exact Metal v12 parity, cancellation-free local coords)
-float eval_cloud_3d(vec3 rel_pos, float h_norm, float cov, float time, bool high_detail) {
+// True 3D Volumetric Cumulus Density Field backed by seamless 64^3 3D + 256^2 2D noise textures.
+float eval_cloud_3d_tex(vec3 rel_pos, float h_norm, float cov, vec3 wind, bool high_detail, out float out_weather) {
+    out_weather = 0.0;
     float h_prof = smoothstep(0.0, 0.16, h_norm) * (1.0 - smoothstep(0.52, 1.0, h_norm));
     if (h_prof <= 0.002) return 0.0;
 
-    vec3 wind = vec3(time * 42.0, 0.0, time * 16.0);
     vec2 wp_xz = (rel_pos.xz + wind.xz) * 0.000145;
-    float w_base = fbm4(wp_xz);
-    float w_ridge = 1.0 - abs(vnoise2(wp_xz * 2.15 + vec2(7.3, -4.1)) * 2.0 - 1.0);
+    float w_base = textureLod(u_sky_noise_2d, wp_xz * 0.125, 0.0).r;
+    float w_ridge = textureLod(u_sky_noise_2d, (wp_xz * 2.15 + vec2(7.3, -4.1)) * 0.0625, 0.0).g;
     float weather = w_base * 0.68 + w_ridge * 0.32;
+    out_weather = weather;
+
+    float thresh = mix(0.64, 0.32, cov);
+    if (weather * 0.56 + 0.385 <= thresh) return 0.0;
 
     vec3 p3 = (rel_pos + wind) * vec3(0.00038, 0.00052, 0.00038);
-    float base_n = fbm3_3d(p3);
-    float thresh = mix(0.64, 0.32, cov);
+    float base_n = textureLod(u_sky_noise_3d, p3 * 0.25, 0.0).r;
     float base_shape = clamp((weather * 0.56 + base_n * 0.44 - thresh) / max(1.0 - thresh, 0.18), 0.0, 1.0);
     base_shape *= h_prof;
     if (base_shape <= 0.01) return 0.0;
@@ -193,32 +199,45 @@ float eval_cloud_3d(vec3 rel_pos, float h_norm, float cov, float time, bool high
         return clamp(base_shape * 1.45, 0.0, 1.0);
     }
 
-    // 1-octave 3D Worley billow carve for crisp cauliflower cumulus edges (3x faster mobile raymarch)
     vec3 q = p3 * 3.45 + vec3(base_n * 0.40);
-    float w0 = 1.0 - worley3(q);
+    float w0 = textureLod(u_sky_noise_3d, q * 0.125, 0.0).g;
     float d = remap01(base_shape, 0.34 * (1.0 - w0) * (1.0 - base_shape * 0.25), 0.76);
-    float wisps = vnoise3(p3 * 10.5 + vec3(w0 * 0.75));
-    d = clamp((d - (1.0 - wisps) * 0.10 * (1.0 - d)) * 1.45, 0.0, 1.0);
+    float wisps = textureLod(u_sky_noise_3d, (p3 * 5.2 + vec3(w0 * 0.55)) * 0.0625, 0.0).b;
+    d = clamp((d - (1.0 - wisps) * 0.06 * (1.0 - d)) * 1.38, 0.0, 1.0);
     return d * d * (3.0 - 2.0 * d);
 }
 
-// 4 non-collinear rotated anisotropic ocean swell + capillary wave cascades (exact Metal v5 parity)
-float eval_ocean_wave_h(vec2 p, float t, float detail_fade) {
-    const mat2 r0 = mat2(vec2( 0.9205,  0.3907), vec2(-0.3907,  0.9205)); // +23 deg (primary swell)
-    const mat2 r1 = mat2(vec2( 0.3256,  0.9455), vec2(-0.9455,  0.3256)); // +71 deg (cross swell)
-    const mat2 r2 = mat2(vec2( 0.6561, -0.7547), vec2( 0.7547,  0.6561)); // -49 deg (wind chop)
-    const mat2 r3 = mat2(vec2(-0.4695,  0.8829), vec2(-0.8829, -0.4695)); // +118 deg (capillary ripples)
+// Fast 1-fetch light-march cloud density reusing primary-step weather envelope.
+float eval_cloud_light_tex(vec3 rel_pos, float h_norm, float cov, vec3 wind, float weather) {
+    float h_prof = smoothstep(0.0, 0.16, h_norm) * (1.0 - smoothstep(0.52, 1.0, h_norm));
+    if (h_prof <= 0.002) return 0.0;
+    float thresh = mix(0.64, 0.32, cov);
+    vec3 p3 = (rel_pos + wind) * vec3(0.00038, 0.00052, 0.00038);
+    float base_n = textureLod(u_sky_noise_3d, p3 * 0.25, 0.0).r;
+    float base_shape = clamp((weather * 0.56 + base_n * 0.44 - thresh) / max(1.0 - thresh, 0.18), 0.0, 1.0) * h_prof;
+    return clamp(base_shape * 1.45, 0.0, 1.0);
+}
+
+// Texture-backed 4-cascade distant ocean wave height (identical spatial scales to Metal).
+float eval_ocean_wave_h_tex(vec2 p, float t, float detail_fade) {
+    const mat2 r0 = mat2(vec2( 0.9205,  0.3907), vec2(-0.3907,  0.9205));
+    const mat2 r1 = mat2(vec2( 0.3256,  0.9455), vec2(-0.9455,  0.3256));
+    const mat2 r2 = mat2(vec2( 0.6561, -0.7547), vec2( 0.7547,  0.6561));
+    const mat2 r3 = mat2(vec2(-0.4695,  0.8829), vec2(-0.8829, -0.4695));
 
     vec2 p0 = (r0 * p) * vec2(0.85, 1.38) + vec2(t * 0.14, -t * 0.09);
     vec2 p1 = (r1 * p) * vec2(1.48, 2.30) + vec2(-t * 0.19, t * 0.16);
-    vec2 p2 = (r2 * p) * vec2(2.75, 4.10) + vec2(t * 0.27, t * 0.21);
     vec2 p3 = (r3 * p) * vec2(5.60, 8.40) + vec2(-t * 0.44, t * 0.36);
 
-    float c0 = fbm4(p0);
-    float c1_cell = 1.0 - worley2(p1 * 0.92 + vec2(c0 * 0.45, -c0 * 0.35));
-    float c1 = c1_cell * 0.55 + fbm3_2d(p1 * 1.15) * 0.45;
-    float c2 = fbm3_2d(p2 + vec2(c1 * 0.35, -c0 * 0.30));
-    float c3 = vnoise2(p3) * 0.62 + vnoise2(p3 * 1.92 + vec2(11.3, -7.7)) * 0.38;
+    float c0 = textureLod(u_sky_noise_2d, p0 * 0.125, 0.0).r;
+    float c1_cell = textureLod(u_sky_noise_2d, (p1 * 0.92 + vec2(c0 * 0.45, -c0 * 0.35)) * 0.0625, 0.0).b;
+    float c1 = c1_cell * 0.55 + textureLod(u_sky_noise_2d, p1 * (1.15 * 0.125), 0.0).a * 0.45;
+    float c2 = 0.0;
+    if (detail_fade > 0.01) {
+        vec2 p2 = (r2 * p) * vec2(2.75, 4.10) + vec2(t * 0.27, t * 0.21);
+        c2 = textureLod(u_sky_noise_2d, (p2 + vec2(c1 * 0.35, -c0 * 0.30)) * 0.125, 0.0).a;
+    }
+    float c3 = textureLod(u_sky_noise_2d, p3 * 0.125, 0.0).a;
 
     return c0 * 0.50
          + c1 * 0.27 * mix(0.35, 1.0, detail_fade)
@@ -318,9 +337,7 @@ vec3 eval_point_air_scatter(vec3 eye, vec3 view_dir, float max_dist, float sun_i
         if (d2 > pr.w * pr.w) continue;
         float d_perp = sqrt(d2);
         float s = sqrt(d2 + 0.07);
-        float a0 = atan((0.0 - t_c) / s);
-        float a1 = atan((max_dist - t_c) / s);
-        float integral = max(a1 - a0, 0.0) / max(s, 0.14);
+        float integral = max(atan(max_dist * s, s * s + t_c * (t_c - max_dist)), 0.0) / max(s, 0.14);
         float env = exp(-d_perp * 2.65);
         acc += ci.rgb * (ci.w * integral * env * 0.0072 * night_boost);
     }
@@ -391,7 +408,6 @@ void main() {
         sky = mix(sky_at_horizon, ground_col, smoothstep(0.0, 0.22, -V.y));
     }
 
-    vec3 stars = eval_stars(V, star_vis, cloud_time);
     vec3 celestial = vec3(0.0);
     float lunar_halo = 0.0;
     float moon_disc_mask = 0.0;
@@ -403,14 +419,17 @@ void main() {
         float sdot_pos = max(sdot, 0.0);
         float above = smoothstep(-0.04, 0.03, V.y);
         float mie_hg = hg_phase(sdot, 0.86) * 0.085;
-        float mie_corona = pow(sdot_pos, 320.0) * 4.5 + pow(sdot_pos, 160.0) * 0.24;
+        float mie_corona = (sdot_pos > 0.94 ? pow(sdot_pos, 320.0) * 4.5 : 0.0)
+                         + (sdot_pos > 0.90 ? pow(sdot_pos, 160.0) * 0.24 : 0.0);
         float sun_disc = smoothstep(sun_cos - 0.00010, sun_cos + 0.00004, sdot);
         sky += sun_col * (mie_hg + mie_corona) * clamp(sun_int, 0.0, 2.5) * above;
         celestial += sun_col * (sun_disc * 20.0 * clamp(sun_int, 0.45, 2.2)) * above;
 
         float sdot_h = dot(V_horiz, sun_dir);
         float sdot_h_pos = max(sdot_h, 0.0);
-        float mie_h = hg_phase(sdot_h, 0.86) * 0.085 + pow(sdot_h_pos, 320.0) * 4.5 + pow(sdot_h_pos, 160.0) * 0.24;
+        float mie_h = hg_phase(sdot_h, 0.86) * 0.085
+                    + (sdot_h_pos > 0.94 ? pow(sdot_h_pos, 320.0) * 4.5 : 0.0)
+                    + (sdot_h_pos > 0.90 ? pow(sdot_h_pos, 160.0) * 0.24 : 0.0);
         sky_at_horizon += sun_col * (mie_h * clamp(sun_int, 0.0, 2.5) * smoothstep(-0.04, 0.03, 0.0));
     }
 
@@ -419,11 +438,13 @@ void main() {
         float mdot = dot(V, moon_dir);
         float mdot_pos = max(mdot, 0.0);
         float above_m = smoothstep(-0.03, 0.03, V.y);
-        lunar_halo = (pow(mdot_pos, 900.0) * 0.16 + pow(mdot_pos, 3800.0) * 0.42) * moon_int;
+        lunar_halo = ((mdot_pos > 0.97 ? pow(mdot_pos, 900.0) * 0.16 : 0.0)
+                    + (mdot_pos > 0.99 ? pow(mdot_pos, 3800.0) * 0.42 : 0.0)) * moon_int;
         sky += moon_col * lunar_halo * above_m;
 
         float mdot_h = max(dot(V_horiz, moon_dir), 0.0);
-        float lhalo_h = (pow(mdot_h, 900.0) * 0.16 + pow(mdot_h, 3800.0) * 0.42) * moon_int;
+        float lhalo_h = ((mdot_h > 0.97 ? pow(mdot_h, 900.0) * 0.16 : 0.0)
+                       + (mdot_h > 0.99 ? pow(mdot_h, 3800.0) * 0.42 : 0.0)) * moon_int;
         sky_at_horizon += moon_col * (lhalo_h * smoothstep(-0.03, 0.03, 0.0));
 
         float moon_cos = 0.999935;
@@ -466,7 +487,7 @@ void main() {
         const float r_cam   = R_earth + 10.0;
 
         float t_start = ray_sphere_dist(r_cam, V.y, R_earth + h_base);
-        float t_end   = min(ray_sphere_dist(r_cam, V.y, R_earth + h_top), t_start + 15000.0);
+        float t_end   = min(ray_sphere_dist(r_cam, V.y, R_earth + h_top), t_start + 12000.0);
         // Set while the GPU cannot keep up.
         bool simple = (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u;
         int kSteps = (simple || is_cubemap_pass) ? 12 : 20;
@@ -495,14 +516,16 @@ void main() {
         const float l_dists[4] = float[4]( 85.0, 230.0, 510.0, 1020.0 );
         const float l_ws[4]    = float[4]( 110.0, 195.0, 345.0, 590.0 );
 
+        vec3 wind = vec3(cloud_time * 42.0, 0.0, cloud_time * 16.0);
         for (int s = 0; s < kSteps; s++) {
             float t_cur = t_start + (float(s) + jitter) * dt;
             vec3 rel_pos = V * t_cur;
             float alt = 10.0 + rel_pos.y + (t_cur * t_cur) * inv_2R;
             float h_norm = clamp((alt - h_base) * inv_h_span, 0.0, 1.0);
-            float d = eval_cloud_3d(rel_pos, h_norm, cloud_cov, cloud_time, !is_cubemap_pass);
+            float weather_s = 0.0;
+            float d = eval_cloud_3d_tex(rel_pos, h_norm, cloud_cov, wind, !is_cubemap_pass, weather_s);
             if (d > 0.002) {
-                // 4-step directional light march toward sun/moon (stronger 0.0036 self-shadowing)
+                // 4-step directional light march toward sun/moon (reuses primary-step weather envelope)
                 float tau = 0.0;
                 for (int ls = 0; ls < 4; ls += simple ? 2 : 1) {
                     vec3 l_rel = rel_pos + dom_dir * l_dists[ls];
@@ -510,7 +533,7 @@ void main() {
                     float l_alt = 10.0 + l_rel.y + l_r2 * inv_2R;
                     float l_h = clamp((l_alt - h_base) * inv_h_span, 0.0, 1.0);
                     if (l_h < 0.995) {
-                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0)) * 0.0036;
+                        tau += eval_cloud_light_tex(l_rel, l_h, cloud_cov, wind, weather_s) * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0)) * 0.0036;
                     }
                 }
                 // Beer-Powder multiple scattering + multi-scatter octave + dual-lobe HG + 1.45x silver lining
@@ -546,10 +569,12 @@ void main() {
         }
     }
 
-    // 5. 100% cloud-occluded stars (GLSL-safe monotonic equivalent of smoothstep(0.06, 0.0, cloud_alpha))
+    // 5. 100% cloud-occluded stars (skip evaluation when obscured by clouds or daytime)
     float cloud_clear = 1.0 - smoothstep(0.0, 0.06, cloud_alpha);
     float star_mask = cloud_clear * (1.0 - clamp(lunar_halo * 2.5, 0.0, 1.0)) * (1.0 - moon_disc_mask);
-    sky += stars * star_mask;
+    if (star_vis > 0.005 && star_mask > 0.001 && V.y > 0.01) {
+        sky += eval_stars(V, star_vis, cloud_time) * star_mask;
+    }
     sky += celestial * (1.0 - cloud_alpha * 0.90);
     sky = mix(sky, cloud_col, cloud_alpha);
 
@@ -572,23 +597,27 @@ void main() {
             float sea_rough = mix(0.045, 0.38, grazing_t);
             float detail_fade = 1.0 - grazing_t;
             float e_sea = mix(0.028, 0.12, grazing_t);
-            float h0 = eval_ocean_wave_h(sea_p, cloud_time, detail_fade);
-            float hx = (eval_ocean_wave_h(sea_p + vec2(e_sea, 0.0), cloud_time, detail_fade) - h0) / e_sea;
-            float hz = (eval_ocean_wave_h(sea_p + vec2(0.0, e_sea), cloud_time, detail_fade) - h0) / e_sea;
+            float h0 = eval_ocean_wave_h_tex(sea_p, cloud_time, detail_fade);
+            float hx = (eval_ocean_wave_h_tex(sea_p + vec2(e_sea, 0.0), cloud_time, detail_fade) - h0) / e_sea;
+            float hz = (eval_ocean_wave_h_tex(sea_p + vec2(0.0, e_sea), cloud_time, detail_fade) - h0) / e_sea;
 
             float slope_damp = 0.29 * (1.0 - 0.70 * grazing_t);
             vec3 sea_N = normalize(vec3(-hx * slope_damp, 1.0, -hz * slope_damp));
             // Fine capillary sparkle normal for thousands of crisp sub-pixel HDR sun/moon glints along reflection path
-            vec2 cap_p = sea_p * 8.5 + vec2(cloud_time * 0.56, -cloud_time * 0.43);
-            float cap_x = (vnoise2(cap_p + vec2(0.16, 0.0)) - vnoise2(cap_p - vec2(0.16, 0.0)));
-            float cap_z = (vnoise2(cap_p + vec2(0.0, 0.16)) - vnoise2(cap_p - vec2(0.0, 0.16)));
+            vec2 cap_p = (sea_p * 8.5 + vec2(cloud_time * 0.56, -cloud_time * 0.43)) * 0.125;
+            float cap_x = (textureLod(u_sky_noise_2d, cap_p + vec2(0.02, 0.0), 0.0).a
+                         - textureLod(u_sky_noise_2d, cap_p - vec2(0.02, 0.0), 0.0).a);
+            float cap_z = (textureLod(u_sky_noise_2d, cap_p + vec2(0.0, 0.02), 0.0).a
+                         - textureLod(u_sky_noise_2d, cap_p - vec2(0.0, 0.02), 0.0).a);
             vec3 cap_N = normalize(sea_N + vec3(-cap_x, 0.0, -cap_z) * (0.28 * (1.0 - 0.52 * grazing_t)));
 
             vec3 V_sea = safe_normalize(vec3(V.x, min(V.y, -0.002), V.z), vec3(-1.0, -0.02, 0.0));
             vec3 sea_R = reflect(V_sea, sea_N);
             sea_R.y = abs(sea_R.y);
             float sea_ndv = max(dot(-V_sea, sea_N), 0.01);
-            float sea_F = 0.02 + 0.98 * pow(clamp(1.0 - sea_ndv, 0.0, 1.0), 5.0);
+            float sf_t = clamp(1.0 - sea_ndv, 0.0, 1.0);
+            float sf_t2 = sf_t * sf_t;
+            float sea_F = 0.02 + 0.98 * (sf_t2 * sf_t2 * sf_t);
 
             // Desaturated dark photographic slate at Midnight; deep Mediterranean teal-navy by day
             vec3 sea_deep = mix(vec3(0.004, 0.008, 0.015), vec3(0.014, 0.056, 0.094), clamp(sun_int * 0.45, 0.0, 1.0));
@@ -662,35 +691,38 @@ void main() {
             sky = mix(sky, sea_col, sea_mask);
         }
 
-        // 6b. Seamless 360-deg coastal mountain ridges with open West bay so the ocean gleams through the arches
-        float bay_dip = 1.0 - 0.58 * exp(-pow(v_xz.y * 2.8, 2.0)) * (1.0 - smoothstep(-0.85, -0.2, v_xz.x));
-        float n_far = fbm4(v_xz * 3.1 + vec2(2.3, 1.1));
-        float h_far = (0.004 + 0.042 * pow(n_far, 1.25)) * mix(0.45, 1.0, bay_dip);
-        float m_far = 1.0 - smoothstep(h_far - 0.0016, h_far + 0.0014, V.y);
-        if (m_far > 0.001) {
-            float ridge_slope = clamp((fbm4(v_xz * 3.1 + vec2(2.38, 1.14)) - n_far) * 6.0, -1.0, 1.0);
-            vec3 far_base = mix(ground_col * 0.65, vec3(0.055, 0.075, 0.125) * max(ubo.atmo_sky_params.w, 0.2), 0.55);
-            far_base += dom_col * (max(ridge_slope * dot(v_xz, s_xz), 0.0) * dom_int * 0.08);
-            vec3 far_col = mix(far_base, horizon_haze, 0.74);
-            float above_sea = smoothstep(-0.003, 0.002, V.y);
-            sky = mix(sky, far_col, m_far * above_sea);
-        }
+        // 6b. Seamless 360-deg coastal mountain ridges (skip below horizon where above_sea == 0)
+        if (V.y > -0.003) {
+            float bay_dip = 1.0 - 0.58 * exp(-pow(v_xz.y * 2.8, 2.0)) * (1.0 - smoothstep(-0.85, -0.2, v_xz.x));
+            float n_far = textureLod(u_sky_noise_2d, (v_xz * 3.1 + vec2(2.3, 1.1)) * 0.125, 0.0).r;
+            float h_far = (0.004 + 0.042 * pow(n_far, 1.25)) * mix(0.45, 1.0, bay_dip);
+            float m_far = 1.0 - smoothstep(h_far - 0.0016, h_far + 0.0014, V.y);
+            if (m_far > 0.001) {
+                float n_far2 = textureLod(u_sky_noise_2d, (v_xz * 3.1 + vec2(2.38, 1.14)) * 0.125, 0.0).r;
+                float ridge_slope = clamp((n_far2 - n_far) * 6.0, -1.0, 1.0);
+                vec3 far_base = mix(ground_col * 0.65, vec3(0.055, 0.075, 0.125) * max(ubo.atmo_sky_params.w, 0.2), 0.55);
+                far_base += dom_col * (max(ridge_slope * dot(v_xz, s_xz), 0.0) * dom_int * 0.08);
+                vec3 far_col = mix(far_base, horizon_haze, 0.74);
+                float above_sea = smoothstep(-0.003, 0.002, V.y);
+                sky = mix(sky, far_col, m_far * above_sea);
+            }
 
-        float n_near = fbm4(v_xz * 5.4 + vec2(-4.1, 3.7));
-        float h_near = (-0.004 + 0.028 * pow(n_near, 1.45)) * mix(0.32, 1.0, bay_dip);
-        float m_near = 1.0 - smoothstep(h_near - 0.0014, h_near + 0.0012, V.y);
-        if (m_near > 0.001) {
-            float crest = smoothstep(h_near - 0.005, h_near, V.y);
-            vec3 near_base = mix(ground_col * 0.55, vec3(0.050, 0.064, 0.072) * max(ubo.atmo_sky_params.w, 0.18), 0.5);
-            near_base += dom_col * (crest * dom_int * 0.09 * (0.35 + 0.65 * az_align));
-            vec3 near_col = mix(near_base, horizon_haze, 0.52);
-            float above_sea = smoothstep(-0.003, 0.001, V.y);
-            sky = mix(sky, near_col, m_near * above_sea);
+            float n_near = textureLod(u_sky_noise_2d, (v_xz * 5.4 + vec2(-4.1, 3.7)) * 0.125, 0.0).r;
+            float h_near = (-0.004 + 0.028 * pow(n_near, 1.45)) * mix(0.32, 1.0, bay_dip);
+            float m_near = 1.0 - smoothstep(h_near - 0.0014, h_near + 0.0012, V.y);
+            if (m_near > 0.001) {
+                float crest = smoothstep(h_near - 0.005, h_near, V.y);
+                vec3 near_base = mix(ground_col * 0.55, vec3(0.050, 0.064, 0.072) * max(ubo.atmo_sky_params.w, 0.18), 0.5);
+                near_base += dom_col * (crest * dom_int * 0.09 * (0.35 + 0.65 * az_align));
+                vec3 near_col = mix(near_base, horizon_haze, 0.52);
+                float above_sea = smoothstep(-0.003, 0.001, V.y);
+                sky = mix(sky, near_col, m_near * above_sea);
+            }
         }
     }
 
-    // 7. Seamless localized lantern air-scattering halos against night sky (skip inside cubemap capture)
-    if (!is_cubemap_pass) {
+    // 7. Seamless localized lantern air-scattering halos against night sky (skip when no point lights or in cubemap)
+    if (!is_cubemap_pass && (pc_flags & 128u) != 0u) {
         sky += eval_point_air_scatter(ubo.eye_and_flags.xyz, V, 100.0, sun_int);
     }
 

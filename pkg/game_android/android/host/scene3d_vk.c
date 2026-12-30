@@ -10,6 +10,7 @@
 #include "scene3d_vk.h"
 #include "pbr_mips.h"
 #include "render_load.h"
+#include "sky_noise.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -18,6 +19,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -133,6 +137,8 @@ typedef struct CpuMeshSlot {
     uint16_t *indices;
     uint32_t icount;
     float max_radius;
+    float min_xyz[3];
+    float max_xyz[3];
     uint64_t generation;
 } CpuMeshSlot;
 
@@ -162,8 +168,10 @@ typedef struct S3DMeshRange {
 
 // In the order they are compiled. Scenes without water wait only for the first PIPE_CORE_COUNT.
 enum {
-    PIPE_OPAQUE, PIPE_CUBE_OPAQUE, PIPE_ALPHA, PIPE_CUBE_ALPHA, PIPE_SSGI, PIPE_SSR, PIPE_GTAO, PIPE_SKY,
-    PIPE_CUBE_SKY, PIPE_PREFILTER, PIPE_SSGI_BLUR, PIPE_SSR_BLUR, PIPE_GTAO_BLUR, PIPE_BLOOM_DOWN,
+    PIPE_OPAQUE, PIPE_OPAQUE_SIMPLE, PIPE_OPAQUE_UNLIT, PIPE_OPAQUE_PBR, PIPE_OPAQUE_PBR_SCANNED,
+    PIPE_CUBE_OPAQUE, PIPE_CUBE_SIMPLE, PIPE_CUBE_PBR,
+    PIPE_ALPHA, PIPE_ALPHA_UNLIT, PIPE_CUBE_ALPHA, PIPE_SSGI, PIPE_SSR, PIPE_GTAO, PIPE_SKY,
+    PIPE_CUBE_SKY, PIPE_PREFILTER, PIPE_HALF_HZ, PIPE_SSGI_BLUR, PIPE_SSR_BLUR, PIPE_GTAO_BLUR, PIPE_BLOOM_DOWN,
     PIPE_BLOOM_UP, PIPE_SHADOW,
     PIPE_CORE_COUNT,
     PIPE_WATER = PIPE_CORE_COUNT, PIPE_SHORE, PIPE_SCENE_COPY,
@@ -210,8 +218,10 @@ struct Scene3DVk {
     VkDescriptorSet gtao_sets[SCENE3D_FRAMES];
     VkDescriptorSet gtao_blur_set;
     VkDescriptorSet ssr_ssgi_sets[SCENE3D_FRAMES];
+    VkDescriptorSet ssgi_sets[SCENE3D_FRAMES];
     VkDescriptorSet ssr_blur_sets[SCENE3D_FRAMES];
     VkDescriptorSet ssgi_blur_sets[SCENE3D_FRAMES];
+    VkDescriptorSet ssgi_blur_h_sets[SCENE3D_FRAMES];
     VkDescriptorSet bloom_down_sets[BLOOM_MIPS];
     VkDescriptorSet bloom_up_sets[BLOOM_MIPS - 1u];
     VkDescriptorSet tonemap_sets[SCENE3D_FRAMES];
@@ -280,15 +290,23 @@ struct Scene3DVk {
     VkPipeline shadow_pipeline;
     VkPipeline sky_pipeline;
     VkPipeline pipeline;
+    VkPipeline pipeline_simple;
+    VkPipeline pipeline_unlit;
+    VkPipeline pipeline_pbr;
+    VkPipeline pipeline_pbr_scanned;
     VkPipeline pipeline_alpha;
+    VkPipeline pipeline_alpha_unlit;
     VkPipeline shore_pipeline;
     VkPipeline water_pipeline;
     VkPipeline cube_sky_pipeline;
     VkPipeline cube_pipeline;
+    VkPipeline cube_pipeline_simple;
+    VkPipeline cube_pipeline_pbr;
     VkPipeline cube_pipeline_alpha;
     VkPipeline prefilter_pipeline;
     VkPipeline gtao_pipeline;
     VkPipeline gtao_blur_pipeline;
+    VkPipeline half_hz_pipeline;
     VkPipeline scene_copy_pipeline;
     VkPipeline ssr_pipeline;
     VkPipeline ssr_blur_pipeline;
@@ -331,10 +349,24 @@ struct Scene3DVk {
     VkFramebuffer cube_capture_fb[6];
     VkFramebuffer cube_prefilter_fb[ENV_CUBE_MIPS - 1u][6];
     uint64_t env_cube_hash;
+    uint64_t env_cube_static_hash;
     bool env_cube_valid;
     bool env_cube_water;
     uint32_t env_cube_part;
     bool fixed_layouts_init;
+
+    // Precomputed seamless 3D cloud + 2D weather/ocean noise textures (generated on worker thread)
+    VkImage sky_noise_3d_image;
+    VkDeviceMemory sky_noise_3d_mem;
+    VkImageView sky_noise_3d_view;
+    VkImage sky_noise_2d_image;
+    VkDeviceMemory sky_noise_2d_mem;
+    VkImageView sky_noise_2d_view;
+    VkBuffer sky_noise_stage_buf;
+    VkDeviceMemory sky_noise_stage_mem;
+    void *sky_noise_stage_mapped;
+    atomic_bool sky_noise_started;
+    atomic_bool sky_noise_ready;
 
     // Persistent 512x512x8 Mipmapped 2D PBR Texture Arrays (10 mips, CPU box-filtered)
     VkImage pbr_albedo_image;
@@ -391,6 +423,7 @@ struct Scene3DVk {
     VkFramebuffer mirror_fb;
 
     VkExtent2D ao_extent;
+    VkExtent2D ssgi_extent;
     VkImage gtao_raw_image;
     VkDeviceMemory gtao_raw_mem;
     VkImageView gtao_raw_view;
@@ -399,6 +432,11 @@ struct Scene3DVk {
     VkDeviceMemory gtao_blur_mem;
     VkImageView gtao_blur_view;
     VkFramebuffer gtao_blur_fb;
+    VkImage half_hz_image;
+    VkDeviceMemory half_hz_mem;
+    VkImageView half_hz_view;
+    VkFramebuffer half_hz_fb;
+    bool post_layouts_init;
 
     VkImage ssr_image;
     VkDeviceMemory ssr_mem;
@@ -580,7 +618,15 @@ uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h,
         *t = (CpuWaterTex){ .half_rgba = px, .width = w, .height = h, .mips = mips };
     }
     size_t n = (size_t)w * (size_t)h * 4u;
-    for (size_t i = 0u; i < n; i++) t->half_rgba[i] = s3d_half_from_float(rgba[i]);
+    size_t i = 0u;
+#if defined(__aarch64__)
+    for (; i + 4u <= n; i += 4u) {
+        float32x4_t vf = vld1q_f32(rgba + i);
+        float16x4_t vh = vcvt_f16_f32(vf);
+        vst1_u16(t->half_rgba + i, vreinterpret_u16_f16(vh));
+    }
+#endif
+    for (; i < n; i++) t->half_rgba[i] = s3d_half_from_float(rgba[i]);
     if (mips > 1u) {
         float *level = malloc(n * sizeof(float));
         if (!level) return 0u;
@@ -619,10 +665,18 @@ uint32_t game_render_upload_mesh(
     memcpy(vc, verts, vcount * sizeof(Scene3DVertex));
     memcpy(ic, indices, icount * sizeof(uint16_t));
     float max_r2 = 1.85f * 1.85f;
+    float bmin[3] = { vc[0].pos[0], vc[0].pos[1], vc[0].pos[2] };
+    float bmax[3] = { vc[0].pos[0], vc[0].pos[1], vc[0].pos[2] };
     for (size_t i = 0u; i < vcount; i++) {
         float x = vc[i].pos[0], y = vc[i].pos[1], z = vc[i].pos[2];
         float r2 = x * x + y * y + z * z;
         if (r2 > max_r2) max_r2 = r2;
+        if (x < bmin[0]) bmin[0] = x;
+        if (x > bmax[0]) bmax[0] = x;
+        if (y < bmin[1]) bmin[1] = y;
+        if (y > bmax[1]) bmax[1] = y;
+        if (z < bmin[2]) bmin[2] = z;
+        if (z > bmax[2]) bmax[2] = z;
     }
     free(g_cpu_meshes[slot].verts);
     free(g_cpu_meshes[slot].indices);
@@ -631,6 +685,8 @@ uint32_t game_render_upload_mesh(
     g_cpu_meshes[slot].indices = ic;
     g_cpu_meshes[slot].icount = (uint32_t)icount;
     g_cpu_meshes[slot].max_radius = sqrtf(max_r2) * 1.05f;
+    memcpy(g_cpu_meshes[slot].min_xyz, bmin, sizeof(bmin));
+    memcpy(g_cpu_meshes[slot].max_xyz, bmax, sizeof(bmax));
     g_cpu_meshes[slot].generation = ++g_gen_counter;
     return slot;
 }
@@ -645,7 +701,9 @@ void game_render_free_mesh(uint32_t slot) {
 static void *s3d_chain_worker(void *arg) {
     CpuTexSlot *t = arg;
     free(t->chain);
-    t->chain = pbr_build_chain(t->rgba, t->width, t->height, t->is_srgb);
+    t->chain = t->is_srgb
+        ? pbr_build_chain(t->rgba, t->width, t->height, true)
+        : pbr_build_ormh_chain(t->rgba, t->width, t->height);
     free(t->rgba);
     t->rgba = NULL;
     atomic_store_explicit(&t->made, true, memory_order_release);
@@ -765,7 +823,12 @@ static bool s3d_create_image_2d(
     if (s->vk.CreateImage(s->device, &ici, NULL, &img) != VK_SUCCESS) return false;
     VkMemoryRequirements req;
     s->vk.GetImageMemoryRequirements(s->device, img, &req);
-    uint32_t mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t mt = UINT32_MAX;
+    if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0u) {
+        mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    }
+    if (mt == UINT32_MAX) mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt == UINT32_MAX) mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits, 0u);
     if (mt == UINT32_MAX) { s->vk.DestroyImage(s->device, img, NULL); return false; }
     const VkMemoryAllocateInfo mai = {
@@ -783,6 +846,44 @@ static bool s3d_create_image_2d(
     }
     *out_img = img;
     *out_mem = mem;
+    return true;
+}
+
+static bool s3d_create_image_3d(
+    const Scene3DVk *s, uint32_t w, uint32_t h, uint32_t d, VkFormat fmt, VkImageUsageFlags usage,
+    VkImage *out_img, VkDeviceMemory *out_mem) {
+    const VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_3D,
+        .format = fmt,
+        .extent = { w, h, d },
+        .mipLevels = 1u,
+        .arrayLayers = 1u,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage img = VK_NULL_HANDLE;
+    if (s->vk.CreateImage(s->device, &ici, NULL, &img) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    s->vk.GetImageMemoryRequirements(s->device, img, &req);
+    uint32_t mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) mt = s3d_pick_mem(&s->mem_props, req.memoryTypeBits, 0u);
+    if (mt == UINT32_MAX) { s->vk.DestroyImage(s->device, img, NULL); return false; }
+    const VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (s->vk.AllocateMemory(s->device, &mai, NULL, &mem) != VK_SUCCESS) {
+        s->vk.DestroyImage(s->device, img, NULL); return false;
+    }
+    if (s->vk.BindImageMemory(s->device, img, mem, 0u) != VK_SUCCESS) {
+        s->vk.FreeMemory(s->device, mem, NULL); s->vk.DestroyImage(s->device, img, NULL); return false;
+    }
+    *out_img = img; *out_mem = mem;
     return true;
 }
 
@@ -1227,7 +1328,11 @@ static bool s3d_create_pipeline_with(
     return rc == VK_SUCCESS;
 }
 
-typedef enum ScenePipe { SCENE_PIPE_OPAQUE, SCENE_PIPE_ALPHA, SCENE_PIPE_SHORE, SCENE_PIPE_WATER } ScenePipe;
+typedef enum ScenePipe {
+    SCENE_PIPE_OPAQUE, SCENE_PIPE_OPAQUE_SIMPLE, SCENE_PIPE_OPAQUE_UNLIT, SCENE_PIPE_OPAQUE_PBR, SCENE_PIPE_OPAQUE_PBR_SCANNED,
+    SCENE_PIPE_ALPHA, SCENE_PIPE_ALPHA_UNLIT,
+    SCENE_PIPE_SHORE, SCENE_PIPE_WATER
+} ScenePipe;
 
 static bool s3d_create_scene_pipeline(
     const Scene3DVk *s, VkRenderPass rp, VkFrontFace front_face, ScenePipe which, VkPipeline *out) {
@@ -1244,9 +1349,20 @@ static bool s3d_create_scene_pipeline(
     if (s->vk.CreateShaderModule(s->device, &fci, NULL, &frag) != VK_SUCCESS) {
         s->vk.DestroyShaderModule(s->device, vert, NULL); return false;
     }
+    uint32_t spec_mode = 0u;
+    if (which == SCENE_PIPE_OPAQUE_SIMPLE) spec_mode = 1u;
+    else if (which == SCENE_PIPE_OPAQUE_UNLIT || which == SCENE_PIPE_ALPHA_UNLIT) spec_mode = 2u;
+    else if (which == SCENE_PIPE_OPAQUE_PBR) spec_mode = 3u;
+    else if (which == SCENE_PIPE_OPAQUE_PBR_SCANNED) spec_mode = 4u;
+    const VkSpecializationMapEntry spec_entry = { .constantID = 0u, .offset = 0u, .size = sizeof(uint32_t) };
+    const VkSpecializationInfo spec_info = {
+        .mapEntryCount = 1u, .pMapEntries = &spec_entry,
+        .dataSize = sizeof(spec_mode), .pData = &spec_mode,
+    };
     const VkPipelineShaderStageCreateInfo stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main" },
-        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main",
+          .pSpecializationInfo = (spec_mode != 0u) ? &spec_info : NULL },
     };
     const VkVertexInputBindingDescription bindings[2] = {
         { 0u, sizeof(Scene3DVertex), VK_VERTEX_INPUT_RATE_VERTEX },
@@ -1353,9 +1469,12 @@ static bool s3d_create_scene_pipeline(
         .layout = s->pipeline_layout, .renderPass = rp,
     };
     bool ok = false;
-    if (which == SCENE_PIPE_OPAQUE || which == SCENE_PIPE_ALPHA) {
-        ok = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u,
-            which == SCENE_PIPE_ALPHA ? &pci_alpha : &pci, NULL, out) == VK_SUCCESS;
+    if (which == SCENE_PIPE_OPAQUE || which == SCENE_PIPE_OPAQUE_SIMPLE ||
+        which == SCENE_PIPE_OPAQUE_UNLIT || which == SCENE_PIPE_OPAQUE_PBR ||
+        which == SCENE_PIPE_OPAQUE_PBR_SCANNED) {
+        ok = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u, &pci, NULL, out) == VK_SUCCESS;
+    } else if (which == SCENE_PIPE_ALPHA || which == SCENE_PIPE_ALPHA_UNLIT) {
+        ok = s->vk.CreateGraphicsPipelines(s->device, s->cache, 1u, &pci_alpha, NULL, out) == VK_SUCCESS;
     }
     if (which == SCENE_PIPE_SHORE) {
         VkGraphicsPipelineCreateInfo shore = pci;
@@ -1730,9 +1849,18 @@ static bool s3d_create_pipe(Scene3DVk *s, uint32_t pipe) {
     const VkFrontFace ccw = VK_FRONT_FACE_COUNTER_CLOCKWISE, cw = VK_FRONT_FACE_CLOCKWISE;
     switch (pipe) {
     case PIPE_OPAQUE: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE, &s->pipeline);
+    case PIPE_OPAQUE_SIMPLE: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE_SIMPLE, &s->pipeline_simple);
+    case PIPE_OPAQUE_UNLIT: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE_UNLIT, &s->pipeline_unlit);
+    case PIPE_OPAQUE_PBR: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE_PBR, &s->pipeline_pbr);
+    case PIPE_OPAQUE_PBR_SCANNED: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_OPAQUE_PBR_SCANNED, &s->pipeline_pbr_scanned);
     case PIPE_ALPHA: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_ALPHA, &s->pipeline_alpha);
+    case PIPE_ALPHA_UNLIT: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_ALPHA_UNLIT, &s->pipeline_alpha_unlit);
     case PIPE_CUBE_OPAQUE:
         return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_OPAQUE, &s->cube_pipeline);
+    case PIPE_CUBE_SIMPLE:
+        return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_OPAQUE_SIMPLE, &s->cube_pipeline_simple);
+    case PIPE_CUBE_PBR:
+        return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_OPAQUE_PBR, &s->cube_pipeline_pbr);
     case PIPE_CUBE_ALPHA:
         return s3d_create_scene_pipeline(s, s->cube_capture_pass, cw, SCENE_PIPE_ALPHA, &s->cube_pipeline_alpha);
     case PIPE_SHORE: return s3d_create_scene_pipeline(s, s->hdr_pass, ccw, SCENE_PIPE_SHORE, &s->shore_pipeline);
@@ -1749,6 +1877,9 @@ static bool s3d_create_pipe(Scene3DVk *s, uint32_t pipe) {
     case PIPE_GTAO_BLUR:
         return s3d_create_post_pipeline(s, s->post_write_pass, s->post_single_layout,
             k_scene3d_gtao_blur_frag_spv, sizeof(k_scene3d_gtao_blur_frag_spv), false, &s->gtao_blur_pipeline);
+    case PIPE_HALF_HZ:
+        return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
+            k_scene3d_half_hz_frag_spv, sizeof(k_scene3d_half_hz_frag_spv), false, &s->half_hz_pipeline);
     case PIPE_SSR:
         return s3d_create_post_pipeline(s, s->post_write_pass, s->post3_layout,
             k_scene3d_ssr_frag_spv, sizeof(k_scene3d_ssr_frag_spv), false, &s->ssr_pipeline);
@@ -1782,6 +1913,17 @@ static uint64_t s3d_now_ms(void) {
 
 static void *s3d_compile_worker(void *arg) {
     Scene3DVk *s = arg;
+    if (!atomic_exchange_explicit(&s->sky_noise_started, true, memory_order_acq_rel)) {
+        const size_t n3_bytes = (size_t)SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * 4u;
+        const size_t n2_bytes = (size_t)SKY_NOISE_2D_DIM * SKY_NOISE_2D_DIM * 4u;
+        uint8_t *n3 = sky_build_noise_3d();
+        uint8_t *n2 = sky_build_noise_2d();
+        if (n3 && s->sky_noise_stage_mapped) memcpy(s->sky_noise_stage_mapped, n3, n3_bytes);
+        if (n2 && s->sky_noise_stage_mapped) memcpy((uint8_t *)s->sky_noise_stage_mapped + n3_bytes, n2, n2_bytes);
+        free(n3);
+        free(n2);
+        atomic_store_explicit(&s->sky_noise_ready, true, memory_order_release);
+    }
     for (;;) {
         const uint32_t pipe = atomic_fetch_add_explicit(&s->next_pipe, 1u, memory_order_relaxed);
         if (pipe >= PIPE_COUNT || atomic_load_explicit(&s->stop_compiling, memory_order_relaxed)) break;
@@ -1833,6 +1975,7 @@ static void s3d_stop_compiling(Scene3DVk *s) {
 
 static bool s3d_ready(const Scene3DVk *s) {
     if (atomic_load_explicit(&s->pipes_failed, memory_order_acquire)) return false;
+    if (!atomic_load_explicit(&s->sky_noise_ready, memory_order_acquire)) return false;
     // The first scene needs all its materials. A later upload shows once it is done.
     for (uint32_t t = PBR_SLOT_BASE; t < PBR_SLOT_END && !s->pbr_arrays_inited; t++) {
         if (s3d_chain_pending(&g_cpu_tex[t])) return false;
@@ -1889,15 +2032,15 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
         !s3d_create_view(s, s->dummy_cube_image, VK_IMAGE_VIEW_TYPE_CUBE, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 6u, &s->dummy_cube_view)) return false;
 
-    // 128x128 dummy MRT #1 NR attachment for Pass 3 capture (lets Pass 3 and Pass 4 share identical SPIR-V)
+    // 128x128 dummy MRT #1 NR attachment for Pass 3 capture (transient/tile-only on TBDR GPUs)
     if (!s3d_create_image_2d(s, ENV_CUBE_DIM, ENV_CUBE_DIM, 1u, 1u, 0u, HDR_COLOR_FORMAT,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
             &s->cube_nr_dummy_image, &s->cube_nr_dummy_mem) ||
         !s3d_create_view(s, s->cube_nr_dummy_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->cube_nr_dummy_view)) return false;
 
     if (!s3d_create_image_2d(s, ENV_CUBE_DIM, ENV_CUBE_DIM, 1u, 1u, 0u, s->depth_format,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
             &s->cube_depth_image, &s->cube_depth_mem) ||
         !s3d_create_view(s, s->cube_depth_image, VK_IMAGE_VIEW_TYPE_2D, s->depth_format,
             VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u, &s->cube_depth_view)) return false;
@@ -1927,6 +2070,24 @@ static bool s3d_init_fixed_targets(Scene3DVk *s) {
                 if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, &s->cube_prefilter_fb[m - 1u][f]) != VK_SUCCESS) return false;
             }
         }
+    }
+
+    // Precomputed seamless 3D cloud + 2D weather/ocean noise images & staging buffer
+    const size_t n3_bytes = (size_t)SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * 4u;
+    const size_t n2_bytes = (size_t)SKY_NOISE_2D_DIM * SKY_NOISE_2D_DIM * 4u;
+    if (!s3d_create_image_3d(s, SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->sky_noise_3d_image, &s->sky_noise_3d_mem) ||
+        !s3d_create_view(s, s->sky_noise_3d_image, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->sky_noise_3d_view) ||
+        !s3d_create_image_2d(s, SKY_NOISE_2D_DIM, SKY_NOISE_2D_DIM, 1u, 1u, 0u,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->sky_noise_2d_image, &s->sky_noise_2d_mem) ||
+        !s3d_create_view(s, s->sky_noise_2d_image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->sky_noise_2d_view) ||
+        !s3d_create_buffer(s, (VkDeviceSize)(n3_bytes + n2_bytes), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            &s->sky_noise_stage_buf, &s->sky_noise_stage_mem, &s->sky_noise_stage_mapped)) {
+        return false;
     }
 
     // Persistent 512x512x8 Mipmapped 2D PBR Texture Arrays (10 mips, CPU box-filtered)
@@ -1961,7 +2122,7 @@ static bool s3d_ensure_swapchain_pipeline(Scene3DVk *s, VkFormat color_fmt) {
 
     const VkAttachmentDescription att = {
         .format = color_fmt, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2207,7 +2368,7 @@ static void s3d_sync_pbr_arrays(Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi) 
                 op[i * 4u + 0u] = 128u;
                 op[i * 4u + 1u] = 178u;
                 op[i * 4u + 2u] = 255u;
-                op[i * 4u + 3u] = 255u;
+                op[i * 4u + 3u] = 128u;
             }
             s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][16u]);
             s->vk.UnmapMemory(s->device, s->pbr_stage_mem[fi][17u]);
@@ -2472,7 +2633,13 @@ static void s3d_write_frame_set(
     const VkDescriptorImageInfo pbr_ormh_info = {
         s->pbr_sampler, s->pbr_ormh_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    const VkWriteDescriptorSet wrs[6] = {
+    const VkDescriptorImageInfo sky3d_info = {
+        s->linear_sampler, s->sky_noise_3d_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo sky2d_info = {
+        s->linear_sampler, s->sky_noise_2d_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkWriteDescriptorSet wrs[8] = {
         {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set, .dstBinding = 0u, .descriptorCount = 1u,
@@ -2503,8 +2670,18 @@ static void s3d_write_frame_set(
             .dstSet = set, .dstBinding = 5u, .descriptorCount = 1u,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &pbr_ormh_info,
         },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = 6u, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sky3d_info,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = 7u, .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sky2d_info,
+        },
     };
-    s->vk.UpdateDescriptorSets(s->device, 6u, wrs, 0u, NULL);
+    s->vk.UpdateDescriptorSets(s->device, 8u, wrs, 0u, NULL);
 }
 
 // --- Lifecycle: Create / Swapchain / Destroy ---
@@ -2573,17 +2750,19 @@ Scene3DVk *scene3d_vk_create(
 
     // Descriptor Set Layouts
     {
-        const VkDescriptorSetLayoutBinding fbinds[6] = {
+        const VkDescriptorSetLayoutBinding fbinds[8] = {
             { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         const VkDescriptorSetLayoutCreateInfo flci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 6u, .pBindings = fbinds,
+            .bindingCount = 8u, .pBindings = fbinds,
         };
         const VkDescriptorSetLayoutBinding tbind = {
             0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
@@ -2682,6 +2861,7 @@ Scene3DVk *scene3d_vk_create(
         const VkPipelineLayoutCreateInfo post3_lci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 1u, .pSetLayouts = &s->post3_set_layout,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &frag16_pcr,
         };
         const VkPipelineLayoutCreateInfo tm_lci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -2700,15 +2880,15 @@ Scene3DVk *scene3d_vk_create(
         }
     }
 
-    // Descriptor Pool (71 sets allocated once: 28 UBO + 173 combined image samplers)
+    // Descriptor Pool (allocated once)
     {
         const VkDescriptorPoolSize psizes[2] = {
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 192u },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48u },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 320u },
         };
         const VkDescriptorPoolCreateInfo dpci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 96u,
+            .maxSets = 128u,
             .poolSizeCount = 2u, .pPoolSizes = psizes,
         };
         if (s->vk.CreateDescriptorPool(device, &dpci, NULL, &s->desc_pool) != VK_SUCCESS) {
@@ -2756,8 +2936,10 @@ Scene3DVk *scene3d_vk_create(
         if (s->vk.AllocateDescriptorSets(device, &fai, &s->frame_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &gai, &s->gtao_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssr_ssgi_sets[i]) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssgi_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssr_blur_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssgi_blur_sets[i]) != VK_SUCCESS ||
+            s->vk.AllocateDescriptorSets(device, &p3ai, &s->ssgi_blur_h_sets[i]) != VK_SUCCESS ||
             s->vk.AllocateDescriptorSets(device, &tmai, &s->tonemap_sets[i]) != VK_SUCCESS) {
             scene3d_vk_destroy(s); return NULL;
         }
@@ -2765,7 +2947,7 @@ Scene3DVk *scene3d_vk_create(
 
         // Bind UBO on gtao_sets[i], Pass 5B sets, and tonemap_sets[i] (image bindings updated on swapchain)
         const VkDescriptorBufferInfo dbi = { s->ubo_buf[i], 0u, sizeof(FrameUbo) };
-        const VkWriteDescriptorSet ubo_wrs[5] = {
+        const VkWriteDescriptorSet ubo_wrs[7] = {
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->gtao_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
@@ -2774,6 +2956,11 @@ Scene3DVk *scene3d_vk_create(
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
             },
             {
@@ -2788,11 +2975,16 @@ Scene3DVk *scene3d_vk_create(
             },
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_h_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->tonemap_sets[i], .dstBinding = 0u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi,
             },
         };
-        s->vk.UpdateDescriptorSets(device, 5u, ubo_wrs, 0u, NULL);
+        s->vk.UpdateDescriptorSets(device, 7u, ubo_wrs, 0u, NULL);
 
         void *wum = NULL;
         const VkDescriptorSetAllocateInfo wai = {
@@ -2939,9 +3131,10 @@ static bool s3d_ensure_water_targets(Scene3DVk *s, VkCommandBuffer cmd) {
             VK_IMAGE_ASPECT_COLOR_BIT, &s->scene_copy_image, &s->scene_copy_mem, &s->scene_copy_view) ||
         !s3d_create_target(s, s->mirror_extent, HDR_COLOR_FORMAT, color | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, &s->mirror_image, &s->mirror_mem, &s->mirror_view) ||
-        !s3d_create_target(s, s->mirror_extent, HDR_COLOR_FORMAT, color,
+        !s3d_create_target(s, s->mirror_extent, HDR_COLOR_FORMAT, color | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, &s->mirror_nr_image, &s->mirror_nr_mem, &s->mirror_nr_view) ||
-        !s3d_create_target(s, s->mirror_extent, s->depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        !s3d_create_target(s, s->mirror_extent, s->depth_format,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
             VK_IMAGE_ASPECT_DEPTH_BIT, &s->mirror_depth_image, &s->mirror_depth_mem, &s->mirror_depth_view)) {
         s3d_free_water_targets(s); return false;
     }
@@ -3010,6 +3203,12 @@ void scene3d_vk_destroy_swapchain(Scene3DVk *s) {
     if (s->ssr_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->ssr_view, NULL); s->ssr_view = VK_NULL_HANDLE; }
     if (s->ssr_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->ssr_image, NULL); s->ssr_image = VK_NULL_HANDLE; }
     if (s->ssr_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->ssr_mem, NULL); s->ssr_mem = VK_NULL_HANDLE; }
+
+    if (s->half_hz_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->half_hz_fb, NULL); s->half_hz_fb = VK_NULL_HANDLE; }
+    if (s->half_hz_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->half_hz_view, NULL); s->half_hz_view = VK_NULL_HANDLE; }
+    if (s->half_hz_image != VK_NULL_HANDLE) { s->vk.DestroyImage(s->device, s->half_hz_image, NULL); s->half_hz_image = VK_NULL_HANDLE; }
+    if (s->half_hz_mem != VK_NULL_HANDLE) { s->vk.FreeMemory(s->device, s->half_hz_mem, NULL); s->half_hz_mem = VK_NULL_HANDLE; }
+    s->post_layouts_init = false;
 
     if (s->gtao_blur_fb != VK_NULL_HANDLE) { s->vk.DestroyFramebuffer(s->device, s->gtao_blur_fb, NULL); s->gtao_blur_fb = VK_NULL_HANDLE; }
     if (s->gtao_blur_view != VK_NULL_HANDLE) { s->vk.DestroyImageView(s->device, s->gtao_blur_view, NULL); s->gtao_blur_view = VK_NULL_HANDLE; }
@@ -3093,10 +3292,13 @@ bool scene3d_vk_on_swapchain(
         }
     }
 
-    // Pass 5 & 5B: Half-res GTAO + SSR + SSGI + Bilateral Denoise
+    // Pass 5 & 5B: Half-res GTAO/SSR + Quarter-res SSGI + Bilateral Denoise
     uint32_t ao_w = extent.width > 1u ? extent.width / 2u : 1u;
     uint32_t ao_h = extent.height > 1u ? extent.height / 2u : 1u;
+    uint32_t gi_w = ao_w > 1u ? ao_w / 2u : 1u;
+    uint32_t gi_h = ao_h > 1u ? ao_h / 2u : 1u;
     s->ao_extent = (VkExtent2D){ ao_w, ao_h };
+    s->ssgi_extent = (VkExtent2D){ gi_w, gi_h };
     if (!s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->gtao_raw_image, &s->gtao_raw_mem) ||
@@ -3109,6 +3311,11 @@ bool scene3d_vk_on_swapchain(
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->gtao_blur_view) ||
         !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &s->half_hz_image, &s->half_hz_mem) ||
+        !s3d_create_view(s, s->half_hz_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->half_hz_view) ||
+        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->ssr_image, &s->ssr_mem) ||
         !s3d_create_view(s, s->ssr_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssr_view) ||
@@ -3117,34 +3324,37 @@ bool scene3d_vk_on_swapchain(
             &s->ssr_blur_image, &s->ssr_blur_mem) ||
         !s3d_create_view(s, s->ssr_blur_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssr_blur_view) ||
-        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+        !s3d_create_image_2d(s, gi_w, gi_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->ssgi_image, &s->ssgi_mem) ||
         !s3d_create_view(s, s->ssgi_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssgi_view) ||
-        !s3d_create_image_2d(s, ao_w, ao_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
+        !s3d_create_image_2d(s, gi_w, gi_h, 1u, 1u, 0u, HDR_COLOR_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &s->ssgi_blur_image, &s->ssgi_blur_mem) ||
         !s3d_create_view(s, s->ssgi_blur_image, VK_IMAGE_VIEW_TYPE_2D, HDR_COLOR_FORMAT,
             VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u, &s->ssgi_blur_view)) {
         scene3d_vk_destroy_swapchain(s); return false;
     }
+    s->post_layouts_init = false;
     {
-        const VkImageView views[6] = {
-            s->gtao_raw_view, s->gtao_blur_view,
+        const VkImageView views[7] = {
+            s->gtao_raw_view, s->gtao_blur_view, s->half_hz_view,
             s->ssr_view, s->ssr_blur_view,
             s->ssgi_view, s->ssgi_blur_view,
         };
-        VkFramebuffer *fbs[6] = {
-            &s->gtao_raw_fb, &s->gtao_blur_fb,
+        VkFramebuffer *fbs[7] = {
+            &s->gtao_raw_fb, &s->gtao_blur_fb, &s->half_hz_fb,
             &s->ssr_fb, &s->ssr_blur_fb,
             &s->ssgi_fb, &s->ssgi_blur_fb,
         };
-        for (uint32_t k = 0u; k < 6u; k++) {
+        for (uint32_t k = 0u; k < 7u; k++) {
+            uint32_t fw = (k >= 5u) ? gi_w : ao_w;
+            uint32_t fh = (k >= 5u) ? gi_h : ao_h;
             const VkFramebufferCreateInfo fbci = {
                 .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                 .renderPass = s->post_write_pass, .attachmentCount = 1u, .pAttachments = &views[k],
-                .width = ao_w, .height = ao_h, .layers = 1u,
+                .width = fw, .height = fh, .layers = 1u,
             };
             if (s->vk.CreateFramebuffer(s->device, &fbci, NULL, fbs[k]) != VK_SUCCESS) {
                 scene3d_vk_destroy_swapchain(s); return false;
@@ -3206,6 +3416,12 @@ bool scene3d_vk_on_swapchain(
     const VkDescriptorImageInfo ssgi_raw_info = {
         s->shadow_sampler, s->ssgi_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
+    const VkDescriptorImageInfo half_hz_info = {
+        s->shadow_sampler, s->half_hz_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkDescriptorImageInfo ssgi_blur_pt_info = {
+        s->shadow_sampler, s->ssgi_blur_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
     const VkDescriptorImageInfo hdr_info = {
         s->linear_clamp_sampler, s->hdr_color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
@@ -3226,7 +3442,7 @@ bool scene3d_vk_on_swapchain(
     }
 
     for (uint32_t i = 0u; i < SCENE3D_FRAMES; i++) {
-        const VkWriteDescriptorSet wrs[18] = {
+        const VkWriteDescriptorSet wrs[24] = {
             // Pass 5: gtao_sets[i]
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -3238,7 +3454,7 @@ bool scene3d_vk_on_swapchain(
                 .dstSet = s->gtao_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
             },
-            // Pass 5B: ssr_ssgi_sets[i] (depth, gbuf_nr, hdr)
+            // Pass 5B: ssr_ssgi_sets[i] (depth, gbuf_nr, hdr) — used by half_hz, scene_copy, ssr
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
@@ -3254,7 +3470,23 @@ bool scene3d_vk_on_swapchain(
                 .dstSet = s->ssr_ssgi_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &hdr_info,
             },
-            // Pass 5B: ssr_blur_sets[i] (ssr_raw, depth, gbuf_nr)
+            // Pass 5B: ssgi_sets[i] (depth, gbuf_nr, half_hz)
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &half_hz_info,
+            },
+            // Pass 5B: ssr_blur_sets[i] (ssr_raw, half_hz, gbuf_nr)
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssr_blur_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
@@ -3263,14 +3495,14 @@ bool scene3d_vk_on_swapchain(
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssr_blur_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &half_hz_info,
             },
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssr_blur_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
             },
-            // Pass 5B: ssgi_blur_sets[i] (ssgi_raw, depth, gbuf_nr)
+            // Pass 5B: ssgi_blur_sets[i] (ssgi_view -> ssgi_blur_fb, V-pass)
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssgi_blur_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
@@ -3279,11 +3511,27 @@ bool scene3d_vk_on_swapchain(
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssgi_blur_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &half_hz_info,
             },
             {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = s->ssgi_blur_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
+            },
+            // Pass 5B: ssgi_blur_h_sets[i] (ssgi_blur_view -> ssgi_fb, H-pass)
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_h_sets[i], .dstBinding = 1u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssgi_blur_pt_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_h_sets[i], .dstBinding = 2u, .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &half_hz_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = s->ssgi_blur_h_sets[i], .dstBinding = 3u, .descriptorCount = 1u,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gbuf_nr_info,
             },
             // Pass 7: tonemap_sets[i] (hdr, gtao, bloom, depth, gbuf_nr, ssr_blur, ssgi_blur)
@@ -3323,7 +3571,7 @@ bool scene3d_vk_on_swapchain(
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ssgi_blur_info,
             },
         };
-        s->vk.UpdateDescriptorSets(s->device, 18u, wrs, 0u, NULL);
+        s->vk.UpdateDescriptorSets(s->device, 24u, wrs, 0u, NULL);
     }
 
     {
@@ -3418,6 +3666,15 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->pbr_ormh_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->pbr_ormh_view, NULL);
     if (s->pbr_ormh_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->pbr_ormh_image, NULL);
     if (s->pbr_ormh_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->pbr_ormh_mem, NULL);
+    if (s->sky_noise_stage_buf != VK_NULL_HANDLE) s->vk.DestroyBuffer(s->device, s->sky_noise_stage_buf, NULL);
+    if (s->sky_noise_stage_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->sky_noise_stage_mem, NULL);
+    if (s->sky_noise_2d_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->sky_noise_2d_view, NULL);
+    if (s->sky_noise_2d_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->sky_noise_2d_image, NULL);
+    if (s->sky_noise_2d_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->sky_noise_2d_mem, NULL);
+    if (s->sky_noise_3d_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->sky_noise_3d_view, NULL);
+    if (s->sky_noise_3d_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->sky_noise_3d_image, NULL);
+    if (s->sky_noise_3d_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->sky_noise_3d_mem, NULL);
+
     if (s->pbr_albedo_view != VK_NULL_HANDLE) s->vk.DestroyImageView(s->device, s->pbr_albedo_view, NULL);
     if (s->pbr_albedo_image != VK_NULL_HANDLE) s->vk.DestroyImage(s->device, s->pbr_albedo_image, NULL);
     if (s->pbr_albedo_mem != VK_NULL_HANDLE) s->vk.FreeMemory(s->device, s->pbr_albedo_mem, NULL);
@@ -3467,16 +3724,24 @@ void scene3d_vk_destroy(Scene3DVk *s) {
     if (s->ssr_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_blur_pipeline, NULL);
     if (s->scene_copy_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->scene_copy_pipeline, NULL);
     if (s->ssr_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->ssr_pipeline, NULL);
+    if (s->half_hz_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->half_hz_pipeline, NULL);
     if (s->gtao_blur_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_blur_pipeline, NULL);
     if (s->gtao_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->gtao_pipeline, NULL);
     if (s->prefilter_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->prefilter_pipeline, NULL);
     if (s->cube_sky_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_sky_pipeline, NULL);
     if (s->cube_pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline_alpha, NULL);
+    if (s->cube_pipeline_pbr != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline_pbr, NULL);
+    if (s->cube_pipeline_simple != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline_simple, NULL);
     if (s->cube_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->cube_pipeline, NULL);
     if (s->sky_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->sky_pipeline, NULL);
     if (s->water_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->water_pipeline, NULL);
     if (s->shore_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->shore_pipeline, NULL);
+    if (s->pipeline_alpha_unlit != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_alpha_unlit, NULL);
     if (s->pipeline_alpha != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_alpha, NULL);
+    if (s->pipeline_pbr_scanned != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_pbr_scanned, NULL);
+    if (s->pipeline_pbr != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_pbr, NULL);
+    if (s->pipeline_unlit != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_unlit, NULL);
+    if (s->pipeline_simple != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline_simple, NULL);
     if (s->pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->pipeline, NULL);
     if (s->shadow_pipeline != VK_NULL_HANDLE) s->vk.DestroyPipeline(s->device, s->shadow_pipeline, NULL);
 
@@ -3557,14 +3822,8 @@ static uint64_t s3d_fnv_bytes(uint64_t h, const void *ptr, size_t n) {
     return h;
 }
 
-static uint64_t s3d_shadow_scene_hash(
-    bool want_shadows, bool outdoor, const float light_dir[4],
-    const Scene3DInstance *insts, uint32_t count, const Scene3DVk *s) {
+static uint64_t s3d_caster_geom_hash(const Scene3DInstance *insts, uint32_t count, const Scene3DVk *s) {
     uint64_t h = 14695981039346656037uLL;
-    uint32_t flag = (want_shadows ? 1u : 0u) | (outdoor ? 2u : 0u);
-    h = s3d_fnv_bytes(h, &flag, sizeof(flag));
-    if (!want_shadows) return h;
-    h = s3d_fnv_bytes(h, light_dir, sizeof(float) * 3u);
     for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
         if (s->custom_meshes[m].generation != 0u) {
             h = s3d_fnv_bytes(h, &m, sizeof(m));
@@ -3583,13 +3842,24 @@ static uint64_t s3d_shadow_scene_hash(
     return h;
 }
 
+static uint64_t s3d_shadow_scene_hash(
+    bool want_shadows, bool outdoor, const float light_dir[4], uint64_t caster_hash) {
+    uint64_t h = 14695981039346656037uLL;
+    uint32_t flag = (want_shadows ? 1u : 0u) | (outdoor ? 2u : 0u);
+    h = s3d_fnv_bytes(h, &flag, sizeof(flag));
+    if (!want_shadows) return h;
+    h = s3d_fnv_bytes(h, light_dir, sizeof(float) * 3u);
+    h = s3d_fnv_bytes(h, &caster_hash, sizeof(caster_hash));
+    return h;
+}
+
 static uint64_t s3d_point_shadow_hash(
     bool want_shadows, const Scene3DPointLight lights[SCENE3D_MAX_POINT_LIGHTS], uint32_t light_count,
-    uint64_t dir_shadow_hash) {
+    uint64_t caster_hash) {
     uint64_t h = 14695981039346656037uLL;
     uint32_t flag = want_shadows ? 1u : 0u;
     h = s3d_fnv_bytes(h, &flag, sizeof(flag));
-    h = s3d_fnv_bytes(h, &dir_shadow_hash, sizeof(dir_shadow_hash));
+    h = s3d_fnv_bytes(h, &caster_hash, sizeof(caster_hash));
     h = s3d_fnv_bytes(h, &light_count, sizeof(light_count));
     for (uint32_t i = 0u; i < light_count && i < SCENE3D_MAX_POINT_LIGHTS; i++) {
         uint32_t active = (lights[i].pos_radius[3] > 0.05f && lights[i].color_intensity[3] > 0.05f) ? 1u : 0u;
@@ -3597,6 +3867,18 @@ static uint64_t s3d_point_shadow_hash(
         if (active) {
             h = s3d_fnv_bytes(h, lights[i].pos_radius, sizeof(float) * 4u);
         }
+    }
+    return h;
+}
+
+static uint64_t s3d_env_static_hash(const Scene3DAtmosphere *atmo, uint32_t light_count, const Scene3DVk *s) {
+    uint64_t h = 14695981039346656037uLL;
+    Scene3DAtmosphere q = *atmo;
+    q.sky_params[2] = 0.0f;
+    h = s3d_fnv_bytes(h, &q, sizeof(q));
+    h = s3d_fnv_bytes(h, &light_count, sizeof(light_count));
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        h = s3d_fnv_bytes(h, &s->custom_meshes[m].generation, sizeof(uint64_t));
     }
     return h;
 }
@@ -3799,13 +4081,39 @@ static uint32_t s3d_inst_tex(const Scene3DVk *s, const Scene3DInstance *inst) {
     return (tex >= PBR_SLOT_BASE || s->textures[tex].image == VK_NULL_HANDLE) ? 0u : tex;
 }
 
-// `pipe_shore` may be null; then the ground at the waterline draws like everything else.
+typedef struct S3DOpaquePipes {
+    VkPipeline full;
+    VkPipeline simple;
+    VkPipeline unlit;
+    VkPipeline pbr;
+    VkPipeline shore;
+} S3DOpaquePipes;
+
+static uint32_t s3d_pick_opaque_kind(const Scene3DInstance *inst, bool shore_on) {
+    uint32_t mat = s3d_inst_material(inst);
+    if (shore_on && mat == SCENE3D_MAT_SHORE) return 4u;
+    if ((inst->shape & SCENE3D_FLAG_UNLIT) != 0u) return 2u;
+    if (mat == 0u) return 1u;
+    if (mat == 3u) return 0u; // MAT_WATER (fountain)
+    return 3u;
+}
+
+static VkPipeline s3d_opaque_pipe_for(const S3DOpaquePipes *p, uint32_t kind) {
+    if (kind == 4u && p->shore != VK_NULL_HANDLE) return p->shore;
+    if (kind == 2u && p->unlit != VK_NULL_HANDLE) return p->unlit;
+    if (kind == 1u && p->simple != VK_NULL_HANDLE) return p->simple;
+    if (kind == 3u && p->pbr != VK_NULL_HANDLE) return p->pbr;
+    return p->full;
+}
+
+// `p->shore` may be null; then the ground at the waterline draws like everything else.
 static void s3d_draw_opaque(
     const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer inst_buf,
     const Scene3DInstance *dst,
     const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
     const uint32_t opaque_counts[SCENE3D_MAX_MESHES],
-    VkPipelineLayout layout, VkPipeline pipe_opaque, VkPipeline pipe_shore) {
+    VkPipelineLayout layout, const S3DOpaquePipes *p) {
+    const bool shore_on = p->shore != VK_NULL_HANDLE;
     uint32_t bound_tex = UINT32_MAX;
     VkPipeline bound_pipe = VK_NULL_HANDLE;
     for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
@@ -3813,13 +4121,12 @@ static void s3d_draw_opaque(
         uint32_t k = 0u;
         while (k < opaque_counts[m]) {
             uint32_t tex = s3d_inst_tex(s, &insts[k]);
-            bool shore = pipe_shore != VK_NULL_HANDLE && s3d_inst_material(&insts[k]) == SCENE3D_MAT_SHORE;
+            VkPipeline pipe = s3d_opaque_pipe_for(p, s3d_pick_opaque_kind(&insts[k], shore_on));
             uint32_t run = 1u;
             while (k + run < opaque_counts[m] && s3d_inst_tex(s, &insts[k + run]) == tex &&
-                   (pipe_shore != VK_NULL_HANDLE && s3d_inst_material(&insts[k + run]) == SCENE3D_MAT_SHORE) == shore) {
+                   s3d_opaque_pipe_for(p, s3d_pick_opaque_kind(&insts[k + run], shore_on)) == pipe) {
                 run++;
             }
-            VkPipeline pipe = shore ? pipe_shore : pipe_opaque;
             if (pipe != bound_pipe) {
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                 bound_pipe = pipe;
@@ -3838,17 +4145,27 @@ static void s3d_draw_opaque(
 static void s3d_draw_alpha(
     const Scene3DVk *s, VkCommandBuffer cmd, VkBuffer inst_buf,
     const Scene3DInstance *dst, uint32_t first, uint32_t alpha_count,
-    VkPipelineLayout layout, VkPipeline pipe_alpha) {
+    VkPipelineLayout layout, VkPipeline pipe_alpha, VkPipeline pipe_alpha_unlit) {
     if (alpha_count == 0u) return;
     uint32_t bound_tex = UINT32_MAX;
-    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_alpha);
+    VkPipeline bound_pipe = VK_NULL_HANDLE;
     uint32_t i = 0u;
     while (i < alpha_count) {
         const Scene3DInstance *insts = &dst[first];
         uint32_t m = insts[i].shape & 0xFFu;
         uint32_t tex = s3d_inst_tex(s, &insts[i]);
+        VkPipeline pipe = (pipe_alpha_unlit != VK_NULL_HANDLE && (insts[i].shape & SCENE3D_FLAG_UNLIT) != 0u)
+            ? pipe_alpha_unlit : pipe_alpha;
         uint32_t run = 1u;
-        while (i + run < alpha_count && (insts[i + run].shape & 0xFFu) == m && s3d_inst_tex(s, &insts[i + run]) == tex) run++;
+        while (i + run < alpha_count && (insts[i + run].shape & 0xFFu) == m && s3d_inst_tex(s, &insts[i + run]) == tex &&
+               ((pipe_alpha_unlit != VK_NULL_HANDLE && (insts[i + run].shape & SCENE3D_FLAG_UNLIT) != 0u)
+                   ? pipe_alpha_unlit : pipe_alpha) == pipe) {
+            run++;
+        }
+        if (pipe != bound_pipe) {
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            bound_pipe = pipe;
+        }
         if (bound_tex != tex) {
             s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                 1u, 1u, &s->textures[tex].set, 0u, NULL);
@@ -3906,6 +4223,58 @@ static void s3d_init_fixed_layouts_once(Scene3DVk *s, VkCommandBuffer cmd) {
     s->vk.CmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         0u, 0u, NULL, 0u, NULL, 4u, bars);
+
+    // Upload precomputed 3D cloud + 2D weather/ocean noise textures once from worker-filled staging buffer.
+    const VkImageMemoryBarrier to_dst[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->sky_noise_3d_image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0u, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->sky_noise_2d_image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        },
+    };
+    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, NULL, 0u, NULL, 2u, to_dst);
+    const VkBufferImageCopy reg3d = {
+        .bufferOffset = 0u,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM },
+    };
+    const VkBufferImageCopy reg2d = {
+        .bufferOffset = (VkDeviceSize)SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * 4u,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { SKY_NOISE_2D_DIM, SKY_NOISE_2D_DIM, 1u },
+    };
+    s->vk.CmdCopyBufferToImage(cmd, s->sky_noise_stage_buf, s->sky_noise_3d_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg3d);
+    s->vk.CmdCopyBufferToImage(cmd, s->sky_noise_stage_buf, s->sky_noise_2d_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg2d);
+    const VkImageMemoryBarrier to_read[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->sky_noise_3d_image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->sky_noise_2d_image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        },
+    };
+    s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u, 0u, NULL, 0u, NULL, 2u, to_read);
     s->fixed_layouts_init = true;
 }
 
@@ -3933,10 +4302,105 @@ static void s3d_mirror_matrices(const float vp[16], float level, float flat_vp[1
     for (int k = 0; k < 4; k++) clip_vp[k * 4 + 2] = plane[k] / reach;
 }
 
+static void s3d_quat_rotate(const float q[4], const float v[3], float out[3]) {
+    float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+static bool s3d_water_uv_bounds(
+    const float vp[16], const Scene3DInstance *water_insts, uint32_t water_count,
+    uint32_t rot_bits, bool mirror_only, float water_level, float pad, float out_uv[4]
+) {
+    float u0 = 1.0f, v0 = 1.0f, u1 = 0.0f, v1 = 0.0f;
+    bool any = false;
+    static const uint8_t k_edges[12][2] = {
+        {0,1},{2,3},{4,5},{6,7},
+        {0,2},{1,3},{4,6},{5,7},
+        {0,4},{1,5},{2,6},{3,7},
+    };
+    const float near_w = 0.05f;
+    const float pad_y = mirror_only ? 0.6f : 2.5f;
+    const uint32_t rot = rot_bits & 3u;
+    for (uint32_t i = 0u; i < water_count; i++) {
+        const Scene3DInstance *ins = &water_insts[i];
+        // Water shader only samples the mirror texture when |wp.y - w_level()| < 0.8.
+        if (mirror_only && fabsf(ins->pos[1] - water_level) >= 1.2f) continue;
+        uint32_t m = ins->shape & 0xFFu;
+        float bmin[3] = { -1.0f, -1.0f, -1.0f };
+        float bmax[3] = {  1.0f,  1.0f,  1.0f };
+        if (m >= SCENE3D_FIRST_CUSTOM && m < SCENE3D_MAX_MESHES && g_cpu_meshes[m].vcount > 0u) {
+            memcpy(bmin, g_cpu_meshes[m].min_xyz, sizeof(bmin));
+            memcpy(bmax, g_cpu_meshes[m].max_xyz, sizeof(bmax));
+        }
+        float c[8][4];
+        for (int k = 0; k < 8; k++) {
+            float lv[3] = {
+                ((k & 1) ? bmax[0] : bmin[0]) * ins->scale[0],
+                ((k & 2) ? bmax[1] : bmin[1]) * ins->scale[1] + ((k & 2) ? pad_y : -pad_y),
+                ((k & 4) ? bmax[2] : bmin[2]) * ins->scale[2],
+            };
+            float rv[3];
+            s3d_quat_rotate(ins->quat, lv, rv);
+            float wx = rv[0] + ins->pos[0], wy = rv[1] + ins->pos[1], wz = rv[2] + ins->pos[2];
+            c[k][0] = vp[0] * wx + vp[4] * wy + vp[8]  * wz + vp[12];
+            c[k][1] = vp[1] * wx + vp[5] * wy + vp[9]  * wz + vp[13];
+            c[k][2] = vp[2] * wx + vp[6] * wy + vp[10] * wz + vp[14];
+            c[k][3] = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15];
+        }
+        for (int e = 0; e < 12; e++) {
+            const float *a = c[k_edges[e][0]];
+            const float *b = c[k_edges[e][1]];
+            bool a_in = a[3] >= near_w, b_in = b[3] >= near_w;
+            if (!a_in && !b_in) continue;
+            float p0[4], p1[4];
+            memcpy(p0, a, sizeof(p0)); memcpy(p1, b, sizeof(p1));
+            if (!a_in) {
+                float t = (near_w - a[3]) / (b[3] - a[3]);
+                for (int j = 0; j < 4; j++) p0[j] = a[j] + t * (b[j] - a[j]);
+            } else if (!b_in) {
+                float t = (near_w - b[3]) / (a[3] - b[3]);
+                for (int j = 0; j < 4; j++) p1[j] = b[j] + t * (a[j] - b[j]);
+            }
+            float pts[2][4];
+            memcpy(pts[0], p0, sizeof(p0)); memcpy(pts[1], p1, sizeof(p1));
+            for (int q = 0; q < 2; q++) {
+                float nx = pts[q][0] / pts[q][3];
+                float ny = pts[q][1] / pts[q][3];
+                float rx = nx, ry = ny;
+                if (rot == 1u)      { rx = -ny; ry =  nx; }
+                else if (rot == 2u) { rx = -nx; ry = -ny; }
+                else if (rot == 3u) { rx =  ny; ry = -nx; }
+                float u = rx * 0.5f + 0.5f;
+                float v = ry * 0.5f + 0.5f;
+                if (u < u0) u0 = u;
+                if (u > u1) u1 = u;
+                if (v < v0) v0 = v;
+                if (v > v1) v1 = v;
+                any = true;
+            }
+        }
+    }
+    if (!any) { out_uv[0] = 0.0f; out_uv[1] = 0.0f; out_uv[2] = 1.0f; out_uv[3] = 1.0f; return false; }
+    out_uv[0] = fmaxf(0.0f, fminf(1.0f, u0 - pad));
+    out_uv[1] = fmaxf(0.0f, fminf(1.0f, v0 - pad));
+    out_uv[2] = fmaxf(0.0f, fminf(1.0f, u1 + pad));
+    out_uv[3] = fmaxf(0.0f, fminf(1.0f, v1 + pad));
+    if (out_uv[2] <= out_uv[0] || out_uv[3] <= out_uv[1]) {
+        out_uv[0] = 0.0f; out_uv[1] = 0.0f; out_uv[2] = 1.0f; out_uv[3] = 1.0f;
+        return false;
+    }
+    return true;
+}
+
 // Draws the scene as the still water mirrors it. The part of the target in use follows
 // the mirror quality, which the water shader reads from the same parameter.
 static void s3d_record_mirror(
-    Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, const float light_vp[16], uint32_t flags) {
+    Scene3DVk *s, VkCommandBuffer cmd, uint32_t fi, const float light_vp[16], uint32_t flags,
+    const float mirror_uv[4]) {
     float flat_vp[16], clip_vp[16];
     const float level = g_water_params[WATER_PARAM_LEVEL];
     s3d_mirror_matrices(g_cam.view_proj, level, flat_vp, clip_vp);
@@ -3953,6 +4417,12 @@ static void s3d_record_mirror(
         vis[i] = 0u;
         if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE ||
             !s3d_instance_visible(&frustum, &g_insts[i])) continue;
+        // Skip geometry completely submerged below the mirror plane.
+        if ((g_insts[i].shape & SCENE3D_FLAG_FLOOR_GRID) == 0u) {
+            const float max_sc = fmaxf(fabsf(g_insts[i].scale[0]), fmaxf(fabsf(g_insts[i].scale[1]), fabsf(g_insts[i].scale[2])));
+            const float r = max_sc * ((m >= SCENE3D_FIRST_CUSTOM && g_cpu_meshes[m].max_radius > 1.85f) ? g_cpu_meshes[m].max_radius : 1.85f);
+            if (g_insts[i].pos[1] + r < level - 0.15f) continue;
+        }
         if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
             const float dx = g_insts[i].pos[0] - eye[0], dy = g_insts[i].pos[1] - eye[1], dz = g_insts[i].pos[2] - eye[2];
             alpha[alpha_count++] = (S3DAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
@@ -3993,18 +4463,31 @@ static void s3d_record_mirror(
         .clearValueCount = 3u, .pClearValues = clears,
     };
     const VkViewport vp = { 0.0f, 0.0f, (float)s->mirror_extent.width * quality, (float)s->mirror_extent.height * quality, 0.0f, 1.0f };
-    const VkRect2D sc = { .extent = ext };
+    int32_t sx0 = (int32_t)floorf(mirror_uv[0] * vp.width);
+    int32_t sy0 = (int32_t)floorf(mirror_uv[1] * vp.height);
+    int32_t sx1 = (int32_t)ceilf(mirror_uv[2] * vp.width);
+    int32_t sy1 = (int32_t)ceilf(mirror_uv[3] * vp.height);
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 > (int32_t)ext.width) sx1 = (int32_t)ext.width;
+    if (sy1 > (int32_t)ext.height) sy1 = (int32_t)ext.height;
+    if (sx0 >= sx1) { sx0 = 0; sx1 = (int32_t)ext.width; }
+    if (sy0 >= sy1) { sy0 = 0; sy1 = (int32_t)ext.height; }
+    const VkRect2D sc = { .offset = { sx0, sy0 }, .extent = { (uint32_t)(sx1 - sx0), (uint32_t)(sy1 - sy0) } };
     s->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
     s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
     s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
     s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
         0u, 1u, &s->mirror_frame_sets[fi], 0u, NULL);
+    const S3DOpaquePipes mirror_pipes = {
+        .full = s->cube_pipeline, .simple = s->cube_pipeline_simple, .pbr = s->cube_pipeline_pbr,
+    };
     s3d_draw_opaque(s, cmd, s->mirror_inst_vb[fi], dst, offsets, counts,
-        s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
+        s->pipeline_layout, &mirror_pipes);
     s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
     s3d_draw_fullscreen_tri(s, cmd);
     s3d_draw_alpha(s, cmd, s->mirror_inst_vb[fi], dst, total, alpha_count,
-        s->pipeline_layout, s->cube_pipeline_alpha);
+        s->pipeline_layout, s->cube_pipeline_alpha, VK_NULL_HANDLE);
     s->vk.CmdEndRenderPass(cmd);
 }
 
@@ -4027,14 +4510,19 @@ void scene3d_vk_record(
     g_status = s->scene_shown ? SCENE3D_READY
         : atomic_load_explicit(&s->pipes_failed, memory_order_acquire) ? SCENE3D_FAILED : SCENE3D_LOADING;
     if (!s->scene_shown) {
-        const VkClearValue clear = { .color = { .float32 = {
-            g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f } } };
         const VkRenderPassBeginInfo rp = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = s->swapchain_pass, .framebuffer = s->framebuffers[img_idx],
-            .renderArea = { .extent = s->out_extent }, .clearValueCount = 1u, .pClearValues = &clear,
+            .renderArea = { .extent = s->out_extent },
         };
+        const VkClearAttachment catt = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0u,
+            .clearValue = { .color = { .float32 = {
+                g_cam.backdrop[0], g_cam.backdrop[1], g_cam.backdrop[2], 1.0f } } },
+        };
+        const VkClearRect crect = { .rect = { .extent = s->out_extent }, .layerCount = 1u };
         s->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        s->vk.CmdClearAttachments(cmd, 1u, &catt, 1u, &crect);
         s->vk.CmdEndRenderPass(cmd);
         return;
     }
@@ -4133,7 +4621,8 @@ void scene3d_vk_record(
     // =========================================================================
     // PASS 1: 2048x2048 Contact-Hardening PCSS Directional Shadow Map
     // =========================================================================
-    uint64_t shash = s3d_shadow_scene_hash(want_shadows, draw_sky, shadow_light_dir, g_insts, g_inst_count, s);
+    uint64_t caster_hash = want_shadows ? s3d_caster_geom_hash(g_insts, g_inst_count, s) : 0uLL;
+    uint64_t shash = s3d_shadow_scene_hash(want_shadows, draw_sky, shadow_light_dir, caster_hash);
     if (!s->shadow_valid || s->shadow_hash != shash) {
         const VkClearValue sclear = { .depthStencil = { 1.0f, 0u } };
         const VkRenderPassBeginInfo srp = {
@@ -4188,7 +4677,7 @@ void scene3d_vk_record(
         }
     }
     uint64_t pt_hash = s3d_point_shadow_hash(want_shadows && any_active_point_light,
-        g_point_lights, g_point_light_count, shash);
+        g_point_lights, g_point_light_count, caster_hash);
     if (want_shadows && any_active_point_light && (!s->point_shadow_valid || s->point_shadow_hash != pt_hash)) {
         const VkClearValue pclear = { .depthStencil = { 1.0f, 0u } };
         const VkRenderPassBeginInfo prp = {
@@ -4266,6 +4755,7 @@ void scene3d_vk_record(
     // =========================================================================
     if (draw_sky) {
         const bool env_water = water_on && g_water_params[WATER_PARAM_LIVE_MAP] < 0.5f;
+        uint64_t env_static = s3d_env_static_hash(&g_atmo, g_point_light_count, s);
         uint64_t chash = env_water
             ? s3d_env_water_hash(&g_atmo, g_point_light_count, s)
             : s3d_env_cube_hash(&g_atmo, g_point_lights, g_point_light_count,
@@ -4273,8 +4763,9 @@ void scene3d_vk_record(
         // A new scene gets its map at once. Later changes are spread over ENV_CUBE_PARTS frames, one
         // part each: in a scene that moves the map changes every frame, and drawing all of it
         // took a quarter of the GPU's time.
-        if (s->env_cube_water != env_water) s->env_cube_valid = false;
+        if (s->env_cube_water != env_water || s->env_cube_static_hash != env_static) s->env_cube_valid = false;
         s->env_cube_water = env_water;
+        s->env_cube_static_hash = env_static;
         const bool whole_cube = !s->env_cube_valid;
         if (whole_cube || s->env_cube_part >= ENV_CUBE_PARTS) {
             s->env_cube_part = whole_cube || s->env_cube_hash != chash ? 0u : ENV_CUBE_PARTS;
@@ -4282,90 +4773,93 @@ void scene3d_vk_record(
         const uint32_t part = s->env_cube_part;
         if (part < ENV_CUBE_PARTS) {
             static const float k_probe[3] = { 0.0f, 2.25f, 0.0f };
-            // Pack all courtyard instances outside 1.45m of probe center into cube_inst_vb[fi]
-            // (skips orb, gold collar & central pedestal so -Y cubemap face reflects sunlit turquoise fountain water!)
-            uint32_t c_op_counts[SCENE3D_MAX_MESHES] = {0};
-            uint32_t c_op_offsets[SCENE3D_MAX_MESHES];
-            uint32_t c_op_cursor[SCENE3D_MAX_MESHES];
-            static S3DAlphaSortItem c_alpha_items[SCENE3D_MAX_INSTANCES];
-            uint32_t c_alpha_count = 0u;
-            uint32_t c_op_total = 0u;
-            for (uint32_t i = 0u; i < g_inst_count; i++) {
-                uint32_t m = g_insts[i].shape & 0xFFu;
-                if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
-                float dx = g_insts[i].pos[0] - k_probe[0];
-                float dy = g_insts[i].pos[1] - k_probe[1];
-                float dz = g_insts[i].pos[2] - k_probe[2];
-                float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < 1.45f * 1.45f) continue;
-                if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
-                    c_alpha_items[c_alpha_count++] = (S3DAlphaSortItem){ i, d2 };
-                } else {
-                    c_op_counts[m]++;
+            // 3a. Capture faces into mip 0 (only pack/upload instances when capturing faces, not on prefilter-only frames)
+            if (whole_cube || part < 6u) {
+                uint32_t c_op_counts[SCENE3D_MAX_MESHES] = {0};
+                uint32_t c_op_offsets[SCENE3D_MAX_MESHES];
+                uint32_t c_op_cursor[SCENE3D_MAX_MESHES];
+                static S3DAlphaSortItem c_alpha_items[SCENE3D_MAX_INSTANCES];
+                uint32_t c_alpha_count = 0u;
+                uint32_t c_op_total = 0u;
+                for (uint32_t i = 0u; i < g_inst_count; i++) {
+                    uint32_t m = g_insts[i].shape & 0xFFu;
+                    if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
+                    float dx = g_insts[i].pos[0] - k_probe[0];
+                    float dy = g_insts[i].pos[1] - k_probe[1];
+                    float dz = g_insts[i].pos[2] - k_probe[2];
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < 1.45f * 1.45f) continue;
+                    if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+                        c_alpha_items[c_alpha_count++] = (S3DAlphaSortItem){ i, d2 };
+                    } else {
+                        c_op_counts[m]++;
+                    }
                 }
-            }
-            for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
-                c_op_offsets[m] = c_op_total;
-                c_op_cursor[m] = c_op_total;
-                c_op_total += c_op_counts[m];
-            }
-            static Scene3DInstance cdst[SCENE3D_MAX_INSTANCES];
-            for (uint32_t i = 0u; i < g_inst_count; i++) {
-                uint32_t m = g_insts[i].shape & 0xFFu;
-                if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
-                if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
-                float dx = g_insts[i].pos[0] - k_probe[0];
-                float dy = g_insts[i].pos[1] - k_probe[1];
-                float dz = g_insts[i].pos[2] - k_probe[2];
-                if (dx * dx + dy * dy + dz * dz < 1.45f * 1.45f) continue;
-                cdst[c_op_cursor[m]++] = g_insts[i];
-            }
-            if (c_alpha_count > 1u) s3d_sort_alpha_desc(c_alpha_items, c_alpha_count);
-            for (uint32_t i = 0u; i < c_alpha_count; i++) {
-                cdst[c_op_total + i] = g_insts[c_alpha_items[i].src_idx];
-            }
-            memcpy(s->cube_inst_mapped[fi], cdst, (size_t)(c_op_total + c_alpha_count) * sizeof(*cdst));
+                for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+                    c_op_offsets[m] = c_op_total;
+                    c_op_cursor[m] = c_op_total;
+                    c_op_total += c_op_counts[m];
+                }
+                static Scene3DInstance cdst[SCENE3D_MAX_INSTANCES];
+                for (uint32_t i = 0u; i < g_inst_count; i++) {
+                    uint32_t m = g_insts[i].shape & 0xFFu;
+                    if (m >= SCENE3D_MAX_MESHES || s3d_inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE) continue;
+                    if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) continue;
+                    float dx = g_insts[i].pos[0] - k_probe[0];
+                    float dy = g_insts[i].pos[1] - k_probe[1];
+                    float dz = g_insts[i].pos[2] - k_probe[2];
+                    if (dx * dx + dy * dy + dz * dz < 1.45f * 1.45f) continue;
+                    cdst[c_op_cursor[m]++] = g_insts[i];
+                }
+                if (c_alpha_count > 1u) s3d_sort_alpha_desc(c_alpha_items, c_alpha_count);
+                for (uint32_t i = 0u; i < c_alpha_count; i++) {
+                    cdst[c_op_total + i] = g_insts[c_alpha_items[i].src_idx];
+                }
+                memcpy(s->cube_inst_mapped[fi], cdst, (size_t)(c_op_total + c_alpha_count) * sizeof(*cdst));
 
-            // 3a. Capture all 6 faces into mip 0
-            uint32_t cube_flags = (want_shadows ? 8u : 0u)
-                | (shadow_is_moon ? 16u : 0u)
-                | 32u /* cubemap_pass: disables recursive env_cube sampling */
-                | (pt_shadows_ready ? 128u : 0u)
-                | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u);
-            const VkExtent2D cube_ext = { ENV_CUBE_DIM, ENV_CUBE_DIM };
-            const VkViewport cvp = { 0.0f, 0.0f, (float)ENV_CUBE_DIM, (float)ENV_CUBE_DIM, 0.0f, 1.0f };
-            const VkRect2D csc = { .extent = cube_ext };
-            const VkClearValue cclears[3] = {
-                { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
-                { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 0.0f } } },
-                { .depthStencil = { 1.0f, 0u } },
-            };
-
-            for (uint32_t face = 0u; face < 6u; face++) {
-                if (!whole_cube && part != face) continue;
-                float fvp[16];
-                s3d_build_env_cube_vp(k_probe, face, 0.2f, 140.0f, fvp);
-                s3d_fill_common_ubo(s->cube_ubo_mapped[fi][face], fvp, light_vp, k_probe, cube_flags, cube_ext, s->pbr_layer_mask);
-
-                const VkRenderPassBeginInfo crp = {
-                    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                    .renderPass = s->cube_capture_pass, .framebuffer = s->cube_capture_fb[face],
-                    .renderArea = { .extent = cube_ext },
-                    .clearValueCount = 3u, .pClearValues = cclears,
+                uint32_t cube_flags = (want_shadows ? 8u : 0u)
+                    | (shadow_is_moon ? 16u : 0u)
+                    | 32u /* cubemap_pass: disables recursive env_cube sampling */
+                    | (pt_shadows_ready ? 128u : 0u)
+                    | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u);
+                const VkExtent2D cube_ext = { ENV_CUBE_DIM, ENV_CUBE_DIM };
+                const VkViewport cvp = { 0.0f, 0.0f, (float)ENV_CUBE_DIM, (float)ENV_CUBE_DIM, 0.0f, 1.0f };
+                const VkRect2D csc = { .extent = cube_ext };
+                const VkClearValue cclears[3] = {
+                    { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+                    { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 0.0f } } },
+                    { .depthStencil = { 1.0f, 0u } },
                 };
-                s->vk.CmdBeginRenderPass(cmd, &crp, VK_SUBPASS_CONTENTS_INLINE);
-                s->vk.CmdSetViewport(cmd, 0u, 1u, &cvp);
-                s->vk.CmdSetScissor(cmd, 0u, 1u, &csc);
-                s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
-                    0u, 1u, &s->cube_frame_sets[fi][face], 0u, NULL);
 
-                s3d_draw_opaque(s, cmd, s->cube_inst_vb[fi], cdst, c_op_offsets, c_op_counts,
-                    s->pipeline_layout, s->cube_pipeline, VK_NULL_HANDLE);
-                s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
-                s3d_draw_fullscreen_tri(s, cmd);
-                s3d_draw_alpha(s, cmd, s->cube_inst_vb[fi], cdst, c_op_total, c_alpha_count,
-                    s->pipeline_layout, s->cube_pipeline_alpha);
-                s->vk.CmdEndRenderPass(cmd);
+                for (uint32_t face = 0u; face < 6u; face++) {
+                    if (!whole_cube && part != face) continue;
+                    float fvp[16];
+                    s3d_build_env_cube_vp(k_probe, face, 0.2f, 140.0f, fvp);
+                    s3d_fill_common_ubo(s->cube_ubo_mapped[fi][face], fvp, light_vp, k_probe, cube_flags, cube_ext, s->pbr_layer_mask);
+
+                    const VkRenderPassBeginInfo crp = {
+                        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                        .renderPass = s->cube_capture_pass, .framebuffer = s->cube_capture_fb[face],
+                        .renderArea = { .extent = cube_ext },
+                        .clearValueCount = 3u, .pClearValues = cclears,
+                    };
+                    s->vk.CmdBeginRenderPass(cmd, &crp, VK_SUBPASS_CONTENTS_INLINE);
+                    s->vk.CmdSetViewport(cmd, 0u, 1u, &cvp);
+                    s->vk.CmdSetScissor(cmd, 0u, 1u, &csc);
+                    s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline_layout,
+                        0u, 1u, &s->cube_frame_sets[fi][face], 0u, NULL);
+
+                    const S3DOpaquePipes cube_pipes = {
+                        .full = s->cube_pipeline, .simple = s->cube_pipeline_simple, .pbr = s->cube_pipeline_pbr,
+                    };
+                    s3d_draw_opaque(s, cmd, s->cube_inst_vb[fi], cdst, c_op_offsets, c_op_counts,
+                        s->pipeline_layout, &cube_pipes);
+                    s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->cube_sky_pipeline);
+                    s3d_draw_fullscreen_tri(s, cmd);
+                    s3d_draw_alpha(s, cmd, s->cube_inst_vb[fi], cdst, c_op_total, c_alpha_count,
+                        s->pipeline_layout, s->cube_pipeline_alpha, VK_NULL_HANDLE);
+                    s->vk.CmdEndRenderPass(cmd);
+                }
             }
 
             // 3b. Prefilter mips 1..4 (roughness = 0.25, 0.50, 0.75, 1.0; mip 4 = cosine GI irradiance)
@@ -4412,11 +4906,27 @@ void scene3d_vk_record(
         | (shadow_is_moon ? 16u : 0u)
         | ((draw_sky && s->env_cube_valid) ? 64u : 0u)
         | (pt_shadows_ready ? 128u : 0u)
-        | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u);
-    s3d_fill_common_ubo(s->ubo_mapped[fi], g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent, s->pbr_layer_mask);
+        | (s3d_cut(RENDER_CUT_SIMPLE) ? 256u : 0u)
+        | (s3d_cut(RENDER_CUT_SSGI) ? 512u : 0u)
+        | (s3d_cut(RENDER_CUT_SSR) ? 1024u : 0u);
+    FrameUbo main_ubo;
+    s3d_fill_common_ubo(&main_ubo, g_cam.view_proj, light_vp, g_cam.eye, main_flags, s->extent, s->pbr_layer_mask);
+    memcpy(s->ubo_mapped[fi], &main_ubo, sizeof(main_ubo));
+    const float *main_inv_vp = main_ubo.inv_view_proj;
 
-    if (water_on && water_count > 0u && draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f) {
-        s3d_record_mirror(s, cmd, fi, light_vp, main_flags & ~7u);
+    float mirror_uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    float copy_uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    bool has_mirror_water = false;
+    if (water_on && water_count > 0u) {
+        if (draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f) {
+            has_mirror_water = s3d_water_uv_bounds(
+                g_cam.view_proj, &dst[water_offset], water_count, 0u, true, g_water_params[WATER_PARAM_LEVEL], 0.10f, mirror_uv);
+        }
+        (void)s3d_water_uv_bounds(g_cam.view_proj, &dst[water_offset], water_count, rot_bits, false, 0.0f, 0.15f, copy_uv);
+    }
+
+    if (has_mirror_water) {
+        s3d_record_mirror(s, cmd, fi, light_vp, (main_flags & ~7u) | 256u, mirror_uv);
     }
 
     // =========================================================================
@@ -4450,8 +4960,16 @@ void scene3d_vk_record(
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                     2u, 1u, &s->water_sets[fi], 0u, NULL);
             }
+            const S3DOpaquePipes main_pipes = {
+                .full = s->pipeline,
+                .simple = s->pipeline_simple,
+                .unlit = s->pipeline_unlit,
+                .pbr = ((s->pbr_layer_mask & 0x7Fu) == 0x7Fu && s->pipeline_pbr_scanned != VK_NULL_HANDLE)
+                    ? s->pipeline_pbr_scanned : s->pipeline_pbr,
+                .shore = water_on ? s->shore_pipeline : VK_NULL_HANDLE,
+            };
             s3d_draw_opaque(s, cmd, s->inst_vb[fi], dst, opaque_offsets, vis_opaque_counts,
-                layout, s->pipeline, water_on ? s->shore_pipeline : VK_NULL_HANDLE);
+                layout, &main_pipes);
             // After the solid things, or its costly clouds would be worked out behind them too.
             if (draw_sky) {
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->sky_pipeline);
@@ -4466,6 +4984,20 @@ void scene3d_vk_record(
                     .renderArea = { .extent = s->extent },
                 };
                 s->vk.CmdBeginRenderPass(cmd, &copy_bi, VK_SUBPASS_CONTENTS_INLINE);
+                {
+                    int32_t cx0 = (int32_t)floorf(copy_uv[0] * (float)s->extent.width);
+                    int32_t cy0 = (int32_t)floorf(copy_uv[1] * (float)s->extent.height);
+                    int32_t cx1 = (int32_t)ceilf(copy_uv[2] * (float)s->extent.width);
+                    int32_t cy1 = (int32_t)ceilf(copy_uv[3] * (float)s->extent.height);
+                    if (cx0 < 0) cx0 = 0;
+                    if (cy0 < 0) cy0 = 0;
+                    if (cx1 > (int32_t)s->extent.width) cx1 = (int32_t)s->extent.width;
+                    if (cy1 > (int32_t)s->extent.height) cy1 = (int32_t)s->extent.height;
+                    if (cx0 < cx1 && cy0 < cy1) {
+                        const VkRect2D csc = { .offset = { cx0, cy0 }, .extent = { (uint32_t)(cx1 - cx0), (uint32_t)(cy1 - cy0) } };
+                        s->vk.CmdSetScissor(cmd, 0u, 1u, &csc);
+                    }
+                }
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->scene_copy_pipeline);
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
                     0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
@@ -4477,6 +5009,8 @@ void scene3d_vk_record(
                     .renderArea = { .extent = s->extent },
                 };
                 s->vk.CmdBeginRenderPass(cmd, &load_bi, VK_SUBPASS_CONTENTS_INLINE);
+                s->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+                s->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                     0u, 1u, &s->frame_sets[fi], 0u, NULL);
                 s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
@@ -4484,11 +5018,17 @@ void scene3d_vk_record(
             }
             if (water_on && water_count > 0u) {
                 s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->water_pipeline);
-                for (uint32_t i = 0u; i < water_count; i++) {
-                    s3d_draw_mesh_range_buf(s, cmd, s->inst_vb[fi], dst[water_offset + i].shape & 0xFFu, water_offset + i, 1u);
+                uint32_t i = 0u;
+                while (i < water_count) {
+                    uint32_t wm = dst[water_offset + i].shape & 0xFFu;
+                    uint32_t run = 1u;
+                    while (i + run < water_count && (dst[water_offset + i + run].shape & 0xFFu) == wm) run++;
+                    s3d_draw_mesh_range_buf(s, cmd, s->inst_vb[fi], wm, water_offset + i, run);
+                    i += run;
                 }
             }
-            s3d_draw_alpha(s, cmd, s->inst_vb[fi], dst, opaque_total, alpha_count, layout, s->pipeline_alpha);
+            s3d_draw_alpha(s, cmd, s->inst_vb[fi], dst, opaque_total, alpha_count, layout,
+                s->pipeline_alpha, s->pipeline_alpha_unlit);
         }
         s->vk.CmdEndRenderPass(cmd);
     }
@@ -4538,15 +5078,61 @@ void scene3d_vk_record(
         s->vk.CmdEndRenderPass(cmd);
 
         // =====================================================================
-        // PASS 5B: Half-Res SSR + SSGI + Cross-Bilateral Spatial Denoise
+        // PASS 5B: Half-Res HDR+Z Downsample + SSR + SSGI + Separable Denoise
         // =====================================================================
-        // 5B-1. Raw Screen-Space Reflections (24-step raymarch + 4-step binary refine)
-        const VkRenderPassBeginInfo ssrrp = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = s->post_write_pass, .framebuffer = s->ssr_fb,
-            .renderArea = { .extent = s->ao_extent },
-        };
-        if (!s3d_cut(RENDER_CUT_SSR)) {
+        const bool run_ssr = !s3d_cut(RENDER_CUT_SSR);
+        const bool run_ssgi = !s3d_cut(RENDER_CUT_SSGI);
+        const bool run_bloom = g_atmo.ground_ambient_bloom[3] > 0.001f;
+
+        if (!s->post_layouts_init) {
+            VkImageMemoryBarrier init_b[3];
+            uint32_t nb = 0u;
+            const VkImage imgs[3] = { s->ssr_blur_image, s->ssgi_blur_image, s->bloom_image[0] };
+            const bool skipped[3] = { !run_ssr, !run_ssgi, !run_bloom };
+            for (uint32_t k = 0u; k < 3u; k++) {
+                if (!skipped[k]) continue;
+                init_b[nb++] = (VkImageMemoryBarrier){
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = imgs[k],
+                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+                    .srcAccessMask = 0u,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                };
+            }
+            if (nb > 0u) {
+                s->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, NULL, 0u, NULL, nb, init_b);
+            }
+            s->post_layouts_init = true;
+        }
+
+        if (run_ssr || run_ssgi) {
+            const VkRenderPassBeginInfo hzrp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->half_hz_fb,
+                .renderArea = { .extent = s->ao_extent },
+            };
+            s->vk.CmdBeginRenderPass(cmd, &hzrp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->half_hz_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
+        }
+
+        // 5B-1 & 5B-2. Half-Res SSR + 3x3 Roughness/Depth/Normal Bilateral Denoise
+        if (run_ssr) {
+            const VkRenderPassBeginInfo ssrrp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->ssr_fb,
+                .renderArea = { .extent = s->ao_extent },
+            };
             s->vk.CmdBeginRenderPass(cmd, &ssrrp, VK_SUBPASS_CONTENTS_INLINE);
             s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
             s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
@@ -4555,68 +5141,79 @@ void scene3d_vk_record(
                 0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
             s3d_draw_fullscreen_tri(s, cmd);
             s->vk.CmdEndRenderPass(cmd);
-        }
 
-        // 5B-2. 3x3 Roughness/Depth/Normal Bilateral SSR Denoise
-        const VkRenderPassBeginInfo ssrbrp = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = s->post_write_pass, .framebuffer = s->ssr_blur_fb,
-            .renderArea = { .extent = s->ao_extent },
-        };
-        s->vk.CmdBeginRenderPass(cmd, &ssrbrp, VK_SUBPASS_CONTENTS_INLINE);
-        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
-        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        if (!s3d_cut(RENDER_CUT_SSR)) {
+            const VkRenderPassBeginInfo ssrbrp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->ssr_blur_fb,
+                .renderArea = { .extent = s->ao_extent },
+            };
+            s->vk.CmdBeginRenderPass(cmd, &ssrbrp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
             s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssr_blur_pipeline);
             s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
                 0u, 1u, &s->ssr_blur_sets[fi], 0u, NULL);
             s3d_draw_fullscreen_tri(s, cmd);
-        } else {
-            s3d_clear_ao_target(s, cmd);
-        }
-        s->vk.CmdEndRenderPass(cmd);
-
-        // 5B-3. Raw Screen-Space Global Illumination (6 cosine rays x 8 steps)
-        const VkRenderPassBeginInfo ssgirp = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = s->post_write_pass, .framebuffer = s->ssgi_fb,
-            .renderArea = { .extent = s->ao_extent },
-        };
-        if (!s3d_cut(RENDER_CUT_SSGI)) {
-            s->vk.CmdBeginRenderPass(cmd, &ssgirp, VK_SUBPASS_CONTENTS_INLINE);
-            s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
-            s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_pipeline);
-            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
-                0u, 1u, &s->ssr_ssgi_sets[fi], 0u, NULL);
-            s3d_draw_fullscreen_tri(s, cmd);
             s->vk.CmdEndRenderPass(cmd);
         }
 
-        // 5B-4. 5x5 Cross-Bilateral Depth+Normal SSGI Denoise
-        const VkRenderPassBeginInfo ssgibrp = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = s->post_write_pass, .framebuffer = s->ssgi_blur_fb,
-            .renderArea = { .extent = s->ao_extent },
-        };
-        s->vk.CmdBeginRenderPass(cmd, &ssgibrp, VK_SUBPASS_CONTENTS_INLINE);
-        s->vk.CmdSetViewport(cmd, 0u, 1u, &aovp);
-        s->vk.CmdSetScissor(cmd, 0u, 1u, &aosc);
-        if (!s3d_cut(RENDER_CUT_SSGI)) {
+        // 5B-3 & 5B-4. Quarter-Res SSGI -> ssgi_blur_fb, then separable H -> ssgi_fb, V -> ssgi_blur_fb
+        if (run_ssgi) {
+            const VkViewport givp = { 0.0f, 0.0f, (float)s->ssgi_extent.width, (float)s->ssgi_extent.height, 0.0f, 1.0f };
+            const VkRect2D gisc = { .extent = s->ssgi_extent };
+            const VkRenderPassBeginInfo ssgirp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->ssgi_blur_fb,
+                .renderArea = { .extent = s->ssgi_extent },
+            };
+            s->vk.CmdBeginRenderPass(cmd, &ssgirp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &givp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &gisc);
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssgi_sets[fi], 0u, NULL);
+            s3d_draw_fullscreen_tri(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
+
+            const float dir_h[4] = { 1.0f / (float)s->ssgi_extent.width, 0.0f, 0.0f, 0.0f };
+            const float dir_v[4] = { 0.0f, 1.0f / (float)s->ssgi_extent.height, 0.0f, 0.0f };
+
+            const VkRenderPassBeginInfo ssgihrp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->ssgi_fb,
+                .renderArea = { .extent = s->ssgi_extent },
+            };
+            s->vk.CmdBeginRenderPass(cmd, &ssgihrp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &givp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &gisc);
+            s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_blur_pipeline);
+            s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
+                0u, 1u, &s->ssgi_blur_h_sets[fi], 0u, NULL);
+            s->vk.CmdPushConstants(cmd, s->post3_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(dir_h), dir_h);
+            s3d_draw_fullscreen_tri(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
+
+            const VkRenderPassBeginInfo ssgibrp = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = s->post_write_pass, .framebuffer = s->ssgi_blur_fb,
+                .renderArea = { .extent = s->ssgi_extent },
+            };
+            s->vk.CmdBeginRenderPass(cmd, &ssgibrp, VK_SUBPASS_CONTENTS_INLINE);
+            s->vk.CmdSetViewport(cmd, 0u, 1u, &givp);
+            s->vk.CmdSetScissor(cmd, 0u, 1u, &gisc);
             s->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->ssgi_blur_pipeline);
             s->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->post3_layout,
                 0u, 1u, &s->ssgi_blur_sets[fi], 0u, NULL);
+            s->vk.CmdPushConstants(cmd, s->post3_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(dir_v), dir_v);
             s3d_draw_fullscreen_tri(s, cmd);
-        } else {
-            s3d_clear_ao_target(s, cmd);
+            s->vk.CmdEndRenderPass(cmd);
         }
-        s->vk.CmdEndRenderPass(cmd);
     }
 
     // =========================================================================
     // PASS 6: 5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom (1/2..1/32)
     // =========================================================================
-    {
+    if (g_atmo.ground_ambient_bloom[3] > 0.001f) {
         // 6a. Downsample HDR -> mip 0 (prefilter + Karis) -> mip 1 -> mip 2 -> mip 3 -> mip 4
         for (uint32_t m = 0u; m < BLOOM_MIPS; m++) {
             VkExtent2D src_ext = (m == 0u) ? s->extent : s->bloom_extents[m - 1u];
@@ -4691,9 +5288,8 @@ void scene3d_vk_record(
             float sl = sqrtf(sx * sx + sy * sy + sz * sz);
             if (sl > 1e-4f) {
                 sx /= sl; sy /= sl; sz /= sl;
-                // Compute camera forward direction from inv_view_proj (exact Metal parity)
-                float inv[16];
-                (void)s3d_invert_mat4(g_cam.view_proj, inv);
+                // Reuse camera inv_view_proj already computed in Pass 4
+                const float *inv = main_inv_vp;
                 float w0 = (inv[15] >= 0.0f) ? fmaxf(inv[15], 1e-5f) : fminf(inv[15], -1e-5f);
                 float p0x = inv[12] / w0, p0y = inv[13] / w0, p0z = inv[14] / w0;
                 float c1w = inv[11] * 0.9f + inv[15];

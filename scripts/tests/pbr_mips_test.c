@@ -41,6 +41,34 @@ int main(void) {
     free(light);
     free(value);
     free(check);
+
+    // ORMH gradient encoding: flat height encodes exact zero (128) in .r and .a at every mip.
+    uint8_t *ormh_flat = pbr_build_ormh_chain(flat, 2u, 1u);
+    assert(ormh_flat);
+    for (size_t i = 0u; i < pbr_mip_texels(PBR_TEX_MIPS); i++) {
+        assert(ormh_flat[i * 4u + 0u] == 128u);
+        assert(ormh_flat[i * 4u + 1u] == flat[1]);
+        assert(ormh_flat[i * 4u + 2u] == flat[2]);
+        assert(ormh_flat[i * 4u + 3u] == 128u);
+    }
+    free(ormh_flat);
+
+    // Linear ramp along X (+2 per texel) gives dh/du = +2 (130), dh/dv = 0 (128) in interior.
+    uint8_t *ramp = malloc((size_t)PBR_TEX_DIM * PBR_TEX_DIM * 4u);
+    assert(ramp);
+    for (uint32_t y = 0u; y < PBR_TEX_DIM; y++) {
+        for (uint32_t x = 0u; x < PBR_TEX_DIM; x++) {
+            uint8_t *p = ramp + ((size_t)y * PBR_TEX_DIM + x) * 4u;
+            p[0] = (uint8_t)((x < 100u) ? (x * 2u) : 200u);
+            p[1] = 150u; p[2] = 220u; p[3] = 255u;
+        }
+    }
+    uint8_t *ormh_ramp = pbr_build_ormh_chain(ramp, PBR_TEX_DIM, PBR_TEX_DIM);
+    assert(ormh_ramp);
+    assert(texel(ormh_ramp, 0u, 10u, 10u)[0] == 130u && texel(ormh_ramp, 0u, 10u, 10u)[3] == 128u);
+    assert(texel(ormh_ramp, 1u, 5u, 5u)[0] == 130u && texel(ormh_ramp, 1u, 5u, 5u)[3] == 128u);
+    free(ormh_ramp);
+    free(ramp);
     puts("ok: pbr_mips");
     return 0;
 }

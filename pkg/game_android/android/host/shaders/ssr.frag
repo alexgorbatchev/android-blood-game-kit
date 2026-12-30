@@ -69,6 +69,14 @@ vec3 reconstruct_world(vec2 uv, float depth, uint rot) {
     return wp.xyz / w;
 }
 
+float fast_view_z(float depth, float m23, float m33, bool is_persp, float ortho_span) {
+    if (is_persp) {
+        float w = m23 * depth + m33;
+        return 1.0 / ((w >= 0.0) ? max(w, 1e-6) : min(w, -1e-6));
+    }
+    return depth * ortho_span;
+}
+
 void main() {
     ivec2 dsz = max(textureSize(u_depth, 0), ivec2(1));
     ivec2 px = min(ivec2(gl_FragCoord.xy) * 2, dsz - ivec2(1));
@@ -94,36 +102,45 @@ void main() {
 
     vec3 eye = ubo.eye_and_flags.xyz;
     vec3 P = reconstruct_world(uv, depth, rot);
-    vec3 V = safe_normalize(eye - P, vec3(0.0, 0.0, 1.0));
+    vec3 to_eye = eye - P;
+    float cam_dist = length(to_eye);
+    vec3 V = to_eye / max(cam_dist, 1e-4);
     vec3 N = oct_decode(nr.rg);
     vec3 R = reflect(-V, N);
 
-    // Rays reflecting directly back into the camera smoothly hand off to live HDR cubemap
     float cam_fade = 1.0 - smoothstep(0.55, 0.85, dot(R, V));
     if (cam_fade <= 0.01) {
         out_color = vec4(0.0);
         return;
     }
 
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6;
+    float ortho_span = is_persp ? 1.0 : length(ubo.inv_view_proj[2].xyz);
+    float z_c = fast_view_z(depth, m23, m33, is_persp, ortho_span);
+    float sec_c = is_persp ? (cam_dist / max(z_c, 1e-4)) : 1.0;
+
     float ign = ign_noise(gl_FragCoord.xy);
     vec3 origin = P + N * 0.035;
+    vec4 cs_orig = ubo.view_proj * vec4(origin, 1.0);
+    vec4 cs_dir = ubo.view_proj * vec4(R, 0.0);
     const float max_dist = 14.0;
     float t_prev = 0.04;
     bool hit = false;
     float t_hit = 0.0;
     vec2 hit_uv = vec2(0.0);
-    float hit_thick = 0.15;
 
-    // 24-step IGN-jittered adaptive world-space raymarch (exact Metal v5 parity)
+    // 24-step clip-space raymarch + 4-step binary refine (0 mat4*vec4 inside loops)
     for (int i = 0; i < 24; i++) {
         float frac_t = (float(i) + ign) * (1.0 / 24.0);
-        float t = 0.07 + max_dist * pow(frac_t, 1.55);
-        vec3 Q = origin + R * t;
-        vec4 qc = ubo.view_proj * vec4(Q, 1.0);
+        float t = 0.07 + max_dist * (frac_t * sqrt(frac_t));
+        vec4 qc = cs_orig + cs_dir * t;
         if (qc.w <= 0.05) break;
-        vec2 q_uv = rotate_ndc(qc.xy / qc.w, rot) * 0.5 + 0.5;
+        float inv_w = 1.0 / qc.w;
+        vec2 q_uv = rotate_ndc(qc.xy * inv_w, rot) * 0.5 + 0.5;
         if (q_uv.x < 0.0 || q_uv.x > 1.0 || q_uv.y < 0.0 || q_uv.y > 1.0) break;
-        float ray_z = qc.z / qc.w;
+        float ray_z = qc.z * inv_w;
         if (ray_z <= 0.0 || ray_z >= 1.0) break;
 
         float scene_d = texture(u_depth, q_uv).r;
@@ -131,14 +148,12 @@ void main() {
             t_prev = t;
             continue;
         }
-        vec3 Ps = reconstruct_world(q_uv, scene_d, rot);
-        float delta = length(Q - eye) - length(Ps - eye);
+        float delta = is_persp
+            ? (qc.w - fast_view_z(scene_d, m23, m33, true, 1.0)) * sec_c
+            : (ray_z - scene_d) * ortho_span;
         float thickness = clamp(0.06 + 0.032 * t, 0.06, 0.45);
-        // A step can be longer than the thickness, so accept anything it may have crossed and let
-        // the refinement decide. Testing the thickness here leaves holes in the reflection.
         float reach = max(thickness, (t - t_prev) * 1.2);
         if (delta > 0.008 && delta < reach) {
-            // 4-step binary refinement between t_prev and t
             float lo = t_prev;
             float hi = t;
             vec2 best_uv = q_uv;
@@ -146,26 +161,17 @@ void main() {
             float best_delta = delta;
             for (int b = 0; b < 4; b++) {
                 float mid = 0.5 * (lo + hi);
-                vec3 Qm = origin + R * mid;
-                vec4 qcm = ubo.view_proj * vec4(Qm, 1.0);
-                if (qcm.w <= 0.05) {
-                    lo = mid;
-                    continue;
-                }
+                vec4 qcm = cs_orig + cs_dir * mid;
+                if (qcm.w <= 0.05) { lo = mid; continue; }
                 vec2 m_uv = rotate_ndc(qcm.xy / qcm.w, rot) * 0.5 + 0.5;
-                if (m_uv.x < 0.0 || m_uv.x > 1.0 || m_uv.y < 0.0 || m_uv.y > 1.0) {
-                    lo = mid;
-                    continue;
-                }
+                if (m_uv.x < 0.0 || m_uv.x > 1.0 || m_uv.y < 0.0 || m_uv.y > 1.0) { lo = mid; continue; }
                 float md = texture(u_depth, m_uv).r;
                 if (md < 0.9999) {
-                    vec3 Psm = reconstruct_world(m_uv, md, rot);
-                    float dm = length(Qm - eye) - length(Psm - eye);
+                    float dm = is_persp
+                        ? (qcm.w - fast_view_z(md, m23, m33, true, 1.0)) * sec_c
+                        : (qcm.z / qcm.w - md) * ortho_span;
                     if (dm > 0.004 && dm < reach * 1.15) {
-                        hi = mid;
-                        best_uv = m_uv;
-                        best_t = mid;
-                        best_delta = dm;
+                        hi = mid; best_uv = m_uv; best_t = mid; best_delta = dm;
                     } else {
                         lo = mid;
                     }
@@ -180,25 +186,12 @@ void main() {
             hit = true;
             t_hit = best_t;
             hit_uv = best_uv;
-            hit_thick = thickness;
             break;
         }
         t_prev = t;
     }
 
     if (!hit) {
-        out_color = vec4(0.0);
-        return;
-    }
-
-    float final_d = texture(u_depth, hit_uv).r;
-    if (final_d >= 0.9999) {
-        out_color = vec4(0.0);
-        return;
-    }
-    vec3 Q_fin = origin + R * t_hit;
-    vec3 Ps_fin = reconstruct_world(hit_uv, final_d, rot);
-    if (abs(length(Q_fin - eye) - length(Ps_fin - eye)) > hit_thick * 1.25) {
         out_color = vec4(0.0);
         return;
     }

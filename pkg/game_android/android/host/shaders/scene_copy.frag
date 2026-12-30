@@ -41,7 +41,10 @@ void main() {
     } else if (rot == 3u) {
         ndc = vec2(-ndc.y, ndc.x);
     }
-    vec4 world = ubo.inv_view_proj * vec4(ndc, depth, 1.0);
-    // The sky counts as far above the water, so nothing bends it below the surface.
-    out_color = vec4(hdr, depth >= 0.99999 ? 1000.0 : clamp(world.y / world.w, -500.0, 500.0));
+    // Only world.y and world.w are needed (saves 50% of mat4*vec4)
+    float wy = ubo.inv_view_proj[0].y * ndc.x + ubo.inv_view_proj[1].y * ndc.y
+             + ubo.inv_view_proj[2].y * depth + ubo.inv_view_proj[3].y;
+    float ww = ubo.inv_view_proj[0].w * ndc.x + ubo.inv_view_proj[1].w * ndc.y
+             + ubo.inv_view_proj[2].w * depth + ubo.inv_view_proj[3].w;
+    out_color = vec4(hdr, depth >= 0.99999 ? 1000.0 : clamp(wy / ww, -500.0, 500.0));
 }

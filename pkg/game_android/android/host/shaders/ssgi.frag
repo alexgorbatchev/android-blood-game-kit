@@ -22,7 +22,7 @@ layout(set = 0, binding = 0) uniform FrameUbo {
 
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nr;
-layout(set = 0, binding = 3) uniform sampler2D u_hdr_color;
+layout(set = 0, binding = 3) uniform sampler2D u_half_hz;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -72,9 +72,17 @@ vec3 reconstruct_world(vec2 uv, float depth, uint rot) {
     return wp.xyz / w;
 }
 
+float fast_view_z(float depth, float m23, float m33, bool is_persp, float ortho_span) {
+    if (is_persp) {
+        float w = m23 * depth + m33;
+        return 1.0 / ((w >= 0.0) ? max(w, 1e-6) : min(w, -1e-6));
+    }
+    return depth * ortho_span;
+}
+
 void main() {
     ivec2 dsz = max(textureSize(u_depth, 0), ivec2(1));
-    ivec2 px = min(ivec2(gl_FragCoord.xy) * 2, dsz - ivec2(1));
+    ivec2 px = clamp(ivec2(v_uv * vec2(dsz)), ivec2(0), dsz - ivec2(1));
     vec2 texel = 1.0 / vec2(dsz);
     vec2 uv = (vec2(px) + 0.5) * texel;
 
@@ -84,49 +92,73 @@ void main() {
         return;
     }
 
+    vec4 nr = texelFetch(u_gbuf_nr, px, 0);
+    if (nr.a > 0.98) {
+        out_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
     uint flags = floatBitsToUint(ubo.eye_and_flags.w);
     uint rot = flags & 3u;
 
     vec3 eye = ubo.eye_and_flags.xyz;
     vec3 P = reconstruct_world(uv, depth, rot);
-    vec3 N = oct_decode(texelFetch(u_gbuf_nr, px, 0).rg);
+    float cam_dist = length(eye - P);
+    if (cam_dist > 80.0) {
+        out_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    vec3 N = oct_decode(nr.rg);
     vec3 ref_up = (abs(N.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 T = normalize(cross(ref_up, N));
     vec3 B = cross(N, T);
 
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6;
+    float ortho_span = is_persp ? 1.0 : length(ubo.inv_view_proj[2].xyz);
+    float z_c = fast_view_z(depth, m23, m33, is_persp, ortho_span);
+    float sec_c = is_persp ? (cam_dist / max(z_c, 1e-4)) : 1.0;
+
+    vec4 cs_start = ubo.view_proj * vec4(P + N * 0.04, 1.0);
+
     float phi0 = ign_noise(gl_FragCoord.xy) * (2.0 * PI);
     float j2 = ign_noise(gl_FragCoord.xy + vec2(31.7, 17.3));
-    vec3 gi_acc = vec3(0.0);
+    vec2 dir_rot = vec2(cos(phi0), sin(phi0));
+    const float kGaC = -0.73736888;
+    const float kGaS =  0.67549029;
+    mediump vec3 gi_acc = vec3(0.0);
 
-    // 6 IGN-rotated cosine-weighted hemisphere rays x 8 steps (0.18m..3.50m — exact Metal v5 parity)
+    // 6 IGN-rotated cosine-weighted hemisphere rays x 8 clip-space steps reading L2-resident half-res HDR+Z
     for (int ray = 0; ray < 6; ray++) {
         float u1 = (float(ray) + j2) * (1.0 / 6.0);
-        float phi = float(ray) * GOLDEN_ANGLE + phi0;
         float sin_th = sqrt(clamp(u1, 0.08, 0.92));
         float cos_th = sqrt(max(1.0 - sin_th * sin_th, 0.0));
-        vec3 D = safe_normalize(T * (cos(phi) * sin_th) + B * (sin(phi) * sin_th) + N * cos_th, N);
+        vec3 D = safe_normalize(T * (dir_rot.x * sin_th) + B * (dir_rot.y * sin_th) + N * cos_th, N);
+        dir_rot = vec2(dir_rot.x * kGaC - dir_rot.y * kGaS, dir_rot.x * kGaS + dir_rot.y * kGaC);
 
+        vec4 cs_dir = ubo.view_proj * vec4(D, 0.0);
         float step_j = ign_noise(gl_FragCoord.xy + vec2(float(ray) * 7.3, 13.1));
         for (int s = 0; s < 8; s++) {
             float frac_s = (float(s) + 0.35 + 0.55 * step_j) * (1.0 / 8.0);
             float dist_m = mix(0.18, 3.50, frac_s * frac_s);
-            vec3 Q = P + N * 0.04 + D * dist_m;
-            vec4 qc = ubo.view_proj * vec4(Q, 1.0);
+            vec4 qc = cs_start + cs_dir * dist_m;
             if (qc.w <= 0.05) break;
             vec2 q_uv = rotate_ndc(qc.xy / qc.w, rot) * 0.5 + 0.5;
             if (q_uv.x < 0.0 || q_uv.x > 1.0 || q_uv.y < 0.0 || q_uv.y > 1.0) break;
 
-            float sd = texture(u_depth, q_uv).r;
-            if (sd >= 0.9999) continue;
-            vec3 Ps = reconstruct_world(q_uv, sd, rot);
-            float delta = length(Q - eye) - length(Ps - eye);
+            vec4 hz = texture(u_half_hz, q_uv);
+            if (hz.a >= 64000.0) continue;
+            float delta = is_persp
+                ? (qc.w - hz.a) * sec_c
+                : ((qc.z / qc.w) * ortho_span - hz.a);
             float thick = clamp(0.12 + 0.14 * dist_m, 0.12, 0.65);
             if (delta > 0.015 && delta < thick) {
-                vec3 hit_hdr = min(max(texture(u_hdr_color, q_uv).rgb, vec3(0.0)), vec3(8.0));
-                float d_att = 1.0 / (1.0 + dist_m * dist_m * 0.32);
+                mediump float d_att = 1.0 / (1.0 + dist_m * dist_m * 0.32);
                 vec2 e2 = min(q_uv, 1.0 - q_uv);
-                float ef = smoothstep(0.0, 0.06, min(e2.x, e2.y));
-                gi_acc += hit_hdr * (d_att * ef);
+                mediump float ef = smoothstep(0.0, 0.06, min(e2.x, e2.y));
+                gi_acc += hz.rgb * (d_att * ef);
                 break;
             }
         }

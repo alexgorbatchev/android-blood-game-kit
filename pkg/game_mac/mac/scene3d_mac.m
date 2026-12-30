@@ -14,9 +14,13 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "render_levels.h"
 #include "scene3d_water_msl.h"
+#include "sky_noise.h"
 
 #define SCENE3D_SHAPE_BOX        0u
 #define SCENE3D_SHAPE_SPHERE     1u
@@ -198,6 +202,8 @@ typedef struct CpuMesh {
     uint16_t *inds;
     uint32_t icount;
     float max_radius;
+    float min_xyz[3];
+    float max_xyz[3];
     uint64_t gen;
 } CpuMesh;
 
@@ -231,8 +237,12 @@ static uint64_t g_mac_shadow_hash = 0u;
 static bool g_mac_shadow_valid = false;
 static uint64_t g_mac_pt_shadow_hash = 0u;
 static bool g_mac_pt_shadow_valid = false;
+#define ENV_CUBE_PARTS 10u
 static uint64_t g_mac_env_hash = 0u;
+static uint64_t g_mac_env_static_hash = 0u;
 static bool g_mac_env_valid = false;
+static bool g_mac_env_water = false;
+static uint32_t g_mac_env_part = ENV_CUBE_PARTS;
 
 static uint64_t mac_fnv_bytes(uint64_t h, const void *ptr, size_t n) {
     const uint8_t *b = (const uint8_t *)ptr;
@@ -291,6 +301,19 @@ static uint64_t mac_pt_shadow_hash(const Scene3DPointLight *lights, uint32_t lig
         h = mac_fnv_bytes(h, &geom_shape, sizeof(geom_shape));
         h = mac_fnv_bytes(h, insts[i].quat, sizeof(float) * 4u);
         h = mac_fnv_bytes(h, insts[i].scale, sizeof(float) * 3u);
+    }
+    return h;
+}
+
+// Detects scene or time-of-day preset switches (everything static in the environment except cloud_time).
+static uint64_t mac_env_static_hash(const Scene3DAtmosphere *atmo, uint32_t light_count) {
+    uint64_t h = 14695981039346656037uLL;
+    Scene3DAtmosphere q = *atmo;
+    q.sky_params[2] = 0.0f;
+    h = mac_fnv_bytes(h, &q, sizeof(q));
+    h = mac_fnv_bytes(h, &light_count, sizeof(light_count));
+    for (uint32_t m = SCENE3D_FIRST_CUSTOM; m < SCENE3D_MAX_MESHES; m++) {
+        h = mac_fnv_bytes(h, &g_cpu_meshes[m].gen, sizeof(uint64_t));
     }
     return h;
 }
@@ -423,7 +446,15 @@ uint32_t game_render_upload_water_texture(uint32_t kind, uint32_t w, uint32_t h,
         t->w = w;
         t->h = h;
     }
-    for (size_t i = 0u; i < n; i++) t->half_rgba[i] = half_from_float(rgba[i]);
+    size_t i = 0u;
+#if defined(__aarch64__)
+    for (; i + 4u <= n; i += 4u) {
+        float32x4_t vf = vld1q_f32(rgba + i);
+        float16x4_t vh = vcvt_f16_f32(vf);
+        vst1_u16(t->half_rgba + i, vreinterpret_u16_f16(vh));
+    }
+#endif
+    for (; i < n; i++) t->half_rgba[i] = half_from_float(rgba[i]);
     t->gen = ++g_gen;
     return 1u;
 }
@@ -437,14 +468,25 @@ uint32_t game_render_upload_mesh(uint32_t slot, const Scene3DVertex *verts, size
     memcpy(vc, verts, vcount * sizeof(Scene3DVertex));
     memcpy(ic, indices, icount * sizeof(uint16_t));
     float max_r2 = 1.85f * 1.85f;
+    float bmin[3] = { vc[0].pos[0], vc[0].pos[1], vc[0].pos[2] };
+    float bmax[3] = { vc[0].pos[0], vc[0].pos[1], vc[0].pos[2] };
     for (size_t i = 0u; i < vcount; i++) {
         float x = vc[i].pos[0], y = vc[i].pos[1], z = vc[i].pos[2];
         float r2 = x * x + y * y + z * z;
         if (r2 > max_r2) max_r2 = r2;
+        if (x < bmin[0]) bmin[0] = x;
+        if (x > bmax[0]) bmax[0] = x;
+        if (y < bmin[1]) bmin[1] = y;
+        if (y > bmax[1]) bmax[1] = y;
+        if (z < bmin[2]) bmin[2] = z;
+        if (z > bmax[2]) bmax[2] = z;
     }
     free(g_cpu_meshes[slot].verts);
     free(g_cpu_meshes[slot].inds);
-    g_cpu_meshes[slot] = (CpuMesh){ vc, (uint32_t)vcount, ic, (uint32_t)icount, sqrtf(max_r2) * 1.05f, ++g_gen };
+    g_cpu_meshes[slot] = (CpuMesh){
+        vc, (uint32_t)vcount, ic, (uint32_t)icount, sqrtf(max_r2) * 1.05f,
+        { bmin[0], bmin[1], bmin[2] }, { bmax[0], bmax[1], bmax[2] }, ++g_gen
+    };
     return slot;
 }
 
@@ -483,6 +525,56 @@ static uint64_t mac_clock_ns(clockid_t clk) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t g_mac_gpu_time_ns = 0u;
+static uint32_t g_mac_gpu_supported = 0u;
+static id<MTLCounterSampleBuffer> g_ts_buf = nil;
+static int g_profile_mode = -1; // -1=uninit, 0=off, 1=on
+
+enum {
+    PROF_SHADOW = 0,
+    PROF_PT_SHADOW,
+    PROF_ENV_CUBE,
+    PROF_PREFILTER,
+    PROF_MIRROR,
+    PROF_MAIN,
+    PROF_SCENE_COPY,
+    PROF_WATER,
+    PROF_GTAO,
+    PROF_GTAO_BLUR,
+    PROF_SSR,
+    PROF_SSR_BLUR,
+    PROF_SSGI,
+    PROF_SSGI_BLUR,
+    PROF_BLOOM,
+    PROF_TONEMAP,
+    PROF_PASS_COUNT
+};
+
+static const char *const k_prof_names[PROF_PASS_COUNT] = {
+    "shadow", "pt_shadow", "env_cube", "prefilter",
+    "mirror", "main", "scene_copy", "water",
+    "gtao", "gtao_blur", "ssr", "ssr_blur",
+    "ssgi", "ssgi_blur", "bloom", "tonemap"
+};
+
+static bool mac_profile_enabled(void) {
+    if (g_profile_mode < 0) {
+        const char *e = getenv("SCENE3D_PROFILE");
+        g_profile_mode = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return g_profile_mode != 0;
+}
+
+static void mac_attach_ts(MTLRenderPassDescriptor *rp, NSUInteger start_idx, NSUInteger end_idx) {
+    if (!g_ts_buf) return;
+    MTLRenderPassSampleBufferAttachmentDescriptor *att = rp.sampleBufferAttachments[0];
+    att.sampleBuffer = g_ts_buf;
+    att.startOfVertexSampleIndex = MTLCounterDontSample;
+    att.endOfVertexSampleIndex = MTLCounterDontSample;
+    att.startOfFragmentSampleIndex = start_idx;
+    att.endOfFragmentSampleIndex = end_idx;
+}
+
 void game_host_telemetry(GameHostTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -499,7 +591,8 @@ void game_host_telemetry(GameHostTelemetry *out) {
     out->target_h = g_last_target_h;
     out->render_ms = g_last_render_ms;
     out->copy_ms = g_last_copy_ms;
-    out->gpu_supported = 0u;
+    out->gpu_time_ns = g_mac_gpu_time_ns;
+    out->gpu_supported = g_mac_gpu_supported;
     out->is_shared_route = 0u;
     out->msaa_samples = 1u;
 }
@@ -1123,21 +1216,25 @@ inline float ray_sphere_dist(float r0, float Vy, float R) {
     return max(-b + sqrt(disc), 0.0f);
 }
 
-// True 3D Volumetric Cumulus Density Field (cancellation-free local coords, multi-octave fractal cauliflower edges)
-inline float eval_cloud_3d(float3 rel_pos, float h_norm, float cov, float time, bool high_detail) {
+// True 3D Volumetric Cumulus Density Field backed by seamless 64^3 3D + 256^2 2D noise textures.
+inline float eval_cloud_3d_tex(
+    float3 rel_pos, float h_norm, float cov, float3 wind, bool high_detail,
+    texture3d<float> n3d, texture2d<float> n2d, sampler samp, thread float &out_weather
+) {
     float h_prof = smoothstep(0.0f, 0.16f, h_norm) * smoothstep(1.0f, 0.52f, h_norm);
     if (h_prof <= 0.002f) return 0.0f;
 
-    float3 wind = float3(time * 42.0f, 0.0f, time * 16.0f);
     float2 wp_xz = (rel_pos.xz + wind.xz) * 0.000145f;
-    float w_base = fbm4(wp_xz);
-    float w_ridge = 1.0f - abs(vnoise2(wp_xz * 2.15f + float2(7.3f, -4.1f)) * 2.0f - 1.0f);
+    float w_base = n2d.sample(samp, wp_xz * 0.125f, level(0.0f)).r;
+    float w_ridge = n2d.sample(samp, (wp_xz * 2.15f + float2(7.3f, -4.1f)) * 0.0625f, level(0.0f)).g;
     float weather = w_base * 0.68f + w_ridge * 0.32f;
+    out_weather = weather;
 
-    float3 p3 = (rel_pos + wind) * float3(0.00038f, 0.00052f, 0.00038f);
     float thresh = mix(0.64f, 0.32f, cov);
     if (weather * 0.56f + 0.385f <= thresh) return 0.0f;
-    float base_n = fbm3_3d(p3);
+
+    float3 p3 = (rel_pos + wind) * float3(0.00038f, 0.00052f, 0.00038f);
+    float base_n = n3d.sample(samp, p3 * 0.25f, level(0.0f)).r;
     float base_shape = clamp((weather * 0.56f + base_n * 0.44f - thresh) / max(1.0f - thresh, 0.18f), 0.0f, 1.0f);
     base_shape *= h_prof;
     if (base_shape <= 0.01f) return 0.0f;
@@ -1146,13 +1243,53 @@ inline float eval_cloud_3d(float3 rel_pos, float h_norm, float cov, float time, 
         return clamp(base_shape * 1.45f, 0.0f, 1.0f);
     }
 
-    // 1-octave crisp 3D Worley billow carve for fast mobile FPS + clean cauliflower cumulus edges
     float3 q = p3 * 3.45f + float3(base_n * 0.40f);
-    float w0 = 1.0f - worley3(q);
+    float w0 = n3d.sample(samp, q * 0.125f, level(0.0f)).g;
     float d = remap01(base_shape, 0.34f * (1.0f - w0) * (1.0f - base_shape * 0.25f), 0.76f);
-    float wisps = vnoise3(p3 * 5.2f + float3(w0 * 0.55f));
+    float wisps = n3d.sample(samp, (p3 * 5.2f + float3(w0 * 0.55f)) * 0.0625f, level(0.0f)).b;
     d = clamp((d - (1.0f - wisps) * 0.06f * (1.0f - d)) * 1.38f, 0.0f, 1.0f);
     return d * d * (3.0f - 2.0f * d);
+}
+
+// Fast 1-fetch light-march cloud density reusing primary-step weather envelope.
+inline float eval_cloud_light_tex(
+    float3 rel_pos, float h_norm, float cov, float3 wind, float weather,
+    texture3d<float> n3d, sampler samp
+) {
+    float h_prof = smoothstep(0.0f, 0.16f, h_norm) * smoothstep(1.0f, 0.52f, h_norm);
+    if (h_prof <= 0.002f) return 0.0f;
+    float thresh = mix(0.64f, 0.32f, cov);
+    float3 p3 = (rel_pos + wind) * float3(0.00038f, 0.00052f, 0.00038f);
+    float base_n = n3d.sample(samp, p3 * 0.25f, level(0.0f)).r;
+    float base_shape = clamp((weather * 0.56f + base_n * 0.44f - thresh) / max(1.0f - thresh, 0.18f), 0.0f, 1.0f) * h_prof;
+    return clamp(base_shape * 1.45f, 0.0f, 1.0f);
+}
+
+// Texture-backed 4-cascade distant ocean wave height (identical spatial scales to analytical version).
+inline float eval_ocean_wave_h_tex(float2 p, float t, float detail_fade, texture2d<float> n2d, sampler samp) {
+    const float2x2 r0 = float2x2(float2( 0.9205f,  0.3907f), float2(-0.3907f,  0.9205f));
+    const float2x2 r1 = float2x2(float2( 0.3256f,  0.9455f), float2(-0.9455f,  0.3256f));
+    const float2x2 r2 = float2x2(float2( 0.6561f, -0.7547f), float2( 0.7547f,  0.6561f));
+    const float2x2 r3 = float2x2(float2(-0.4695f,  0.8829f), float2(-0.8829f, -0.4695f));
+
+    float2 p0 = (r0 * p) * float2(0.85f, 1.38f) + float2(t * 0.14f, -t * 0.09f);
+    float2 p1 = (r1 * p) * float2(1.48f, 2.30f) + float2(-t * 0.19f, t * 0.16f);
+    float2 p3 = (r3 * p) * float2(5.60f, 8.40f) + float2(-t * 0.44f, t * 0.36f);
+
+    float c0 = n2d.sample(samp, p0 * 0.125f, level(0.0f)).r;
+    float c1_cell = n2d.sample(samp, (p1 * 0.92f + float2(c0 * 0.45f, -c0 * 0.35f)) * 0.0625f, level(0.0f)).b;
+    float c1 = c1_cell * 0.55f + n2d.sample(samp, p1 * (1.15f * 0.125f), level(0.0f)).a * 0.45f;
+    float c2 = 0.0f;
+    if (detail_fade > 0.01f) {
+        float2 p2 = (r2 * p) * float2(2.75f, 4.10f) + float2(t * 0.27f, t * 0.21f);
+        c2 = n2d.sample(samp, (p2 + float2(c1 * 0.35f, -c0 * 0.30f)) * 0.125f, level(0.0f)).a;
+    }
+    float c3 = n2d.sample(samp, p3 * 0.125f, level(0.0f)).a;
+
+    return c0 * 0.50f
+         + c1 * 0.27f * mix(0.35f, 1.0f, detail_fade)
+         + c2 * 0.14f * detail_fade
+         + c3 * 0.09f * mix(0.25f, 1.0f, detail_fade);
 }
 
 inline float3 eval_point_air_scatter(float3 eye, float3 view_dir, float max_dist, constant FrameUbo &ubo, float sun_int) {
@@ -1171,9 +1308,7 @@ inline float3 eval_point_air_scatter(float3 eye, float3 view_dir, float max_dist
         if (d2 > pr.w * pr.w) continue;
         float d_perp = sqrt(d2);
         float s = sqrt(d2 + 0.07f);
-        float a0 = atan((0.0f - t_c) / s);
-        float a1 = atan((max_dist - t_c) / s);
-        float integral = max(a1 - a0, 0.0f) / max(s, 0.14f);
+        float integral = max(atan2(max_dist * s, s * s + t_c * (t_c - max_dist)), 0.0f) / max(s, 0.14f);
         float env = exp(-d_perp * 2.65f);
         acc += ci.rgb * (ci.w * integral * env * 0.0072f * night_boost);
     }
@@ -1187,22 +1322,24 @@ inline float D_GGX(float NdotH, float roughness) {
     return a2 / max(kPi * denom * denom, 1e-6f);
 }
 
-inline float G_SchlickGGX(float NdotX, float k) {
-    return NdotX / max(NdotX * (1.0f - k) + k, 1e-6f);
-}
-
-inline float G_Smith(float NdotV, float NdotL, float roughness) {
+// Combined G_Smith / (4 * NdotV * NdotL): cancels NdotV * NdotL identically
+inline float Vis_SchlickGGX(float NdotV, float NdotL, float roughness) {
     float r = roughness + 1.0f;
-    float k = (r * r) / 8.0f;
-    return G_SchlickGGX(NdotV, k) * G_SchlickGGX(NdotL, k);
+    float k = (r * r) * 0.125f;
+    float one_m_k = 1.0f - k;
+    return 0.25f / max((NdotV * one_m_k + k) * (NdotL * one_m_k + k), 1e-6f);
 }
 
 inline float3 F_Schlick(float cosTheta, float3 F0) {
-    return F0 + (1.0f - F0) * pow(clamp(1.0f - cosTheta, 0.0f, 1.0f), 5.0f);
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t2 = t * t;
+    return F0 + (1.0f - F0) * (t2 * t2 * t);
 }
 
 inline float3 F_SchlickRoughness(float cosTheta, float3 F0, float roughness) {
-    return F0 + (max(float3(1.0f - roughness), F0) - F0) * pow(clamp(1.0f - cosTheta, 0.0f, 1.0f), 5.0f);
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t2 = t * t;
+    return F0 + (max(float3(1.0f - roughness), F0) - F0) * (t2 * t2 * t);
 }
 
 inline float compute_spec_ao(float NdotV, float ao, float roughness) {
@@ -1222,12 +1359,12 @@ inline float3 eval_pbr_light(
     float HdotV = max(dot(H, V), 0.0f);
 
     float D = D_GGX(NdotH, roughness);
-    float G = G_Smith(NdotV, NdotL, roughness);
+    float Vis = Vis_SchlickGGX(NdotV, NdotL, roughness);
     float3 F = F_Schlick(HdotV, F0);
 
-    float3 spec_brdf = min((D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f), float3(12.0f)) * spec_scale;
+    float3 spec_brdf = min((D * Vis) * F, float3(12.0f)) * spec_scale;
     float3 kD = (float3(1.0f) - F) * (1.0f - metallic);
-    return (kD * albedo / kPi + spec_brdf) * radiance * NdotL;
+    return (kD * albedo * (1.0f / kPi) + spec_brdf) * (radiance * NdotL);
 }
 
 // Brian Karis Representative-Point Sphere Area Light PBR evaluation (broad molten specular ribbons on columns)
@@ -1243,7 +1380,7 @@ inline float3 eval_pbr_sphere_point_light(
         float3 H_d = safe_normalize(pL + V, N);
         float3 F_d = F_Schlick(max(dot(H_d, V), 0.0f), F0);
         float3 kD = (float3(1.0f) - F_d) * (1.0f - metallic);
-        diff = (kD * albedo / kPi) * NdotL_d;
+        diff = (kD * albedo * (1.0f / kPi)) * NdotL_d;
     }
 
     float3 centerToRay = dot(to_l, R) * R - to_l;
@@ -1258,20 +1395,43 @@ inline float3 eval_pbr_sphere_point_light(
         float NdotH = max(dot(N, H_s), 0.0f);
         float HdotV = max(dot(H_s, V), 0.0f);
         float D = D_GGX(NdotH, alpha_prime);
-        float G = G_Smith(NdotV, NdotL_s, alpha_prime);
+        float Vis = Vis_SchlickGGX(NdotV, NdotL_s, alpha_prime);
         float3 F_s = F_Schlick(HdotV, F0);
-        float3 spec_brdf = min((D * G * F_s) / max(4.0f * NdotV * NdotL_s, 1e-4f), float3(12.0f));
+        float3 spec_brdf = min((D * Vis) * F_s, float3(12.0f));
         spec = spec_brdf * NdotL_s;
     }
     return (diff + spec) * radiance;
 }
 
 inline float3 eval_foliage_sss(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float sh) {
-    float wrap_ndl = max((dot(N, L) + 0.38f) / 1.38f, 0.0f);
-    float back = pow(clamp(dot(V, -L), 0.0f, 1.0f), 3.0f);
+    float wrap_ndl = max((dot(N, L) + 0.38f) * (1.0f / 1.38f), 0.0f);
+    float bv = clamp(dot(V, -L), 0.0f, 1.0f);
+    float back = bv * bv * bv;
     float3 sss_tint = albedo * float3(1.38f, 1.48f, 0.52f);
     return sss_tint * radiance * (0.20f * wrap_ndl * sh + 0.68f * back * mix(0.28f, 1.0f, sh));
 }
+
+constant float2 kVogel8[8] = {
+    float2(+0.250000f, +0.000000f), float2(-0.319290f, +0.292496f), float2(+0.048872f, -0.556877f), float2(+0.402444f, +0.524918f),
+    float2(-0.738535f, -0.130636f), float2(+0.699605f, -0.445031f), float2(-0.234004f, +0.870484f), float2(-0.446271f, -0.859268f)
+};
+
+constant float2 kVogel16[16] = {
+    float2(+0.125000f, +0.125000f), float2(-0.305893f, -0.013397f), float2(+0.302874f, -0.254002f), float2(-0.061236f, +0.463681f),
+    float2(-0.303949f, -0.434586f), float2(+0.572318f, +0.127287f), float2(-0.552244f, +0.318240f), float2(+0.206498f, -0.652770f),
+    float2(+0.307317f, +0.660913f), float2(-0.711537f, -0.295745f), float2(+0.761613f, -0.276036f), float2(-0.392587f, +0.751416f),
+    float2(-0.227377f, -0.854137f), float2(+0.773834f, +0.494905f), float2(-0.937821f, +0.163529f), float2(+0.600760f, -0.779639f)
+};
+
+constant float2 kVogel12[12] = {
+    float2(+0.204124f, +0.000000f), float2(-0.260699f, +0.238822f), float2(+0.039904f, -0.454688f), float2(+0.328595f, +0.428593f),
+    float2(-0.603011f, -0.106664f), float2(+0.571225f, -0.363367f), float2(-0.191064f, +0.710747f), float2(-0.364379f, -0.701590f),
+    float2(+0.790557f, +0.288710f), float2(-0.822442f, +0.339492f), float2(+0.396472f, -0.847237f), float2(+0.292982f, +0.934074f)
+};
+
+constant float2 kVogel4[4] = {
+    float2(+0.353553f, +0.000000f), float2(-0.451544f, +0.413652f), float2(+0.069116f, -0.787542f), float2(+0.569142f, +0.742346f)
+};
 
 // Pass 1: Contact-hardening PCSS (8-tap Vogel blocker search + 16-tap rotated Vogel PCF)
 inline float sample_shadow_pcss(
@@ -1288,11 +1448,13 @@ inline float sample_shadow_pcss(
     float receiver_z = proj.z - bias;
     float2 texel = 1.0f / float2(shadow_map.get_width(), shadow_map.get_height());
     float angle = ign_noise(frag_xy) * (2.0f * kPi);
+    float ca = cos(angle);
+    float sa = sin(angle);
 
     if ((flags & 2u) != 0u) {
         // Four samples on a ring that turns from pixel to pixel, always equally soft.
         float lit = 0.0f;
-        float2 arm = float2(cos(angle), sin(angle)) * 1.4f;
+        float2 arm = float2(ca, sa) * 1.4f;
         for (int i = 0; i < 4; i++) {
             lit += (receiver_z <= shadow_map.sample(shadow_samp, uv + arm * texel)) ? 0.25f : 0.0f;
             arm = float2(-arm.y, arm.x);
@@ -1301,15 +1463,13 @@ inline float sample_shadow_pcss(
         return mix(1.0f, lit, smoothstep(0.0f, 0.03f, min(rim.x, rim.y)));
     }
 
-    // 8-tap rotated Vogel-disk blocker search
+    // 8-tap rotated Vogel-disk blocker search (precomputed table, 1 sin/cos total)
     float blocker_sum = 0.0f;
     float blocker_cnt = 0.0f;
     float2 search_rad = texel * 5.5f;
+    float2x2 rot_s = float2x2(float2(ca * search_rad.x, sa * search_rad.y), float2(-sa * search_rad.x, ca * search_rad.y));
     for (int i = 0; i < 8; i++) {
-        float r = sqrt((float(i) + 0.5f) * (1.0f / 8.0f));
-        float th = float(i) * kGoldenAngle + angle;
-        float2 off = float2(cos(th), sin(th)) * r * search_rad;
-        float d = shadow_map.sample(shadow_samp, uv + off);
+        float d = shadow_map.sample(shadow_samp, uv + rot_s * kVogel8[i]);
         if (d < receiver_z) {
             blocker_sum += d;
             blocker_cnt += 1.0f;
@@ -1321,15 +1481,12 @@ inline float sample_shadow_pcss(
     float avg_blocker = blocker_sum / blocker_cnt;
     float penumbra = clamp(((receiver_z - avg_blocker) / max(avg_blocker, 0.06f)) * 18.0f, 0.70f, 4.4f);
     float2 filter_rad = texel * penumbra;
+    float2x2 rot_f = float2x2(float2(ca * filter_rad.x, sa * filter_rad.y), float2(-sa * filter_rad.x, ca * filter_rad.y));
 
     // 16-tap rotated Vogel-disk PCF
     float vis = 0.0f;
-    float angle2 = angle + 0.785398f;
     for (int i = 0; i < 16; i++) {
-        float r = sqrt((float(i) + 0.5f) * (1.0f / 16.0f));
-        float th = float(i) * kGoldenAngle + angle2;
-        float2 off = float2(cos(th), sin(th)) * r * filter_rad;
-        float d = shadow_map.sample(shadow_samp, uv + off);
+        float d = shadow_map.sample(shadow_samp, uv + rot_f * kVogel16[i]);
         vis += (receiver_z <= d) ? 1.0f : 0.0f;
     }
     float shadow = vis * (1.0f / 16.0f);
@@ -1367,23 +1524,29 @@ inline float sample_point_shadow_pcf12(
     float z_ref = (far_p * (sz_biased - near_p)) / max((far_p - near_p) * sz_biased, 1e-5f);
 
     float angle = ign_noise(frag_xy + float2(float(light_idx) * 19.3f, 7.1f)) * (2.0f * kPi);
-    float tile_tex = 1.0f / 384.0f;
-    float lo_uv = 0.5f * tile_tex;
-    float hi_uv = 1.0f - lo_uv;
-    float pcf_rad = tile_tex * mix(0.55f, 2.20f, clamp(sz / 7.5f, 0.0f, 1.0f));
+    float ca = cos(angle);
+    float sa = sin(angle);
+    float2 tile_size = float2(1.0f / 6.0f, 0.25f);
+    float2 tile_min = float2(float(face), float(light_idx)) * tile_size;
+    float2 base_uv = tile_min + float2(u, v) * tile_size;
+    float2 tile_tex = float2(1.0f / 2304.0f, 1.0f / 1536.0f);
+    float2 clamp_lo = tile_min + tile_tex * 0.5f;
+    float2 clamp_hi = tile_min + tile_size - tile_tex * 0.5f;
+    float2 pcf_rad = tile_tex * mix(0.55f, 2.20f, clamp(sz * (1.0f / 7.5f), 0.0f, 1.0f));
+    float2x2 rot_p = float2x2(float2(ca * pcf_rad.x, sa * pcf_rad.y), float2(-sa * pcf_rad.x, ca * pcf_rad.y));
     float vis = 0.0f;
-    int taps = simple ? 4 : 12;
-    for (int i = 0; i < taps; i++) {
-        float r = sqrt((float(i) + 0.5f) / float(taps));
-        float theta = float(i) * kGoldenAngle + angle;
-        float2 ro = float2(cos(theta), sin(theta)) * (r * pcf_rad);
-        float tu = clamp(u + ro.x, lo_uv, hi_uv);
-        float tv = clamp(v + ro.y, lo_uv, hi_uv);
-        float2 auv = float2((float(face) + tu) * (1.0f / 6.0f), (float(light_idx) + tv) * 0.25f);
-        float sd = pt_atlas.sample(shadow_samp, auv);
+    if (simple) {
+        for (int i = 0; i < 4; i++) {
+            float sd = pt_atlas.sample(shadow_samp, clamp(base_uv + rot_p * kVogel4[i], clamp_lo, clamp_hi));
+            vis += (z_ref <= sd) ? 1.0f : 0.0f;
+        }
+        return vis * 0.25f;
+    }
+    for (int i = 0; i < 12; i++) {
+        float sd = pt_atlas.sample(shadow_samp, clamp(base_uv + rot_p * kVogel12[i], clamp_lo, clamp_hi));
         vis += (z_ref <= sd) ? 1.0f : 0.0f;
     }
-    return vis / float(taps);
+    return vis * (1.0f / 12.0f);
 }
 
 inline float3 eval_sky_reflection(
@@ -1468,11 +1631,11 @@ inline float eval_ocean_wave_h(float2 p, float t, float detail_fade) {
          + c3 * 0.09f * mix(0.25f, 1.0f, detail_fade);
 }
 
-// Derivative-Free Triplanar Height-Map PBR Array Sampling (512x512x8, 8x Aniso, ZERO Mesh Tangents, ZERO dfdx/dfdy!)
+// Derivative-Free Triplanar Height-Map PBR Array Sampling (512x512x8, precomputed dh/du in .r & dh/dv in .a!)
 struct PbrTriSample {
     float3 albedo;
-    float3 ormh;       // .r = height, .g = roughness, .b = micro-AO
-    float3 world_grad; // exact 3-tap height gradient in world space
+    float3 ormh;       // .r = unused, .g = roughness, .b = micro-AO
+    float3 world_grad; // precomputed height gradient in world space (1 fetch per axis instead of 3)
 };
 
 inline PbrTriSample sample_pbr_triplanar(
@@ -1481,15 +1644,16 @@ inline PbrTriSample sample_pbr_triplanar(
     texture2d_array<float> pbr_ormh_arr,
     sampler pbr_samp, bool simple
 ) {
-    float3 an = abs(geom_N);
-    float3 w = pow(max(an, float3(1e-4f)), float3(4.0f));
+    float3 an = max(abs(geom_N), float3(1e-4f));
+    float3 w = an * an;
+    w = w * w;
     w /= max(w.x + w.y + w.z, 1e-5f);
     if (simple) {
         // Only the texture that faces the surface most.
         w = (w.x > w.y && w.x > w.z) ? float3(1.0f, 0.0f, 0.0f) : (w.y > w.z ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f));
     }
 
-    const float du = 1.0f / 512.0f;
+    const float kGradZero = 128.0f / 255.0f;
     float3 alb = float3(0.0f);
     float3 ormh = float3(0.0f);
     float3 grad = float3(0.0f);
@@ -1497,32 +1661,26 @@ inline PbrTriSample sample_pbr_triplanar(
     if (w.x > 0.01f) {
         float2 uv = float2(wp.z, -wp.y) * scale;
         float3 a = pbr_albedo_arr.sample(pbr_samp, uv, layer).rgb;
-        float3 o = pbr_ormh_arr.sample(pbr_samp, uv, layer).rgb;
-        float hx = pbr_ormh_arr.sample(pbr_samp, uv + float2(du, 0.0f), layer).r;
-        float hy = pbr_ormh_arr.sample(pbr_samp, uv + float2(0.0f, du), layer).r;
+        float4 o = pbr_ormh_arr.sample(pbr_samp, uv, layer);
         alb  += a * w.x;
-        ormh += o * w.x;
-        grad += float3(0.0f, -(hy - o.r), hx - o.r) * w.x;
+        ormh += o.rgb * w.x;
+        grad += float3(0.0f, -(o.a - kGradZero), o.r - kGradZero) * w.x;
     }
     if (w.y > 0.01f) {
         float2 uv = float2(wp.x, wp.z) * scale;
         float3 a = pbr_albedo_arr.sample(pbr_samp, uv, layer).rgb;
-        float3 o = pbr_ormh_arr.sample(pbr_samp, uv, layer).rgb;
-        float hx = pbr_ormh_arr.sample(pbr_samp, uv + float2(du, 0.0f), layer).r;
-        float hy = pbr_ormh_arr.sample(pbr_samp, uv + float2(0.0f, du), layer).r;
+        float4 o = pbr_ormh_arr.sample(pbr_samp, uv, layer);
         alb  += a * w.y;
-        ormh += o * w.y;
-        grad += float3(hx - o.r, 0.0f, hy - o.r) * w.y;
+        ormh += o.rgb * w.y;
+        grad += float3(o.r - kGradZero, 0.0f, o.a - kGradZero) * w.y;
     }
     if (w.z > 0.01f) {
         float2 uv = float2(wp.x, -wp.y) * scale;
         float3 a = pbr_albedo_arr.sample(pbr_samp, uv, layer).rgb;
-        float3 o = pbr_ormh_arr.sample(pbr_samp, uv, layer).rgb;
-        float hx = pbr_ormh_arr.sample(pbr_samp, uv + float2(du, 0.0f), layer).r;
-        float hy = pbr_ormh_arr.sample(pbr_samp, uv + float2(0.0f, du), layer).r;
+        float4 o = pbr_ormh_arr.sample(pbr_samp, uv, layer);
         alb  += a * w.z;
-        ormh += o * w.z;
-        grad += float3(hx - o.r, -(hy - o.r), 0.0f) * w.z;
+        ormh += o.rgb * w.z;
+        grad += float3(o.r - kGradZero, -(o.a - kGradZero), 0.0f) * w.z;
     }
 
     PbrTriSample out_s;
@@ -1660,10 +1818,14 @@ inline void eval_procedural_material(
         float horiz_mask = smoothstep(0.68f, 0.92f, N.y);
         float fnt_dist = length(wp.xz);
         float range_mask = (fnt_dist < 3.55f) ? (smoothstep(3.65f, 2.55f, fnt_dist) * horiz_mask) : 0.0f;
-        float puddle_noise = fbm3_2d(wp.xz * 0.48f + float2(4.7f, -2.3f)) * 1.142857f
-                           + smoothstep(3.55f, 2.45f, fnt_dist) * 0.16f;
-        float puddle_mask = smoothstep(0.74f, 0.80f, puddle_noise) * range_mask;
-        float damp_rim = smoothstep(0.66f, 0.76f, puddle_noise) * range_mask;
+        float puddle_mask = 0.0f;
+        float damp_rim = 0.0f;
+        if (range_mask > 0.001f) {
+            float puddle_noise = fbm3_2d(wp.xz * 0.48f + float2(4.7f, -2.3f)) * 1.142857f
+                               + smoothstep(3.55f, 2.45f, fnt_dist) * 0.16f;
+            puddle_mask = smoothstep(0.74f, 0.80f, puddle_noise) * range_mask;
+            damp_rim = smoothstep(0.66f, 0.76f, puddle_noise) * range_mask;
+        }
 
         // Weathered limestone roughness breakup (0.46..0.86); localized splash puddles drop to 0.055 & wet albedo
         float r_mix = clamp(0.32f * (1.0f - grain) + 0.28f * grit + 0.20f * wear_patch + 0.20f * prnd, 0.0f, 1.0f);
@@ -1808,6 +1970,9 @@ inline void eval_procedural_material(
 }
 
 // Scanned CC0 Photogrammetry PBR Material Evaluator (512x512x8 Hardware-Mipmapped 2D Arrays, Procedural Fallback)
+// Specialization mode: 0 = full, 1 = simple lit (MAT_DEFAULT), 2 = unlit, 3 = lit PBR excluding MAT_WATER, 4 = scanned PBR only
+constant uint kPipeMode [[function_constant(0)]];
+
 inline void eval_pbr_material(
     uint mat_id, float3 wp, float cam_dist, float cloud_time, float emissive,
     uint pbr_layer_mask,
@@ -1888,10 +2053,14 @@ inline void eval_pbr_material(
         float horiz_mask = smoothstep(0.68f, 0.92f, N.y);
         float fnt_dist = length(wp.xz);
         float range_mask = (fnt_dist < 3.55f) ? (smoothstep(3.65f, 2.55f, fnt_dist) * horiz_mask) : 0.0f;
-        float puddle_noise = fbm3_2d(wp.xz * 0.48f + float2(4.7f, -2.3f)) * 1.142857f
-                           + smoothstep(3.55f, 2.45f, fnt_dist) * 0.16f;
-        float puddle_mask = smoothstep(0.74f, 0.80f, puddle_noise) * range_mask;
-        float damp_rim = smoothstep(0.66f, 0.76f, puddle_noise) * range_mask;
+        float puddle_mask = 0.0f;
+        float damp_rim = 0.0f;
+        if (range_mask > 0.001f) {
+            float puddle_noise = fbm3_2d(wp.xz * 0.48f + float2(4.7f, -2.3f)) * 1.142857f
+                               + smoothstep(3.55f, 2.45f, fnt_dist) * 0.16f;
+            puddle_mask = smoothstep(0.74f, 0.80f, puddle_noise) * range_mask;
+            damp_rim = smoothstep(0.66f, 0.76f, puddle_noise) * range_mask;
+        }
 
         float dry_rough = clamp(mix(0.38f, 0.88f, s.ormh.g), 0.38f, 0.88f);
         albedo *= mix(1.0f, 0.48f, damp_rim);
@@ -1988,7 +2157,9 @@ inline void eval_pbr_material(
         return;
     }
 
-    eval_procedural_material(mat_id, wp, cam_dist, cloud_time, emissive, N, albedo, roughness, metallic, F0);
+    if (kPipeMode != 4u) {
+        eval_procedural_material(mat_id, wp, cam_dist, cloud_time, emissive, N, albedo, roughness, metallic, F0);
+    }
 }
 
 // --- Fullscreen Quad / Sky Vertex Shaders ---
@@ -2011,7 +2182,10 @@ vertex FsQuadOut fs_quad_vs(uint vid [[vertex_id]]) {
 // --- Pass 3 & Pass 4: Linear HDR Procedural Sky + 3D Raymarched Volumetric Cumulus Clouds + Moon + Stars ---
 fragment MainFsOut sky_fs(
     SkyVsOut in [[stage_in]],
-    constant FrameUbo &ubo [[buffer(2)]]
+    constant FrameUbo &ubo [[buffer(2)]],
+    texture3d<float> sky_noise_3d [[texture(13)]],
+    texture2d<float> sky_noise_2d [[texture(14)]],
+    sampler sky_noise_samp [[sampler(4)]]
 ) {
     float4 p0 = ubo.inv_view_proj * float4(in.ndc, 0.0f, 1.0f);
     float4 p1 = ubo.inv_view_proj * float4(in.ndc, 0.9f, 1.0f);
@@ -2076,7 +2250,6 @@ fragment MainFsOut sky_fs(
         sky = mix(sky_at_horizon, ground_col, smoothstep(0.0f, -0.22f, V.y));
     }
 
-    float3 stars = eval_stars(V, star_vis, cloud_time);
     float3 celestial = float3(0.0f);
     float lunar_halo = 0.0f;
     float moon_disc_mask = 0.0f;
@@ -2088,14 +2261,17 @@ fragment MainFsOut sky_fs(
         float sdot_pos = max(sdot, 0.0f);
         float above = smoothstep(-0.04f, 0.03f, V.y);
         float mie_hg = hg_phase(sdot, 0.88f) * 0.065f;
-        float mie_corona = pow(sdot_pos, 1200.0f) * 3.2f + pow(sdot_pos, 160.0f) * 0.24f;
+        float mie_corona = (sdot_pos > 0.98f ? pow(sdot_pos, 1200.0f) * 3.2f : 0.0f)
+                         + (sdot_pos > 0.90f ? pow(sdot_pos, 160.0f) * 0.24f : 0.0f);
         float sun_disc = smoothstep(sun_cos - 0.000040f, sun_cos + 0.000018f, sdot);
         sky += sun_col * (mie_hg + mie_corona) * clamp(sun_int, 0.0f, 2.5f) * above;
         celestial += sun_col * (sun_disc * 20.0f * clamp(sun_int, 0.45f, 2.2f)) * above;
 
         float sdot_h = dot(V_horiz, sun_dir);
         float sdot_h_pos = max(sdot_h, 0.0f);
-        float mie_h = hg_phase(sdot_h, 0.88f) * 0.065f + pow(sdot_h_pos, 1200.0f) * 3.2f + pow(sdot_h_pos, 160.0f) * 0.24f;
+        float mie_h = hg_phase(sdot_h, 0.88f) * 0.065f
+                    + (sdot_h_pos > 0.98f ? pow(sdot_h_pos, 1200.0f) * 3.2f : 0.0f)
+                    + (sdot_h_pos > 0.90f ? pow(sdot_h_pos, 160.0f) * 0.24f : 0.0f);
         sky_at_horizon += sun_col * (mie_h * clamp(sun_int, 0.0f, 2.5f) * smoothstep(-0.04f, 0.03f, 0.0f));
     }
 
@@ -2104,11 +2280,13 @@ fragment MainFsOut sky_fs(
         float mdot = dot(V, moon_dir);
         float mdot_pos = max(mdot, 0.0f);
         float above_m = smoothstep(-0.03f, 0.03f, V.y);
-        lunar_halo = (pow(mdot_pos, 900.0f) * 0.16f + pow(mdot_pos, 3800.0f) * 0.42f) * moon_int;
+        lunar_halo = ((mdot_pos > 0.97f ? pow(mdot_pos, 900.0f) * 0.16f : 0.0f)
+                    + (mdot_pos > 0.99f ? pow(mdot_pos, 3800.0f) * 0.42f : 0.0f)) * moon_int;
         sky += moon_col * lunar_halo * above_m;
 
         float mdot_h = max(dot(V_horiz, moon_dir), 0.0f);
-        float lhalo_h = (pow(mdot_h, 900.0f) * 0.16f + pow(mdot_h, 3800.0f) * 0.42f) * moon_int;
+        float lhalo_h = ((mdot_h > 0.97f ? pow(mdot_h, 900.0f) * 0.16f : 0.0f)
+                       + (mdot_h > 0.99f ? pow(mdot_h, 3800.0f) * 0.42f : 0.0f)) * moon_int;
         sky_at_horizon += moon_col * (lhalo_h * smoothstep(-0.03f, 0.03f, 0.0f));
 
         float moon_cos = 0.999935f;
@@ -2180,14 +2358,17 @@ fragment MainFsOut sky_fs(
         const float l_dists[4] = { 85.0f, 230.0f, 510.0f, 1020.0f };
         const float l_ws[4]    = { 110.0f, 195.0f, 345.0f, 590.0f };
 
+        float3 wind = float3(cloud_time * 42.0f, 0.0f, cloud_time * 16.0f);
         for (int s = 0; s < kSteps; s++) {
             float t_cur = t_start + (float(s) + jitter) * dt;
             float3 rel_pos = V * t_cur;
             float alt = 10.0f + rel_pos.y + (t_cur * t_cur) * inv_2R;
             float h_norm = clamp((alt - h_base) * inv_h_span, 0.0f, 1.0f);
-            float d = eval_cloud_3d(rel_pos, h_norm, cloud_cov, cloud_time, !is_cubemap_pass);
+            float weather_s = 0.0f;
+            float d = eval_cloud_3d_tex(rel_pos, h_norm, cloud_cov, wind, !is_cubemap_pass,
+                sky_noise_3d, sky_noise_2d, sky_noise_samp, weather_s);
             if (d > 0.002f) {
-                // 4-step directional light march toward sun/moon (stronger 0.0036 self-shadowing)
+                // 4-step directional light march toward sun/moon (reuses primary-step weather envelope)
                 float tau = 0.0f;
                 for (int ls = 0; ls < 4; ls += simple ? 2 : 1) {
                     float3 l_rel = rel_pos + dom_dir * l_dists[ls];
@@ -2195,7 +2376,8 @@ fragment MainFsOut sky_fs(
                     float l_alt = 10.0f + l_rel.y + l_r2 * inv_2R;
                     float l_h = clamp((l_alt - h_base) * inv_h_span, 0.0f, 1.0f);
                     if (l_h < 0.995f) {
-                        tau += eval_cloud_3d(l_rel, l_h, cloud_cov, cloud_time, false) * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0f)) * 0.0036f;
+                        tau += eval_cloud_light_tex(l_rel, l_h, cloud_cov, wind, weather_s, sky_noise_3d, sky_noise_samp)
+                             * (l_ws[ls] + (simple ? l_ws[ls + 1] : 0.0f)) * 0.0036f;
                     }
                 }
                 // Beer-Powder multiple scattering + multi-scatter octave + dual-lobe HG + 1.45x silver lining
@@ -2231,10 +2413,12 @@ fragment MainFsOut sky_fs(
         }
     }
 
-    // 100% cloud-occluded stars (zero stars ever poking through clouds), plus lunar halo/disc masking
+    // 100% cloud-occluded stars (skip evaluation entirely when obscured by clouds or daytime)
     float cloud_clear = smoothstep(0.06f, 0.0f, cloud_alpha);
     float star_mask = cloud_clear * (1.0f - clamp(lunar_halo * 2.5f, 0.0f, 1.0f)) * (1.0f - moon_disc_mask);
-    sky += stars * star_mask;
+    if (star_vis > 0.005f && star_mask > 0.001f && V.y > 0.01f) {
+        sky += eval_stars(V, star_vis, cloud_time) * star_mask;
+    }
     sky += celestial * (1.0f - cloud_alpha * 0.90f);
     sky = mix(sky, cloud_col, cloud_alpha);
 
@@ -2257,23 +2441,27 @@ fragment MainFsOut sky_fs(
             float sea_rough = mix(0.045f, 0.38f, grazing_t);
             float detail_fade = 1.0f - grazing_t;
             float e_sea = mix(0.028f, 0.12f, grazing_t);
-            float h0 = eval_ocean_wave_h(sea_p, cloud_time, detail_fade);
-            float hx = (eval_ocean_wave_h(sea_p + float2(e_sea, 0.0f), cloud_time, detail_fade) - h0) / e_sea;
-            float hz = (eval_ocean_wave_h(sea_p + float2(0.0f, e_sea), cloud_time, detail_fade) - h0) / e_sea;
+            float h0 = eval_ocean_wave_h_tex(sea_p, cloud_time, detail_fade, sky_noise_2d, sky_noise_samp);
+            float hx = (eval_ocean_wave_h_tex(sea_p + float2(e_sea, 0.0f), cloud_time, detail_fade, sky_noise_2d, sky_noise_samp) - h0) / e_sea;
+            float hz = (eval_ocean_wave_h_tex(sea_p + float2(0.0f, e_sea), cloud_time, detail_fade, sky_noise_2d, sky_noise_samp) - h0) / e_sea;
 
             float slope_damp = 0.29f * (1.0f - 0.70f * grazing_t);
             float3 sea_N = normalize(float3(-hx * slope_damp, 1.0f, -hz * slope_damp));
             // Fine capillary sparkle normal for thousands of crisp sub-pixel HDR sun/moon glints along reflection path
-            float2 cap_p = sea_p * 8.5f + float2(cloud_time * 0.56f, -cloud_time * 0.43f);
-            float cap_x = (vnoise2(cap_p + float2(0.16f, 0.0f)) - vnoise2(cap_p - float2(0.16f, 0.0f)));
-            float cap_z = (vnoise2(cap_p + float2(0.0f, 0.16f)) - vnoise2(cap_p - float2(0.0f, 0.16f)));
+            float2 cap_p = (sea_p * 8.5f + float2(cloud_time * 0.56f, -cloud_time * 0.43f)) * 0.125f;
+            float cap_x = (sky_noise_2d.sample(sky_noise_samp, cap_p + float2(0.02f, 0.0f), level(0.0f)).a
+                         - sky_noise_2d.sample(sky_noise_samp, cap_p - float2(0.02f, 0.0f), level(0.0f)).a);
+            float cap_z = (sky_noise_2d.sample(sky_noise_samp, cap_p + float2(0.0f, 0.02f), level(0.0f)).a
+                         - sky_noise_2d.sample(sky_noise_samp, cap_p - float2(0.0f, 0.02f), level(0.0f)).a);
             float3 cap_N = normalize(sea_N + float3(-cap_x, 0.0f, -cap_z) * (0.28f * (1.0f - 0.52f * grazing_t)));
 
             float3 V_sea = safe_normalize(float3(V.x, min(V.y, -0.002f), V.z), float3(-1.0f, -0.02f, 0.0f));
             float3 sea_R = reflect(V_sea, sea_N);
             sea_R.y = abs(sea_R.y);
             float sea_ndv = max(dot(-V_sea, sea_N), 0.01f);
-            float sea_F = 0.02f + 0.98f * pow(clamp(1.0f - sea_ndv, 0.0f, 1.0f), 5.0f);
+            float sf_t = clamp(1.0f - sea_ndv, 0.0f, 1.0f);
+            float sf_t2 = sf_t * sf_t;
+            float sea_F = 0.02f + 0.98f * (sf_t2 * sf_t2 * sf_t);
 
             // Desaturated dark photographic slate at Midnight; deep Mediterranean teal-navy by day
             float3 sea_deep = mix(float3(0.004f, 0.008f, 0.015f), float3(0.014f, 0.056f, 0.094f), clamp(sun_int * 0.45f, 0.0f, 1.0f));
@@ -2346,36 +2534,39 @@ fragment MainFsOut sky_fs(
             sky = mix(sky, sea_col, sea_mask);
         }
 
-        // Seamless 360-deg coastal mountain ridges with open West bay so the ocean gleams through the arches
-        float bay_dip = 1.0f - 0.58f * exp(-pow(v_xz.y * 2.8f, 2.0f)) * smoothstep(-0.2f, -0.85f, v_xz.x);
-        float n_far = fbm4(v_xz * 3.1f + float2(2.3f, 1.1f));
-        float h_far = (0.004f + 0.042f * pow(n_far, 1.25f)) * mix(0.45f, 1.0f, bay_dip);
-        float m_far = 1.0f - smoothstep(h_far - 0.0016f, h_far + 0.0014f, V.y);
-        if (m_far > 0.001f) {
-            float ridge_slope = clamp((fbm4(v_xz * 3.1f + float2(2.38f, 1.14f)) - n_far) * 6.0f, -1.0f, 1.0f);
-            float3 far_base = mix(ground_col * 0.65f, float3(0.055f, 0.075f, 0.125f) * max(ubo.atmo_sky_params.w, 0.2f), 0.55f);
-            far_base += dom_col * (max(ridge_slope * dot(v_xz, s_xz), 0.0f) * dom_int * 0.08f);
-            float3 far_col = mix(far_base, horizon_haze, 0.74f);
-            float above_sea = smoothstep(-0.003f, 0.002f, V.y);
-            sky = mix(sky, far_col, m_far * above_sea);
-        }
+        // Seamless 360-deg coastal mountain ridges (skip entirely below horizon where above_sea == 0)
+        if (V.y > -0.003f) {
+            float bay_dip = 1.0f - 0.58f * exp(-pow(v_xz.y * 2.8f, 2.0f)) * smoothstep(-0.2f, -0.85f, v_xz.x);
+            float n_far = sky_noise_2d.sample(sky_noise_samp, (v_xz * 3.1f + float2(2.3f, 1.1f)) * 0.125f, level(0.0f)).r;
+            float h_far = (0.004f + 0.042f * pow(n_far, 1.25f)) * mix(0.45f, 1.0f, bay_dip);
+            float m_far = 1.0f - smoothstep(h_far - 0.0016f, h_far + 0.0014f, V.y);
+            if (m_far > 0.001f) {
+                float n_far2 = sky_noise_2d.sample(sky_noise_samp, (v_xz * 3.1f + float2(2.38f, 1.14f)) * 0.125f, level(0.0f)).r;
+                float ridge_slope = clamp((n_far2 - n_far) * 6.0f, -1.0f, 1.0f);
+                float3 far_base = mix(ground_col * 0.65f, float3(0.055f, 0.075f, 0.125f) * max(ubo.atmo_sky_params.w, 0.2f), 0.55f);
+                far_base += dom_col * (max(ridge_slope * dot(v_xz, s_xz), 0.0f) * dom_int * 0.08f);
+                float3 far_col = mix(far_base, horizon_haze, 0.74f);
+                float above_sea = smoothstep(-0.003f, 0.002f, V.y);
+                sky = mix(sky, far_col, m_far * above_sea);
+            }
 
-        float n_near = fbm4(v_xz * 5.4f + float2(-4.1f, 3.7f));
-        float h_near = (-0.004f + 0.028f * pow(n_near, 1.45f)) * mix(0.32f, 1.0f, bay_dip);
-        float m_near = 1.0f - smoothstep(h_near - 0.0014f, h_near + 0.0012f, V.y);
-        if (m_near > 0.001f) {
-            float crest = smoothstep(h_near - 0.005f, h_near, V.y);
-            float3 near_base = mix(ground_col * 0.55f, float3(0.050f, 0.064f, 0.072f) * max(ubo.atmo_sky_params.w, 0.18f), 0.5f);
-            near_base += dom_col * (crest * dom_int * 0.09f * (0.35f + 0.65f * az_align));
-            float3 near_col = mix(near_base, horizon_haze, 0.52f);
-            float above_sea = smoothstep(-0.003f, 0.001f, V.y);
-            sky = mix(sky, near_col, m_near * above_sea);
+            float n_near = sky_noise_2d.sample(sky_noise_samp, (v_xz * 5.4f + float2(-4.1f, 3.7f)) * 0.125f, level(0.0f)).r;
+            float h_near = (-0.004f + 0.028f * pow(n_near, 1.45f)) * mix(0.32f, 1.0f, bay_dip);
+            float m_near = 1.0f - smoothstep(h_near - 0.0014f, h_near + 0.0012f, V.y);
+            if (m_near > 0.001f) {
+                float crest = smoothstep(h_near - 0.005f, h_near, V.y);
+                float3 near_base = mix(ground_col * 0.55f, float3(0.050f, 0.064f, 0.072f) * max(ubo.atmo_sky_params.w, 0.18f), 0.5f);
+                near_base += dom_col * (crest * dom_int * 0.09f * (0.35f + 0.65f * az_align));
+                float3 near_col = mix(near_base, horizon_haze, 0.52f);
+                float above_sea = smoothstep(-0.003f, 0.001f, V.y);
+                sky = mix(sky, near_col, m_near * above_sea);
+            }
         }
         (void)dom_dir;
     }
 
-    // Seamless localized lantern air-scattering halos against night sky (skip inside cubemap capture)
-    if (!is_cubemap_pass) {
+    // Seamless localized lantern air-scattering halos against night sky (skip when no point lights or inside cubemap)
+    if (!is_cubemap_pass && (pc_flags & 64u) != 0u) {
         sky += eval_point_air_scatter(ubo.eye_and_flags.xyz, V, 100.0f, ubo, sun_int);
     }
 
@@ -2606,11 +2797,12 @@ fragment MainFsOut main_fs(
     float3 albedo = in.base_color.rgb * tex_sample.rgb;
     float alpha = in.base_color.a * tex_sample.a;
     bool is_alpha = (in.flags & 0x400u) != 0u;
-    bool is_unlit = (in.flags & 0x800u) != 0u;
+    bool is_unlit = (kPipeMode == 2u) ? true : ((kPipeMode == 1u || kPipeMode == 3u || kPipeMode == 4u) ? false : ((in.flags & 0x800u) != 0u));
     bool shadow_is_moon = (in.flags & 16u) != 0u;
     bool is_cubemap_pass = (in.flags & 32u) != 0u;
     bool has_pt_shadows = (in.flags & 64u) != 0u;
-    uint mat_id = (in.flags >> 12u) & 0xFu;
+    uint mat_id = (kPipeMode == 1u) ? 0u : ((in.flags >> 12u) & 0xFu);
+    bool is_water_mat = (kPipeMode == 0u) && (mat_id == 3u);
     uint pbr_layer_mask = as_type<uint>(ubo.screen_params.w);
 
     // Mist, raindrops and sparks thin out in front of the lens, where they would cover the view.
@@ -2677,7 +2869,7 @@ fragment MainFsOut main_fs(
 
         out_N = N;
         out_rough = roughness;
-        if (mat_id == 3u) {
+        if (is_water_mat) {
             out_refl = 0.85f; // Water: strong Fresnel SSR for Roman arches, columns & sky
         } else if (metallic >= 0.20f) {
             out_refl = 0.60f + 0.40f * metallic; // Metallic SSR (gazing orb = 1.0, gold = 0.988)
@@ -2696,7 +2888,7 @@ fragment MainFsOut main_fs(
         float3 moon_L = safe_normalize(ubo.atmo_moon_dir_int.xyz, -sun_L);
         float moon_int = max(ubo.atmo_moon_dir_int.w, 0.0f);
 
-        if (mat_id == 3u) {
+        if (is_water_mat) {
             // MAT_WATER: True Physical Translucent Deep Fountain Water + Layer 7 Mosaic + Chromatic Caustics
             float3 T = refract(-V, N, 1.0f / 1.333f);
             if (length(T) < 1e-4f) T = float3(0.0f, -1.0f, 0.0f);
@@ -2733,16 +2925,14 @@ fragment MainFsOut main_fs(
             float wall_ao = 1.0f - smoothstep(1.62f, 2.08f, edge_dist) * 0.40f;
             mosaic_col *= mix(0.60f, 1.0f, ped_ao) * wall_ao;
 
-            // RGB Chromatic-Dispersion underwater caustics projected along live light direction (±0.018 wave-slope prism split)
+            // RGB Chromatic-Dispersion underwater caustics projected along live light direction (evaluated lazily when lit)
             float3 dom_L = sky_on ? ((sun_int >= moon_int) ? sun_L : moon_L)
                                   : safe_normalize(ubo.light_dir_amb.xyz, float3(0.46f, 0.82f, 0.34f));
             float2 caust_proj = floor_wp.xz - dom_L.xz * (0.48f / max(dom_L.y, 0.25f));
             float2 slope_dir = safe_normalize(float3(N.x, 0.0f, N.z), float3(1.0f, 0.0f, 0.0f)).xz;
             float2 disp_off = slope_dir * (0.018f * (0.40f + 12.0f * length(N.xz)));
-            float caust_r = eval_water_caustics(caust_proj + disp_off, cloud_time);
-            float caust_g = eval_water_caustics(caust_proj, cloud_time);
-            float caust_b = eval_water_caustics(caust_proj - disp_off, cloud_time);
-            float3 caust_rgb = float3(caust_r, caust_g, caust_b);
+            float3 caust_rgb = float3(0.0f);
+            bool caust_ready = false;
 
             // Refracted directional shadow sampled just above water surface (zero basin step self-acne)
             float3 floor_sh_wp = float3(floor_wp.x, in.world_pos.y + 0.02f, floor_wp.z);
@@ -2758,7 +2948,18 @@ fragment MainFsOut main_fs(
                     float f_sun_sh_eff = is_cubemap_pass ? max(f_sun_sh, 0.65f) : f_sun_sh;
                     float s_sun_sh = shadow_is_moon ? 1.0f : sample_shadow_pcss(in.light_clip, max(dot(N, sun_L), 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
                     float3 sun_rad = ubo.atmo_sun_col_size.rgb * sun_int;
-                    float3 caust_vis = caust_rgb * smoothstep(0.45f, 0.90f, f_sun_sh_eff);
+                    float3 caust_vis = float3(0.0f);
+                    if (f_sun_sh_eff > 0.45f) {
+                        if (!caust_ready) {
+                            caust_rgb = float3(
+                                eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                eval_water_caustics(caust_proj, cloud_time),
+                                eval_water_caustics(caust_proj - disp_off, cloud_time)
+                            );
+                            caust_ready = true;
+                        }
+                        caust_vis = caust_rgb * smoothstep(0.45f, 0.90f, f_sun_sh_eff);
+                    }
                     floor_irr += sun_rad * (f_sun_ndl * f_sun_sh_eff) * (float3(1.0f) + caust_vis * 1.15f);
                     float3 sun_spec = eval_pbr_light(N, V, sun_L, sun_rad, float3(0.0f), 0.055f, 0.0f, float3(0.02f)) * s_sun_sh;
                     water_spec += min(sun_spec, float3(4.5f));
@@ -2783,7 +2984,19 @@ fragment MainFsOut main_fs(
                     float f_moon_sh = shadow_is_moon ? sample_shadow_pcss(floor_lc, f_moon_ndl, in.flags, in.position.xy, shadow_map, shadow_samp) : 1.0f;
                     float s_moon_sh = shadow_is_moon ? sample_shadow_pcss(in.light_clip, max(dot(N, moon_L), 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp) : 1.0f;
                     float3 moon_rad = ubo.atmo_moon_col_stars.rgb * moon_int;
-                    floor_irr += moon_rad * (f_moon_ndl * f_moon_sh) * (float3(1.0f) + caust_rgb * (0.08f * smoothstep(0.45f, 0.90f, f_moon_sh)));
+                    float3 m_caust = float3(0.0f);
+                    if (f_moon_sh > 0.45f) {
+                        if (!caust_ready) {
+                            caust_rgb = float3(
+                                eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                eval_water_caustics(caust_proj, cloud_time),
+                                eval_water_caustics(caust_proj - disp_off, cloud_time)
+                            );
+                            caust_ready = true;
+                        }
+                        m_caust = caust_rgb * (0.08f * smoothstep(0.45f, 0.90f, f_moon_sh));
+                    }
+                    floor_irr += moon_rad * (f_moon_ndl * f_moon_sh) * (float3(1.0f) + m_caust);
                     water_spec += min(eval_pbr_light(N, V, moon_L, moon_rad, float3(0.0f), 0.055f, 0.0f, float3(0.02f)) * s_moon_sh, float3(4.5f));
                 }
                 if (!is_cubemap_pass) {
@@ -2801,6 +3014,14 @@ fragment MainFsOut main_fs(
                 float f_key_sh = sample_shadow_pcss(floor_lc, max(key_L.y, 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
                 float s_key_sh = sample_shadow_pcss(in.light_clip, max(dot(N, key_L), 0.0f), in.flags, in.position.xy, shadow_map, shadow_samp);
                 float3 key_rad = float3(1.0f, 0.97f, 0.93f) * 2.65f;
+                if (!caust_ready) {
+                    caust_rgb = float3(
+                        eval_water_caustics(caust_proj + disp_off, cloud_time),
+                        eval_water_caustics(caust_proj, cloud_time),
+                        eval_water_caustics(caust_proj - disp_off, cloud_time)
+                    );
+                    caust_ready = true;
+                }
                 floor_irr += key_rad * (max(key_L.y, 0.0f) * mix(0.08f, 1.0f, f_key_sh)) * (float3(1.0f) + caust_rgb * 1.10f);
                 floor_irr += float3(0.22f, 0.29f, 0.42f) * (ubo.light_dir_amb.w * ambient_scale);
                 water_spec += min(eval_pbr_light(N, V, key_L, key_rad, float3(0.0f), 0.055f, 0.0f, float3(0.02f)) * s_key_sh, float3(4.5f));
@@ -2814,10 +3035,11 @@ fragment MainFsOut main_fs(
                 float4 ci = ubo.point_col_int[i];
                 if (pr.w > 0.2f && ci.w > 0.05f) {
                     float3 to_l = pr.xyz - in.world_pos;
-                    float dist = length(to_l);
-                    if (dist < pr.w) {
+                    float dist2 = dot(to_l, to_l);
+                    if (dist2 < pr.w * pr.w) {
+                        float dist = sqrt(dist2);
                         float3 pL = to_l / max(dist, 1e-4f);
-                        float atten = 1.0f / (dist * dist + 0.28f);
+                        float atten = 1.0f / (dist2 + 0.28f);
                         float r_ratio = clamp(dist / pr.w, 0.0f, 1.0f);
                         float r2 = r_ratio * r_ratio;
                         float win = max(1.0f - r2 * r2, 0.0f);
@@ -2826,7 +3048,19 @@ fragment MainFsOut main_fs(
                             ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, pt_floor_wp, floor_N, in.position.xy, pt_shadow_atlas, shadow_samp, (in.flags & 2u) != 0u)
                             : 1.0f;
                         float3 p_rad = ci.rgb * (ci.w * atten * 4.4f);
-                        floor_irr += p_rad * (max(pL.y, 0.0f) * pt_sh) * (float3(1.0f) + caust_rgb * (0.18f * smoothstep(0.45f, 0.90f, pt_sh)));
+                        float3 p_caust = float3(0.0f);
+                        if (pt_sh > 0.45f) {
+                            if (!caust_ready) {
+                                caust_rgb = float3(
+                                    eval_water_caustics(caust_proj + disp_off, cloud_time),
+                                    eval_water_caustics(caust_proj, cloud_time),
+                                    eval_water_caustics(caust_proj - disp_off, cloud_time)
+                                );
+                                caust_ready = true;
+                            }
+                            p_caust = caust_rgb * (0.18f * smoothstep(0.45f, 0.90f, pt_sh));
+                        }
+                        floor_irr += p_rad * (max(pL.y, 0.0f) * pt_sh) * (float3(1.0f) + p_caust);
                         // Karis sphere area dual-lobe golden ripple streaks from Midnight lanterns
                         water_spec += eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, float3(0.0f), 0.045f, 0.0f, float3(0.02f), 0.28f) * pt_sh;
                         water_spec += eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad * 0.50f, float3(0.0f), 0.115f, 0.0f, float3(0.02f), 0.28f) * pt_sh;
@@ -3012,46 +3246,51 @@ fragment MainFsOut main_fs(
                 lit += kD_ibl * albedo * hemi * micro_ao + F_ibl * refl_studio * mix(0.9f, 0.22f, roughness * roughness);
             }
 
-            // Omnidirectional shadowed Karis sphere-area point lights (r=0.28m, 12-tap 384x384 atlas) + warm courtyard bounce GI
-            float3 courtyard_pt_gi = float3(0.0f);
-            for (int i = 0; i < 4; i++) {
-                float4 pr = ubo.point_pos_radius[i];
-                float4 ci = ubo.point_col_int[i];
-                if (pr.w > 0.2f && ci.w > 0.05f) {
-                    courtyard_pt_gi += ci.rgb * (ci.w * 0.0026f);
-                    float3 to_l = pr.xyz - in.world_pos;
-                    float dist = length(to_l);
-                    if (dist < pr.w) {
-                        float3 pL = to_l / max(dist, 1e-4f);
-                        float atten = 1.0f / (dist * dist + 0.28f);
-                        float r_ratio = clamp(dist / pr.w, 0.0f, 1.0f);
-                        float r2 = r_ratio * r_ratio;
-                        float win = max(1.0f - r2 * r2, 0.0f);
-                        atten *= win * win;
-                        float pt_sh = has_pt_shadows
-                            ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, in.world_pos, N, in.position.xy, pt_shadow_atlas, shadow_samp, (in.flags & 2u) != 0u)
-                            : 1.0f;
-                        float up_cos = -pL.y;
-                        float cap_mask = 1.0f - smoothstep(0.01f, 0.15f, up_cos);
-                        float3 p_rad = ci.rgb * (ci.w * atten * 4.4f * cap_mask);
-                        float3 pt_lit = eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, albedo * dir_ao, spec_r, metallic, F0, 0.28f) * pt_sh;
-                        if (mat_id == 4u) {
-                            pt_lit = min(pt_lit, float3(1.35f));
-                        }
-                        lit += pt_lit;
-                        // Warm indirect lantern bounce (cleanly capped above pyramid hoods so upper frieze stays cool moonlit)
-                        float3 bounce_pt = ci.rgb * (ci.w * atten * 0.040f * mix(0.18f, 1.0f, cap_mask)) * albedo * (1.0f - metallic) * micro_ao
-                                         * (0.45f + 0.55f * saturate(-N.y * 0.5f + 0.5f));
-                        lit += bounce_pt;
-                        if (mat_id == 6u) {
-                            lit += eval_foliage_sss(N, V, pL, p_rad, albedo, pt_sh);
+            // Omnidirectional shadowed Karis sphere-area point lights: test cap_mask & facing BEFORE 12-tap shadow fetch
+            if (ubo.point_col_int[0].w + ubo.point_col_int[1].w + ubo.point_col_int[2].w + ubo.point_col_int[3].w > 0.05f) {
+                float3 courtyard_pt_gi = float3(0.0f);
+                for (int i = 0; i < 4; i++) {
+                    float4 pr = ubo.point_pos_radius[i];
+                    float4 ci = ubo.point_col_int[i];
+                    if (pr.w > 0.2f && ci.w > 0.05f) {
+                        courtyard_pt_gi += ci.rgb * (ci.w * 0.0026f);
+                        float3 to_l = pr.xyz - in.world_pos;
+                        float dist2 = dot(to_l, to_l);
+                        if (dist2 < pr.w * pr.w) {
+                            float dist = sqrt(dist2);
+                            float3 pL = to_l / max(dist, 1e-4f);
+                            float atten = 1.0f / (dist2 + 0.28f);
+                            float r_ratio = clamp(dist / pr.w, 0.0f, 1.0f);
+                            float r2 = r_ratio * r_ratio;
+                            float win = max(1.0f - r2 * r2, 0.0f);
+                            atten *= win * win;
+                            float up_cos = -pL.y;
+                            float cap_mask = 1.0f - smoothstep(0.01f, 0.15f, up_cos);
+                            if (cap_mask > 0.001f && (mat_id == 6u || dot(N, to_l) > -0.28f)) {
+                                float pt_sh = has_pt_shadows
+                                    ? sample_point_shadow_pcf12(i, pr.xyz, pr.w, in.world_pos, N, in.position.xy, pt_shadow_atlas, shadow_samp, (in.flags & 2u) != 0u)
+                                    : 1.0f;
+                                float3 p_rad = ci.rgb * (ci.w * atten * 4.4f * cap_mask);
+                                float3 pt_lit = eval_pbr_sphere_point_light(N, V, R, to_l, dist, pL, p_rad, albedo * dir_ao, spec_r, metallic, F0, 0.28f) * pt_sh;
+                                if (mat_id == 4u) {
+                                    pt_lit = min(pt_lit, float3(1.35f));
+                                }
+                                lit += pt_lit;
+                                if (mat_id == 6u) {
+                                    lit += eval_foliage_sss(N, V, pL, p_rad, albedo, pt_sh);
+                                }
+                            }
+                            // Warm indirect lantern bounce (cleanly capped above pyramid hoods so upper frieze stays cool moonlit)
+                            float3 bounce_pt = ci.rgb * (ci.w * atten * 0.040f * mix(0.18f, 1.0f, cap_mask)) * albedo * (1.0f - metallic) * micro_ao
+                                             * (0.45f + 0.55f * saturate(-N.y * 0.5f + 0.5f));
+                            lit += bounce_pt;
                         }
                     }
                 }
+                // Physical warm lantern courtyard bounce GI on dielectrics (attenuated above lantern hoods so upper frieze stays cool)
+                float hood_gi_mask = mix(0.18f, 1.0f, smoothstep(4.25f, 3.35f, in.world_pos.y));
+                lit += courtyard_pt_gi * hood_gi_mask * albedo * (1.0f - metallic) * micro_ao * (0.55f + 0.45f * saturate(-N.y * 0.5f + 0.5f));
             }
-            // Physical warm lantern courtyard bounce GI on dielectrics (attenuated above lantern hoods so upper frieze stays cool)
-            float hood_gi_mask = mix(0.18f, 1.0f, smoothstep(4.25f, 3.35f, in.world_pos.y));
-            lit += courtyard_pt_gi * hood_gi_mask * albedo * (1.0f - metallic) * micro_ao * (0.55f + 0.45f * saturate(-N.y * 0.5f + 0.5f));
         }
 
         // Emissive / Frosted glass graded warm amber core (crisp iron mullion silhouette contrast)
@@ -3101,6 +3340,10 @@ fragment MainFsOut main_fs(
     return out_s;
 }
 
+struct CompositePc {
+    float4 sun_uv_str; // xy = sun UV, z = god-ray weight, w = unused
+};
+
 // --- Pass 5: Half-Res Horizon GTAO + 6-Tap Screen-Space Contact Shadows + Bilateral Blur ---
 inline float3 reconstruct_world_pos(float2 uv, float depth, constant FrameUbo &ubo) {
     float4 clip = float4(uv.x * 2.0f - 1.0f, uv.y * 2.0f - 1.0f, depth, 1.0f);
@@ -3109,7 +3352,15 @@ inline float3 reconstruct_world_pos(float2 uv, float depth, constant FrameUbo &u
     return wp.xyz / w;
 }
 
-fragment float2 gtao_fs(
+inline float fast_view_z(float depth, float m23, float m33, bool is_persp, float ortho_span) {
+    if (is_persp) {
+        float w = m23 * depth + m33;
+        return 1.0f / ((w >= 0.0f) ? max(w, 1e-6f) : min(w, -1e-6f));
+    }
+    return depth * ortho_span;
+}
+
+fragment float4 gtao_fs(
     FsQuadOut in [[stage_in]],
     constant FrameUbo &ubo [[buffer(2)]],
     depth2d<float> depth_tex [[texture(0)]],
@@ -3126,47 +3377,69 @@ fragment float2 gtao_fs(
     float2 uv = (float2(px) + 0.5f) * texel;
 
     float depth = depth_tex.read(px);
-    if (depth >= 0.9999f) return float2(1.0f, 1.0f);
+    if (depth >= 0.9999f) return float4(1.0f, 1.0f, 0.0f, 1.0f);
 
     float3 eye = ubo.eye_and_flags.xyz;
-    float3 P = reconstruct_world_pos(uv, depth, ubo);
-    float3 V = safe_normalize(eye - P, float3(0.0f, 0.0f, 1.0f));
+    float3 c0_v = ubo.inv_view_proj[0].xyz;
+    float3 c1_v = ubo.inv_view_proj[1].xyz;
+    float3 c2_v = ubo.inv_view_proj[2].xyz;
+    float3 c3_v = ubo.inv_view_proj[3].xyz;
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6f;
+    float ortho_span = is_persp ? 1.0f : length(c2_v);
 
-    // Exact per-pixel bumped surface normal from MRT #1 GBuffer (zero depth-derivative faceting or halos)
+    float2 clip_c = uv * 2.0f - 1.0f;
+    float3 base_xy = c0_v * clip_c.x + c1_v * clip_c.y + c3_v;
+    float wc = m23 * depth + m33;
+    float inv_wc = 1.0f / ((wc >= 0.0f) ? max(wc, 1e-6f) : min(wc, -1e-6f));
+    float3 P = (base_xy + c2_v * depth) * inv_wc;
+    float3 to_eye = eye - P;
+    float cam_dist = length(to_eye);
+    if (cam_dist >= 140.0f) return float4(1.0f, 1.0f, cam_dist, 1.0f);
+    float3 V = to_eye / max(cam_dist, 1e-4f);
+
     float4 nr = gbuf_nr.read(px);
     float3 N = oct_decode(nr.rg);
     if (dot(N, V) < 0.0f) {
         N = safe_normalize(N - V * dot(N, V) + V * 0.05f, V);
     }
 
-    // Project world radius (~1.15m) to circular screen-space UV radius for strong architectural grounding
     float world_rad = 1.15f;
     float3 ref_up = abs(V.y) < 0.9f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
     float3 cam_r = normalize(cross(ref_up, V));
-    float4 c0 = ubo.view_proj * float4(P, 1.0f);
-    float4 c1 = ubo.view_proj * float4(P + cam_r * world_rad, 1.0f);
-    float2 p0 = c0.xy / max(abs(c0.w), 1e-4f);
-    float2 p1 = c1.xy / max(abs(c1.w), 1e-4f);
-    float rad_x = clamp(length(p1 - p0) * 0.5f, 3.0f * texel.x, 0.13f);
+    float4 c1_p = ubo.view_proj * float4(P + cam_r * world_rad, 1.0f);
+    float2 p1 = c1_p.xy / max(abs(c1_p.w), 1e-4f);
+    float rad_x = clamp(length(p1 - clip_c) * 0.5f, 3.0f * texel.x, 0.13f);
     float2 rad_uv = float2(rad_x, rad_x * aspect);
 
     float ign1 = ign_noise(in.position.xy);
     float ign2 = ign_noise(in.position.xy + float2(17.3f, 29.7f));
     float inv_r2 = 1.0f / (world_rad * world_rad);
 
+    uint pc_flags = as_type<uint>(ubo.eye_and_flags.w);
+    bool simple = (pc_flags & 2u) != 0u;
+    int dirs = simple ? 4 : 8;
+    float phi0 = ign1 * (2.0f * kPi / float(dirs));
+    float2 rot_v = float2(cos(phi0), sin(phi0));
+    float step_c = simple ? 0.0f : 0.70710678f;
+    float step_s = simple ? 1.0f : 0.70710678f;
+
     float occ = 0.0f;
-    int dirs = (as_type<uint>(ubo.eye_and_flags.w) & 2u) != 0u ? 4 : 8;
     for (int dir = 0; dir < dirs; dir++) {
-        float phi = (float(dir) + ign1) * (2.0f * kPi / float(dirs));
-        float2 d2d = float2(cos(phi), sin(phi)) * rad_uv;
+        float2 d2d = rot_v * rad_uv;
+        float3 dir_xyz = c0_v * (d2d.x * 2.0f) + c1_v * (d2d.y * 2.0f);
         float max_h = 0.0f;
         for (int s = 1; s <= 3; s++) {
             float frac_s = (float(s) - 0.55f + ign2 * 0.45f) * (1.0f / 3.0f);
-            float2 suv = uv + d2d * (frac_s * frac_s);
+            float f2 = frac_s * frac_s;
+            float2 suv = uv + d2d * f2;
             if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f) continue;
             float ds = depth_tex.sample(pt_samp, suv);
             if (ds >= 0.9999f) continue;
-            float3 Ps = reconstruct_world_pos(suv, ds, ubo);
+            float ws = m23 * ds + m33;
+            float inv_ws = 1.0f / ((ws >= 0.0f) ? max(ws, 1e-6f) : min(ws, -1e-6f));
+            float3 Ps = (base_xy + dir_xyz * f2 + c2_v * ds) * inv_ws;
             float3 diff = Ps - P;
             float dist2 = dot(diff, diff);
             float falloff = clamp(1.0f - dist2 * inv_r2, 0.0f, 1.0f);
@@ -3175,15 +3448,14 @@ fragment float2 gtao_fs(
             max_h = max(max_h, clamp(h_cos, 0.0f, 1.0f) * falloff);
         }
         occ += max_h;
+        rot_v = float2(rot_v.x * step_c - rot_v.y * step_s, rot_v.x * step_s + rot_v.y * step_c);
     }
     float ao = pow(clamp(1.0f - (occ / float(dirs)) * 1.18f, 0.0f, 1.0f), 1.35f);
-    // One pixel covers more than the radius far away, where depth is too coarse to tell what hides what.
-    ao = mix(ao, 1.0f, smoothstep(60.0f, 140.0f, length(P - eye)));
+    ao = mix(ao, 1.0f, smoothstep(60.0f, 140.0f, cam_dist));
 
-    // 6-tap screen-space contact shadow march (~0.45m along primary directional light)
+    // 6-tap screen-space contact shadow march using clip-space interpolation + fast linear Z
     float contact_vis = 1.0f;
-    uint pc_flags = as_type<uint>(ubo.eye_and_flags.w);
-    if ((pc_flags & 8u) != 0u) {
+    if ((pc_flags & 8u) != 0u && cam_dist < 34.0f) {
         bool sky_on = ubo.atmo_sky_params.x > 0.5f;
         float3 L_dir = ubo.light_dir_amb.xyz;
         if (sky_on) {
@@ -3197,74 +3469,72 @@ fragment float2 gtao_fs(
         float ndl_cs = dot(N, L_dir);
         if (ndl_cs > 0.04f) {
             float max_ray = 0.45f;
+            float4 cs_start = ubo.view_proj * float4(P + N * 0.016f, 1.0f);
+            float4 cs_delta = ubo.view_proj * float4(L_dir * max_ray, 0.0f);
+            float sec_c = is_persp ? (cam_dist / max(inv_wc, 1e-4f)) : 1.0f;
             float hit = 0.0f;
             for (int s = 1; s <= 6; s++) {
                 float t_frac = (float(s) - 0.35f + ign2 * 0.55f) * (1.0f / 6.0f);
-                float3 Q = P + N * 0.016f + L_dir * (t_frac * max_ray);
-                float4 qc = ubo.view_proj * float4(Q, 1.0f);
+                float4 qc = cs_start + cs_delta * t_frac;
                 if (qc.w <= 1e-4f) break;
                 float2 q_uv = (qc.xy / qc.w) * 0.5f + 0.5f;
                 if (q_uv.x < 0.0f || q_uv.x > 1.0f || q_uv.y < 0.0f || q_uv.y > 1.0f) break;
                 float ds = depth_tex.sample(pt_samp, q_uv);
                 if (ds >= 0.9999f) continue;
-                float3 Ps = reconstruct_world_pos(q_uv, ds, ubo);
-                float delta = length(Q - eye) - length(Ps - eye);
+                float delta = is_persp
+                    ? (qc.w - fast_view_z(ds, m23, m33, true, 1.0f)) * sec_c
+                    : (qc.z - ds) * ortho_span;
                 if (delta > 0.008f && delta < 0.08f) {
                     float fade_t = 1.0f - t_frac * 0.45f;
                     float fade_th = 1.0f - smoothstep(0.055f, 0.08f, delta);
                     hit = max(hit, fade_t * fade_th);
                 }
             }
-            float dist_att = 1.0f - smoothstep(18.0f, 34.0f, length(P - eye));
+            float dist_att = 1.0f - smoothstep(18.0f, 34.0f, cam_dist);
             contact_vis = 1.0f - hit * 0.72f * smoothstep(0.04f, 0.20f, ndl_cs) * dist_att;
         }
     }
-    return float2(ao, contact_vis);
+    return float4(ao, contact_vis, cam_dist, 1.0f);
 }
 
-fragment float2 gtao_blur_fs(
+fragment float4 gtao_blur_fs(
     FsQuadOut in [[stage_in]],
-    constant FrameUbo &ubo [[buffer(2)]],
     texture2d<float> ao_raw [[texture(0)]],
-    depth2d<float> depth_tex [[texture(1)]],
     sampler pt_samp [[sampler(0)]]
 ) {
     float2 uv = in.uv;
-    float d_c = depth_tex.sample(pt_samp, uv);
-    if (d_c >= 0.9999f) return float2(1.0f, 1.0f);
+    float3 center = ao_raw.sample(pt_samp, uv).rgb;
+    float dist_c = center.b;
+    if (dist_c <= 0.001f) return float4(1.0f, 1.0f, 0.0f, 1.0f);
 
-    float3 P_c = reconstruct_world_pos(uv, d_c, ubo);
-    float dist_c = length(P_c - ubo.eye_and_flags.xyz);
     float2 texel = 1.0f / float2(max(ao_raw.get_width(), 1u), max(ao_raw.get_height(), 1u));
+    // Precomputed exp(-r^2 * 0.22) for dx,dy in -2..2 (0,1,2,4,5,8)
+    const half k_ao[9] = { 1.0h, 0.8025h, 0.6440h, 0.0h, 0.4148h, 0.3329h, 0.0h, 0.0h, 0.1720h };
+    const half k_cs[3] = { 1.0h, 0.5769h, 0.3329h };
 
-    float sum_ao = 0.0f;
-    float wsum_ao = 0.0f;
-    float sum_cs = 0.0f;
-    float wsum_cs = 0.0f;
+    half sum_ao = half(center.r);
+    half wsum_ao = 1.0h;
+    half sum_cs = half(center.g);
+    half wsum_cs = 1.0h;
     for (int dy = -2; dy <= 2; dy++) {
         for (int dx = -2; dx <= 2; dx++) {
+            if (dx == 0 && dy == 0) continue;
             float2 suv = clamp(uv + float2(float(dx), float(dy)) * texel, float2(0.0f), float2(1.0f));
-            float d_s = depth_tex.sample(pt_samp, suv);
-            if (d_s >= 0.9999f) continue;
-            float3 P_s = reconstruct_world_pos(suv, d_s, ubo);
-            float dist_s = length(P_s - ubo.eye_and_flags.xyz);
-            float w_d = exp(-abs(dist_s - dist_c) * 3.2f);
-            float2 raw_s = ao_raw.sample(pt_samp, suv).rg;
-            float w_ao = exp(-float(dx * dx + dy * dy) * 0.22f) * w_d;
-            sum_ao += raw_s.r * w_ao;
+            float3 s = ao_raw.sample(pt_samp, suv).rgb;
+            if (s.b <= 0.001f) continue;
+            half w_d = half(exp(-abs(s.b - dist_c) * 3.2f));
+            int r2 = dx * dx + dy * dy;
+            half w_ao = k_ao[r2] * w_d;
+            sum_ao += half(s.r) * w_ao;
             wsum_ao += w_ao;
-            if (abs(dx) <= 1 && abs(dy) <= 1) {
-                float w_cs = exp(-float(dx * dx + dy * dy) * 0.55f) * w_d;
-                sum_cs += raw_s.g * w_cs;
+            if (r2 <= 2) {
+                half w_cs = k_cs[r2] * w_d;
+                sum_cs += half(s.g) * w_cs;
                 wsum_cs += w_cs;
             }
         }
     }
-    float2 fallback = ao_raw.sample(pt_samp, uv).rg;
-    return float2(
-        (wsum_ao > 1e-5f) ? (sum_ao / wsum_ao) : fallback.r,
-        (wsum_cs > 1e-5f) ? (sum_cs / wsum_cs) : fallback.g
-    );
+    return float4(float(sum_ao / max(wsum_ao, 1e-4h)), float(sum_cs / max(wsum_cs, 1e-4h)), dist_c, 1.0f);
 }
 
 // --- Pass 5B: Half-Res Screen-Space Reflections (SSR) + Screen-Space Global Illumination (SSGI) + Bilateral Denoise ---
@@ -3279,7 +3549,7 @@ fragment float4 ssr_fs(
 ) {
     uint dw = max(depth_tex.get_width(), 1u);
     uint dh = max(depth_tex.get_height(), 1u);
-    uint2 px = min(uint2(in.position.xy) * 2u, uint2(dw - 1u, dh - 1u));
+    uint2 px = min(uint2(in.uv * float2(float(dw), float(dh))), uint2(dw - 1u, dh - 1u));
     float2 texel = float2(1.0f / float(dw), 1.0f / float(dh));
     float2 uv = (float2(px) + 0.5f) * texel;
 
@@ -3293,33 +3563,42 @@ fragment float4 ssr_fs(
 
     float3 eye = ubo.eye_and_flags.xyz;
     float3 P = reconstruct_world_pos(uv, depth, ubo);
-    float3 V = safe_normalize(eye - P, float3(0.0f, 0.0f, 1.0f));
+    float3 to_eye = eye - P;
+    float cam_dist = length(to_eye);
+    float3 V = to_eye / max(cam_dist, 1e-4f);
     float3 N = oct_decode(nr.rg);
     float3 R = reflect(-V, N);
 
-    // Rays reflecting directly back into the camera smoothly hand off to live HDR cubemap
     float cam_fade = 1.0f - smoothstep(0.55f, 0.85f, dot(R, V));
     if (cam_fade <= 0.01f) return float4(0.0f);
 
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6f;
+    float ortho_span = is_persp ? 1.0f : length(ubo.inv_view_proj[2].xyz);
+    float z_c = fast_view_z(depth, m23, m33, is_persp, ortho_span);
+    float sec_c = is_persp ? (cam_dist / max(z_c, 1e-4f)) : 1.0f;
+
     float ign = ign_noise(in.position.xy);
     float3 origin = P + N * 0.035f;
+    float4 cs_orig = ubo.view_proj * float4(origin, 1.0f);
+    float4 cs_dir = ubo.view_proj * float4(R, 0.0f);
     const float max_dist = 18.0f;
     float t_prev = 0.04f;
     bool hit = false;
     float t_hit = 0.0f;
     float2 hit_uv = float2(0.0f);
-    float hit_thick = 0.15f;
 
-    // 24-step IGN-jittered adaptive world-space raymarch
+    // 24-step clip-space raymarch + 4-step binary refine (0 mat4*vec4 inside loops)
     for (int i = 0; i < 24; i++) {
         float frac_t = (float(i) + ign) * (1.0f / 24.0f);
-        float t = 0.07f + max_dist * pow(frac_t, 1.55f);
-        float3 Q = origin + R * t;
-        float4 qc = ubo.view_proj * float4(Q, 1.0f);
+        float t = 0.07f + max_dist * (frac_t * sqrt(frac_t));
+        float4 qc = cs_orig + cs_dir * t;
         if (qc.w <= 0.05f) break;
-        float2 q_uv = (qc.xy / qc.w) * 0.5f + 0.5f;
+        float inv_w = 1.0f / qc.w;
+        float2 q_uv = (qc.xy * inv_w) * 0.5f + 0.5f;
         if (q_uv.x < 0.0f || q_uv.x > 1.0f || q_uv.y < 0.0f || q_uv.y > 1.0f) break;
-        float ray_z = qc.z / qc.w;
+        float ray_z = qc.z * inv_w;
         if (ray_z <= 0.0f || ray_z >= 1.0f) break;
 
         float scene_d = depth_tex.sample(pt_samp, q_uv);
@@ -3327,14 +3606,12 @@ fragment float4 ssr_fs(
             t_prev = t;
             continue;
         }
-        float3 Ps = reconstruct_world_pos(q_uv, scene_d, ubo);
-        float delta = length(Q - eye) - length(Ps - eye);
+        float delta = is_persp
+            ? (qc.w - fast_view_z(scene_d, m23, m33, true, 1.0f)) * sec_c
+            : (ray_z - scene_d) * ortho_span;
         float thickness = clamp(0.06f + 0.032f * t, 0.06f, 0.45f);
-        // A step can be longer than the thickness, so accept anything it may have crossed and let
-        // the refinement decide. Testing the thickness here leaves holes in the reflection.
         float reach = max(thickness, (t - t_prev) * 1.2f);
         if (delta > 0.008f && delta < reach) {
-            // 4-step binary refinement between t_prev and t
             float lo = t_prev;
             float hi = t;
             float2 best_uv = q_uv;
@@ -3342,26 +3619,17 @@ fragment float4 ssr_fs(
             float best_delta = delta;
             for (int b = 0; b < 4; b++) {
                 float mid = 0.5f * (lo + hi);
-                float3 Qm = origin + R * mid;
-                float4 qcm = ubo.view_proj * float4(Qm, 1.0f);
-                if (qcm.w <= 0.05f) {
-                    lo = mid;
-                    continue;
-                }
+                float4 qcm = cs_orig + cs_dir * mid;
+                if (qcm.w <= 0.05f) { lo = mid; continue; }
                 float2 m_uv = (qcm.xy / qcm.w) * 0.5f + 0.5f;
-                if (m_uv.x < 0.0f || m_uv.x > 1.0f || m_uv.y < 0.0f || m_uv.y > 1.0f) {
-                    lo = mid;
-                    continue;
-                }
+                if (m_uv.x < 0.0f || m_uv.x > 1.0f || m_uv.y < 0.0f || m_uv.y > 1.0f) { lo = mid; continue; }
                 float md = depth_tex.sample(pt_samp, m_uv);
                 if (md < 0.9999f) {
-                    float3 Psm = reconstruct_world_pos(m_uv, md, ubo);
-                    float dm = length(Qm - eye) - length(Psm - eye);
+                    float dm = is_persp
+                        ? (qcm.w - fast_view_z(md, m23, m33, true, 1.0f)) * sec_c
+                        : (qcm.z / qcm.w - md) * ortho_span;
                     if (dm > 0.004f && dm < reach * 1.15f) {
-                        hi = mid;
-                        best_uv = m_uv;
-                        best_t = mid;
-                        best_delta = dm;
+                        hi = mid; best_uv = m_uv; best_t = mid; best_delta = dm;
                     } else {
                         lo = mid;
                     }
@@ -3376,19 +3644,12 @@ fragment float4 ssr_fs(
             hit = true;
             t_hit = best_t;
             hit_uv = best_uv;
-            hit_thick = thickness;
             break;
         }
         t_prev = t;
     }
 
     if (!hit) return float4(0.0f);
-
-    float final_d = depth_tex.sample(pt_samp, hit_uv);
-    if (final_d >= 0.9999f) return float4(0.0f);
-    float3 Q_fin = origin + R * t_hit;
-    float3 Ps_fin = reconstruct_world_pos(hit_uv, final_d, ubo);
-    if (abs(length(Q_fin - eye) - length(Ps_fin - eye)) > hit_thick * 1.25f) return float4(0.0f);
 
     float3 hit_N = oct_decode(gbuf_nr.sample(pt_samp, hit_uv).rg);
     float bf_ok = smoothstep(-0.35f, 0.08f, dot(hit_N, -R));
@@ -3403,59 +3664,89 @@ fragment float4 ssr_fs(
     return float4(hit_rad, conf);
 }
 
+fragment float4 half_hz_fs(
+    FsQuadOut in [[stage_in]],
+    constant FrameUbo &ubo [[buffer(2)]],
+    depth2d<float> depth_tex [[texture(0)]],
+    texture2d<float> hdr_tex [[texture(1)]],
+    sampler lin_samp [[sampler(0)]]
+) {
+    uint dw = max(depth_tex.get_width(), 1u);
+    uint dh = max(depth_tex.get_height(), 1u);
+    uint2 px = min(uint2(in.position.xy) * 2u, uint2(dw - 1u, dh - 1u));
+    float depth = depth_tex.read(px);
+
+    float z = 65000.0f;
+    if (depth < 0.9999f) {
+        float m23 = ubo.inv_view_proj[2].w;
+        float m33 = ubo.inv_view_proj[3].w;
+        if (abs(m23) > 1e-6f) {
+            float w = m23 * depth + m33;
+            z = min(1.0f / ((w >= 0.0f) ? max(w, 1e-6f) : min(w, -1e-6f)), 60000.0f);
+        } else {
+            z = min(depth * length(ubo.inv_view_proj[2].xyz), 60000.0f);
+        }
+    }
+
+    float2 uv_mid = (float2(px) + float2(1.0f)) / float2(float(dw), float(dh));
+    float3 hdr_box = min(max(hdr_tex.sample(lin_samp, uv_mid).rgb, float3(0.0f)), float3(8.0f));
+    return float4(hdr_box, z);
+}
+
 fragment float4 ssr_blur_fs(
     FsQuadOut in [[stage_in]],
     constant FrameUbo &ubo [[buffer(2)]],
     texture2d<float> ssr_raw [[texture(0)]],
-    depth2d<float> depth_tex [[texture(1)]],
+    texture2d<float> half_hz [[texture(1)]],
     texture2d<float> gbuf_nr [[texture(2)]],
     sampler pt_samp [[sampler(0)]]
 ) {
     float2 uv = in.uv;
-    float d_c = depth_tex.sample(pt_samp, uv);
-    if (d_c >= 0.9999f) return float4(0.0f);
+    float z_c = half_hz.sample(pt_samp, uv).a;
+    if (z_c >= 64000.0f) return float4(0.0f);
 
     float4 nr_c = gbuf_nr.sample(pt_samp, uv);
     float rough_c = nr_c.b;
     if (rough_c >= 0.42f || nr_c.a <= 0.02f) return float4(0.0f);
 
-    float3 N_c = oct_decode(nr_c.rg);
-    float3 P_c = reconstruct_world_pos(uv, d_c, ubo);
-    float dist_c = length(P_c - ubo.eye_and_flags.xyz);
+    half3 N_c = half3(oct_decode(nr_c.rg));
     float2 texel = 1.0f / float2(max(ssr_raw.get_width(), 1u), max(ssr_raw.get_height(), 1u));
 
     float spatial_k = mix(1.35f, 0.35f, smoothstep(0.03f, 0.32f, rough_c));
-    float3 sum_rgb = float3(0.0f);
-    float wsum_rgb = 0.0f;
-    float sum_a = 0.0f;
-    float wsum_a = 0.0f;
+    half e1 = half(exp(-spatial_k));
+    half e2 = e1 * e1;
+
+    half4 sc = half4(ssr_raw.sample(pt_samp, uv));
+    half3 sum_rgb = sc.rgb * sc.a;
+    half wsum_rgb = sc.a;
+    half sum_a = sc.a;
+    half wsum_a = 1.0h;
 
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
             float2 suv = clamp(uv + float2(float(dx), float(dy)) * texel, float2(0.0f), float2(1.0f));
-            float d_s = depth_tex.sample(pt_samp, suv);
-            if (d_s >= 0.9999f) continue;
-            float3 P_s = reconstruct_world_pos(suv, d_s, ubo);
-            float dist_s = length(P_s - ubo.eye_and_flags.xyz);
-            float4 nr_s = gbuf_nr.sample(pt_samp, suv);
-            float3 N_s = oct_decode(nr_s.rg);
+            float z_s = half_hz.sample(pt_samp, suv).a;
+            if (z_s >= 64000.0f) continue;
+            half3 N_s = half3(oct_decode(gbuf_nr.sample(pt_samp, suv).rg));
 
-            float w_sp = exp(-float(dx * dx + dy * dy) * spatial_k);
-            float w_d = exp(-abs(dist_s - dist_c) * 3.5f);
-            float w_n = pow(max(dot(N_c, N_s), 0.0f), 8.0f);
-            float w = w_sp * w_d * w_n;
+            half w_sp = (dx != 0 && dy != 0) ? e2 : e1;
+            half w_d = half(exp(-abs(z_s - z_c) * 3.5f));
+            half nd = max(dot(N_c, N_s), 0.0h);
+            half nd2 = nd * nd;
+            half nd4 = nd2 * nd2;
+            half w = w_sp * w_d * (nd4 * nd4);
 
-            float4 s = ssr_raw.sample(pt_samp, suv);
+            half4 s = half4(ssr_raw.sample(pt_samp, suv));
             sum_rgb += s.rgb * (w * s.a);
             wsum_rgb += w * s.a;
             sum_a += s.a * w;
             wsum_a += w;
         }
     }
-    float4 fb = ssr_raw.sample(pt_samp, uv);
-    float3 out_rgb = (wsum_rgb > 1e-4f) ? (sum_rgb / wsum_rgb) : fb.rgb;
-    float out_a = (wsum_a > 1e-4f) ? (sum_a / wsum_a) : fb.a;
-    return float4(max(out_rgb, float3(0.0f)), clamp(out_a, 0.0f, 1.0f));
+    half3 out_rgb = (wsum_rgb > 1e-4h) ? (sum_rgb / wsum_rgb) : sc.rgb;
+    half out_a = (wsum_a > 1e-4h) ? (sum_a / wsum_a) : sc.a;
+    return float4(float3(max(out_rgb, half3(0.0h))), float(clamp(out_a, 0.0h, 1.0h)));
 }
 
 fragment float4 ssgi_fs(
@@ -3463,105 +3754,121 @@ fragment float4 ssgi_fs(
     constant FrameUbo &ubo [[buffer(2)]],
     depth2d<float> depth_tex [[texture(0)]],
     texture2d<float> gbuf_nr [[texture(1)]],
-    texture2d<float> hdr_tex [[texture(2)]],
-    sampler pt_samp [[sampler(0)]],
-    sampler lin_samp [[sampler(1)]]
+    texture2d<float> half_hz [[texture(2)]],
+    sampler pt_samp [[sampler(0)]]
 ) {
     uint dw = max(depth_tex.get_width(), 1u);
     uint dh = max(depth_tex.get_height(), 1u);
-    uint2 px = min(uint2(in.position.xy) * 2u, uint2(dw - 1u, dh - 1u));
+    uint2 px = min(uint2(in.uv * float2(float(dw), float(dh))), uint2(dw - 1u, dh - 1u));
     float2 texel = float2(1.0f / float(dw), 1.0f / float(dh));
     float2 uv = (float2(px) + 0.5f) * texel;
 
     float depth = depth_tex.read(px);
     if (depth >= 0.9999f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
 
+    float4 nr = gbuf_nr.read(px);
+    if (nr.a > 0.98f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+
     float3 eye = ubo.eye_and_flags.xyz;
     float3 P = reconstruct_world_pos(uv, depth, ubo);
-    float3 N = oct_decode(gbuf_nr.read(px).rg);
+    float cam_dist = length(eye - P);
+    if (cam_dist > 80.0f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    float3 N = oct_decode(nr.rg);
     float3 ref_up = (abs(N.y) < 0.95f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
     float3 T = normalize(cross(ref_up, N));
     float3 B = cross(N, T);
 
+    float m23 = ubo.inv_view_proj[2].w;
+    float m33 = ubo.inv_view_proj[3].w;
+    bool is_persp = abs(m23) > 1e-6f;
+    float ortho_span = is_persp ? 1.0f : length(ubo.inv_view_proj[2].xyz);
+    float z_c = fast_view_z(depth, m23, m33, is_persp, ortho_span);
+    float sec_c = is_persp ? (cam_dist / max(z_c, 1e-4f)) : 1.0f;
+
+    float4 cs_start = ubo.view_proj * float4(P + N * 0.04f, 1.0f);
+
     float phi0 = ign_noise(in.position.xy) * (2.0f * kPi);
     float j2 = ign_noise(in.position.xy + float2(31.7f, 17.3f));
-    float3 gi_acc = float3(0.0f);
+    float2 dir_rot = float2(cos(phi0), sin(phi0));
+    const float kGaC = -0.73736888f; // cos(GOLDEN_ANGLE)
+    const float kGaS =  0.67549029f; // sin(GOLDEN_ANGLE)
+    half3 gi_acc = half3(0.0h);
 
-    // 6 IGN-rotated cosine-weighted hemisphere rays x 8 steps (0.18m..3.50m)
+    // 6 IGN-rotated cosine-weighted hemisphere rays x 8 clip-space steps reading L2-resident half-res HDR+Z
     for (int ray = 0; ray < 6; ray++) {
         float u1 = (float(ray) + j2) * (1.0f / 6.0f);
-        float phi = float(ray) * kGoldenAngle + phi0;
         float sin_th = sqrt(clamp(u1, 0.08f, 0.92f));
         float cos_th = sqrt(max(1.0f - sin_th * sin_th, 0.0f));
-        float3 D = safe_normalize(T * (cos(phi) * sin_th) + B * (sin(phi) * sin_th) + N * cos_th, N);
+        float3 D = safe_normalize(T * (dir_rot.x * sin_th) + B * (dir_rot.y * sin_th) + N * cos_th, N);
+        dir_rot = float2(dir_rot.x * kGaC - dir_rot.y * kGaS, dir_rot.x * kGaS + dir_rot.y * kGaC);
 
+        float4 cs_dir = ubo.view_proj * float4(D, 0.0f);
         float step_j = ign_noise(in.position.xy + float2(float(ray) * 7.3f, 13.1f));
         for (int s = 0; s < 8; s++) {
             float frac_s = (float(s) + 0.35f + 0.55f * step_j) * (1.0f / 8.0f);
             float dist_m = mix(0.18f, 3.50f, frac_s * frac_s);
-            float3 Q = P + N * 0.04f + D * dist_m;
-            float4 qc = ubo.view_proj * float4(Q, 1.0f);
+            float4 qc = cs_start + cs_dir * dist_m;
             if (qc.w <= 0.05f) break;
             float2 q_uv = (qc.xy / qc.w) * 0.5f + 0.5f;
             if (q_uv.x < 0.0f || q_uv.x > 1.0f || q_uv.y < 0.0f || q_uv.y > 1.0f) break;
 
-            float sd = depth_tex.sample(pt_samp, q_uv);
-            if (sd >= 0.9999f) continue;
-            float3 Ps = reconstruct_world_pos(q_uv, sd, ubo);
-            float delta = length(Q - eye) - length(Ps - eye);
+            float4 hz = half_hz.sample(pt_samp, q_uv);
+            if (hz.a >= 64000.0f) continue;
+            float delta = is_persp
+                ? (qc.w - hz.a) * sec_c
+                : ((qc.z / qc.w) * ortho_span - hz.a);
             float thick = clamp(0.12f + 0.14f * dist_m, 0.12f, 0.65f);
             if (delta > 0.015f && delta < thick) {
-                float3 hit_hdr = min(max(hdr_tex.sample(lin_samp, q_uv).rgb, float3(0.0f)), float3(8.0f));
-                float d_att = 1.0f / (1.0f + dist_m * dist_m * 0.32f);
+                half d_att = half(1.0f / (1.0f + dist_m * dist_m * 0.32f));
                 float2 e2 = min(q_uv, 1.0f - q_uv);
-                float ef = smoothstep(0.0f, 0.06f, min(e2.x, e2.y));
-                gi_acc += hit_hdr * (d_att * ef);
+                half ef = half(smoothstep(0.0f, 0.06f, min(e2.x, e2.y)));
+                gi_acc += half3(hz.rgb) * (d_att * ef);
                 break;
             }
         }
     }
-    return float4(gi_acc * (1.0f / 6.0f), 1.0f);
+    return float4(float3(gi_acc * half(1.0f / 6.0f)), 1.0f);
 }
 
 fragment float4 ssgi_blur_fs(
     FsQuadOut in [[stage_in]],
     constant FrameUbo &ubo [[buffer(2)]],
+    constant float4 &dir_params [[buffer(3)]],
     texture2d<float> ssgi_raw [[texture(0)]],
-    depth2d<float> depth_tex [[texture(1)]],
+    texture2d<float> half_hz [[texture(1)]],
     texture2d<float> gbuf_nr [[texture(2)]],
     sampler pt_samp [[sampler(0)]]
 ) {
     float2 uv = in.uv;
-    float d_c = depth_tex.sample(pt_samp, uv);
-    if (d_c >= 0.9999f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float z_c = half_hz.sample(pt_samp, uv).a;
+    if (z_c >= 64000.0f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-    float3 P_c = reconstruct_world_pos(uv, d_c, ubo);
-    float dist_c = length(P_c - ubo.eye_and_flags.xyz);
-    float3 N_c = oct_decode(gbuf_nr.sample(pt_samp, uv).rg);
-    float2 texel = 1.0f / float2(max(ssgi_raw.get_width(), 1u), max(ssgi_raw.get_height(), 1u));
+    half3 N_c = half3(oct_decode(gbuf_nr.sample(pt_samp, uv).rg));
+    float2 step_uv = dir_params.xy;
 
-    float3 sum_gi = float3(0.0f);
-    float wsum = 0.0f;
-    for (int dy = -2; dy <= 2; dy++) {
-        for (int dx = -2; dx <= 2; dx++) {
-            float2 suv = clamp(uv + float2(float(dx), float(dy)) * texel, float2(0.0f), float2(1.0f));
-            float d_s = depth_tex.sample(pt_samp, suv);
-            if (d_s >= 0.9999f) continue;
-            float3 P_s = reconstruct_world_pos(suv, d_s, ubo);
-            float dist_s = length(P_s - ubo.eye_and_flags.xyz);
-            float3 N_s = oct_decode(gbuf_nr.sample(pt_samp, suv).rg);
+    // Separable 5-tap cross-bilateral filter (matches 5x5 exp(-r^2*0.22) support with 62% fewer fetches)
+    const half k_sp[3] = { 1.0h, 0.8025h, 0.4148h };
+    half3 c_gi = half3(ssgi_raw.sample(pt_samp, uv).rgb);
+    half3 sum_gi = c_gi;
+    half wsum = 1.0h;
+    for (int k = -2; k <= 2; k++) {
+        if (k == 0) continue;
+        float2 suv = clamp(uv + step_uv * float(k), float2(0.0f), float2(1.0f));
+        float z_s = half_hz.sample(pt_samp, suv).a;
+        if (z_s >= 64000.0f) continue;
+        half3 N_s = half3(oct_decode(gbuf_nr.sample(pt_samp, suv).rg));
 
-            float w_sp = exp(-float(dx * dx + dy * dy) * 0.22f);
-            float w_d = exp(-abs(dist_s - dist_c) * 2.8f);
-            float w_n = pow(max(dot(N_c, N_s), 0.0f), 6.0f);
-            float w = w_sp * w_d * w_n;
+        half w_sp = k_sp[abs(k)];
+        half w_d = half(exp(-abs(z_s - z_c) * 2.8f));
+        half nd = max(dot(N_c, N_s), 0.0h);
+        half nd2 = nd * nd;
+        half w = w_sp * w_d * (nd2 * nd2 * nd2);
 
-            sum_gi += ssgi_raw.sample(pt_samp, suv).rgb * w;
-            wsum += w;
-        }
+        sum_gi += half3(ssgi_raw.sample(pt_samp, suv).rgb) * w;
+        wsum += w;
     }
-    float3 fb = ssgi_raw.sample(pt_samp, uv).rgb;
-    return float4((wsum > 1e-4f) ? (sum_gi / wsum) : fb, 1.0f);
+    return float4(float3(sum_gi / max(wsum, 1e-4h)), 1.0f);
 }
 
 // --- Pass 6: 5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom ---
@@ -3648,27 +3955,19 @@ fragment float4 bloom_down_fs(
     return float4(max(out_c, float3(0.0f)), 1.0f);
 }
 
-fragment float4 bloom_up_fs(
+fragment half4 bloom_up_fs(
     FsQuadOut in [[stage_in]],
-    texture2d<float> src_tex [[texture(0)]],
+    texture2d<half> src_tex [[texture(0)]],
     sampler lin_samp [[sampler(0)]]
 ) {
     float2 uv = in.uv;
-    float2 t = 1.0f / float2(max(src_tex.get_width(), 1u), max(src_tex.get_height(), 1u));
-
-    // 9-tap Jimenez tent filter (accumulated additively into destination mip)
-    float3 a = src_tex.sample(lin_samp, uv + float2(-1.0f, -1.0f) * t).rgb;
-    float3 b = src_tex.sample(lin_samp, uv + float2( 0.0f, -1.0f) * t).rgb;
-    float3 c = src_tex.sample(lin_samp, uv + float2( 1.0f, -1.0f) * t).rgb;
-    float3 d = src_tex.sample(lin_samp, uv + float2(-1.0f,  0.0f) * t).rgb;
-    float3 e = src_tex.sample(lin_samp, uv).rgb;
-    float3 f = src_tex.sample(lin_samp, uv + float2( 1.0f,  0.0f) * t).rgb;
-    float3 g = src_tex.sample(lin_samp, uv + float2(-1.0f,  1.0f) * t).rgb;
-    float3 h = src_tex.sample(lin_samp, uv + float2( 0.0f,  1.0f) * t).rgb;
-    float3 i = src_tex.sample(lin_samp, uv + float2( 1.0f,  1.0f) * t).rgb;
-
-    float3 out_c = (e * 4.0f + (b + d + f + h) * 2.0f + (a + c + g + i)) * (1.0f / 16.0f);
-    return float4(max(out_c, float3(0.0f)), 1.0f);
+    float2 ht = 0.5f / float2(max(src_tex.get_width(), 1u), max(src_tex.get_height(), 1u));
+    // 4-tap bilinear Kawase tent is algebraically identical to the 9-tap Jimenez tent filter (55% fewer fetches).
+    half3 s0 = src_tex.sample(lin_samp, uv + float2(-ht.x, -ht.y)).rgb;
+    half3 s1 = src_tex.sample(lin_samp, uv + float2( ht.x, -ht.y)).rgb;
+    half3 s2 = src_tex.sample(lin_samp, uv + float2(-ht.x,  ht.y)).rgb;
+    half3 s3 = src_tex.sample(lin_samp, uv + float2( ht.x,  ht.y)).rgb;
+    return half4(max((s0 + s1 + s2 + s3) * 0.25h, half3(0.0h)), 1.0h);
 }
 
 // --- Pass 7: Final Composite + AgX Punchy Tone Mapping + Vignette + Dither ---
@@ -3718,6 +4017,7 @@ inline float3 agx_punchy_tonemap(float3 col) {
 fragment float4 composite_fs(
     FsQuadOut in [[stage_in]],
     constant FrameUbo &ubo [[buffer(2)]],
+    constant CompositePc &pc [[buffer(3)]],
     texture2d<float> hdr_tex [[texture(0)]],
     texture2d<float> ao_tex [[texture(1)]],
     texture2d<float> bloom_tex [[texture(2)]],
@@ -3729,15 +4029,20 @@ fragment float4 composite_fs(
     sampler pt_samp [[sampler(1)]]
 ) {
     float2 uv = in.uv;
+    uint pc_flags = as_type<uint>(ubo.eye_and_flags.w);
     float4 scene = hdr_tex.sample(lin_samp, uv);
     float3 hdr = max(scene.rgb, float3(0.0f));
     float depth = depth_tex.sample(pt_samp, uv);
     float2 ao_cs = ao_tex.sample(lin_samp, uv).rg;
-    float3 bloom = max(bloom_tex.sample(lin_samp, uv).rgb, float3(0.0f));
+    float bloom_strength = clamp(ubo.atmo_gnd_amb_bloom.w, 0.0f, 2.0f);
+    float3 bloom = (bloom_strength > 0.001f) ? max(bloom_tex.sample(lin_samp, uv).rgb, float3(0.0f)) : float3(0.0f);
 
     bool sky_on = ubo.atmo_sky_params.x > 0.5f;
     float3 sun_dir = safe_normalize(ubo.atmo_sun_dir_int.xyz, float3(0.46f, 0.82f, 0.34f));
     float sun_int = max(ubo.atmo_sun_dir_int.w, 0.0f);
+
+    bool has_ssgi = (pc_flags & 512u) == 0u;
+    bool has_ssr  = (pc_flags & 1024u) == 0u;
 
     // Apply sharpened GTAO + 6-tap contact shadows + denoised SSGI bounce + denoised SSR reflections
     if (depth < 0.9999f) {
@@ -3745,133 +4050,116 @@ fragment float4 composite_fs(
         float ao_curved = pow(clamp(ao_cs.r, 0.0f, 1.0f), 1.85f);
         float ao_weight = mix(0.92f, 0.06f, smoothstep(1.2f, 4.8f, lum));
         float cs_weight = mix(0.90f, 0.06f, smoothstep(1.4f, 5.0f, lum));
-        // Both belong to the solid surface, so glass and sprites in front of it take only their share.
         hdr *= mix(1.0f, mix(1.0f, ao_curved, ao_weight) * mix(1.0f, ao_cs.g, cs_weight), clamp(scene.a, 0.0f, 1.0f));
 
-        float4 nr = gbuf_nr.sample(pt_samp, uv);
-        float3 N = oct_decode(nr.rg);
-        float roughness = nr.b;
-        float refl_mask = nr.a;
+        if (has_ssgi || has_ssr) {
+            float4 nr = gbuf_nr.sample(pt_samp, uv);
+            float roughness = nr.b;
+            float refl_mask = nr.a;
 
-        // Energy-conserving single-bounce SSGI indirect diffuse light (0.42 day / 0.28 night; preserves Golden Hour cool shadows)
-        float3 ssgi = max(ssgi_tex.sample(lin_samp, uv).rgb, float3(0.0f));
-        float hl_damp = mix(1.0f, 0.25f, smoothstep(0.8f, 3.2f, lum));
-        float gi_mat_w = 1.0f - clamp(refl_mask, 0.0f, 1.0f) * 0.85f;
-        float gh_c = (sky_on && sun_int > 0.25f && sun_dir.y < 0.36f)
-            ? (smoothstep(0.36f, 0.14f, sun_dir.y) * smoothstep(0.25f, 0.85f, sun_int))
-            : 0.0f;
-        float3 gi_tint = mix(float3(1.0f), float3(0.54f, 0.76f, 1.32f), gh_c * (1.0f - smoothstep(0.10f, 0.55f, lum)));
-        float ssgi_strength = mix(0.28f, 0.42f, smoothstep(0.15f, 1.2f, sun_int)) * mix(1.0f, 0.48f, gh_c);
-        hdr += ssgi * gi_tint * (ssgi_strength * gi_mat_w * hl_damp * mix(0.45f, 1.0f, ao_curved));
-
-        // Fresnel-weighted Screen-Space Reflections blended smoothly over live HDR cubemap
-        float4 ssr = ssr_tex.sample(lin_samp, uv);
-        if (ssr.a > 0.005f && refl_mask > 0.02f && roughness < 0.42f) {
-            float3 P = reconstruct_world_pos(uv, depth, ubo);
-            float3 V = safe_normalize(ubo.eye_and_flags.xyz - P, float3(0.0f, 0.0f, 1.0f));
-            float NdotV = max(dot(N, V), 1e-4f);
-            float3 ssr_col = max(ssr.rgb, float3(0.0f));
-            float fresnel_w;
-            if (refl_mask > 0.78f && roughness < 0.08f) {
-                // Calm fountain water: strong architectural SSR reflections of central urn, Roman arches, columns & lanterns
-                fresnel_w = clamp(mix(0.64f, 0.96f, pow(1.0f - NdotV, 2.0f)), 0.64f, 0.96f);
-            } else if (refl_mask >= 0.60f) {
-                // Metallic reflectors: crisp reflections; brushed gold tints warm
-                float metal_f = (refl_mask - 0.60f) * 2.5f;
-                fresnel_w = mix(0.45f, 0.90f, pow(1.0f - NdotV, 2.8f)) * smoothstep(0.42f, 0.04f, roughness) * mix(0.65f, 1.0f, metal_f);
-                float satin_t = smoothstep(0.06f, 0.14f, roughness);
-                if (satin_t > 0.01f) {
-                    float3 c_tint = clamp(hdr / max(max(hdr.r, max(hdr.g, hdr.b)), 0.04f), float3(0.35f), float3(1.0f));
-                    ssr_col = mix(ssr_col, ssr_col * mix(float3(1.0f), c_tint, 0.65f), satin_t);
-                }
-            } else {
-                // Dielectric glossy reflectors: wet stone meniscus & puddles (0.42)
-                float diel_s = clamp(refl_mask * 2.0f, 0.0f, 1.0f);
-                fresnel_w = clamp(0.14f + 0.80f * pow(1.0f - NdotV, 3.5f), 0.14f, 0.88f) * diel_s;
+            if (has_ssgi) {
+                float3 ssgi = max(ssgi_tex.sample(lin_samp, uv).rgb, float3(0.0f));
+                float hl_damp = mix(1.0f, 0.25f, smoothstep(0.8f, 3.2f, lum));
+                float gi_mat_w = 1.0f - clamp(refl_mask, 0.0f, 1.0f) * 0.85f;
+                float gh_c = (sky_on && sun_int > 0.25f && sun_dir.y < 0.36f)
+                    ? (smoothstep(0.36f, 0.14f, sun_dir.y) * smoothstep(0.25f, 0.85f, sun_int))
+                    : 0.0f;
+                float3 gi_tint = mix(float3(1.0f), float3(0.54f, 0.76f, 1.32f), gh_c * (1.0f - smoothstep(0.10f, 0.55f, lum)));
+                float ssgi_strength = mix(0.28f, 0.42f, smoothstep(0.15f, 1.2f, sun_int)) * mix(1.0f, 0.48f, gh_c);
+                hdr += ssgi * gi_tint * (ssgi_strength * gi_mat_w * hl_damp * mix(0.45f, 1.0f, ao_curved));
             }
-            hdr = mix(hdr, ssr_col, clamp(ssr.a * fresnel_w, 0.0f, 0.95f));
-        }
-    }
 
-    // Subtle Golden Hour 12-tap radial crepuscular god-rays streaming through the Roman arches
-    if (sky_on && sun_int > 0.2f && sun_dir.y < 0.35f && sun_dir.y > -0.04f) {
-        float4 cp0 = ubo.inv_view_proj * float4(0.0f, 0.0f, 0.0f, 1.0f);
-        float4 cp1 = ubo.inv_view_proj * float4(0.0f, 0.0f, 0.9f, 1.0f);
-        float cw0 = (cp0.w >= 0.0f) ? max(cp0.w, 1e-5f) : min(cp0.w, -1e-5f);
-        float cw1 = (cp1.w >= 0.0f) ? max(cp1.w, 1e-5f) : min(cp1.w, -1e-5f);
-        float3 cam_fwd = safe_normalize(cp1.xyz / cw1 - cp0.xyz / cw0, float3(0.0f, 0.0f, -1.0f));
-        float fwd_dot = dot(cam_fwd, sun_dir);
-        if (fwd_dot > 0.25f) {
-            float4 sun_clip = ubo.view_proj * float4(ubo.eye_and_flags.xyz + sun_dir * 200.0f, 1.0f);
-            if (sun_clip.w > 1e-4f) {
-                float2 sun_uv = (sun_clip.xy / sun_clip.w) * 0.5f + 0.5f;
-                float2 delta_uv = sun_uv - uv;
-                float ray_len = length(delta_uv);
-                float2 step_uv = delta_uv * (min(ray_len, 0.85f) / max(ray_len, 1e-4f)) * (1.0f / 12.0f);
-                float jitter = ign_noise(in.position.xy);
-                float2 sample_uv = uv + step_uv * jitter;
-                float illum_decay = 1.0f;
-                float shaft_acc = 0.0f;
-                for (int s = 0; s < 12; s++) {
-                    if (sample_uv.x >= 0.0f && sample_uv.x <= 1.0f && sample_uv.y >= 0.0f && sample_uv.y <= 1.0f) {
-                        float sd = depth_tex.sample(pt_samp, sample_uv);
-                        if (sd >= 0.9999f) {
-                            float2 e2 = min(sample_uv, 1.0f - sample_uv);
-                            float ef = smoothstep(0.0f, 0.06f, min(e2.x, e2.y));
-                            shaft_acc += illum_decay * ef;
+            if (has_ssr && refl_mask > 0.02f && roughness < 0.42f) {
+                float4 ssr = ssr_tex.sample(lin_samp, uv);
+                if (ssr.a > 0.005f) {
+                    float3 N = oct_decode(nr.rg);
+                    float3 P = reconstruct_world_pos(uv, depth, ubo);
+                    float3 V = safe_normalize(ubo.eye_and_flags.xyz - P, float3(0.0f, 0.0f, 1.0f));
+                    float NdotV = max(dot(N, V), 1e-4f);
+                    float3 ssr_col = max(ssr.rgb, float3(0.0f));
+                    float fresnel_w;
+                    if (refl_mask > 0.78f && roughness < 0.08f) {
+                        float om = 1.0f - NdotV;
+                        fresnel_w = clamp(mix(0.64f, 0.96f, om * om), 0.64f, 0.96f);
+                    } else if (refl_mask >= 0.60f) {
+                        float metal_f = (refl_mask - 0.60f) * 2.5f;
+                        fresnel_w = mix(0.45f, 0.90f, pow(1.0f - NdotV, 2.8f)) * smoothstep(0.42f, 0.04f, roughness) * mix(0.65f, 1.0f, metal_f);
+                        float satin_t = smoothstep(0.06f, 0.14f, roughness);
+                        if (satin_t > 0.01f) {
+                            float3 c_tint = clamp(hdr / max(max(hdr.r, max(hdr.g, hdr.b)), 0.04f), float3(0.35f), float3(1.0f));
+                            ssr_col = mix(ssr_col, ssr_col * mix(float3(1.0f), c_tint, 0.65f), satin_t);
                         }
+                    } else {
+                        float diel_s = clamp(refl_mask * 2.0f, 0.0f, 1.0f);
+                        fresnel_w = clamp(0.14f + 0.80f * pow(1.0f - NdotV, 3.5f), 0.14f, 0.88f) * diel_s;
                     }
-                    sample_uv += step_uv;
-                    illum_decay *= 0.86f;
+                    hdr = mix(hdr, ssr_col, clamp(ssr.a * fresnel_w, 0.0f, 0.95f));
                 }
-                float shaft = shaft_acc * (1.0f / 5.26f);
-                float radial_env = exp(-ray_len * 1.45f);
-                float elev_fade = smoothstep(-0.02f, 0.04f, sun_dir.y) * smoothstep(0.35f, 0.12f, sun_dir.y);
-                float align_fade = smoothstep(0.25f, 0.55f, fwd_dot);
-                // Distance-mask crepuscular god-rays so they stream through the distant Roman archways and never wash out foreground masonry
-                float ray_depth_mask = 1.0f;
-                if (depth < 0.9999f) {
-                    float3 P_ray = reconstruct_world_pos(uv, depth, ubo);
-                    float cam_dist_ray = length(P_ray - ubo.eye_and_flags.xyz);
-                    ray_depth_mask = mix(0.06f, 1.0f, smoothstep(11.5f, 20.0f, cam_dist_ray));
-                }
-                float3 ray_col = ubo.atmo_sun_col_size.rgb * float3(1.12f, 0.86f, 0.62f);
-                hdr += ray_col * (shaft * radial_env * elev_fade * align_fade * ray_depth_mask * clamp(sun_int, 0.0f, 2.2f) * 0.32f);
             }
         }
     }
 
-    float bloom_strength = clamp(ubo.atmo_gnd_amb_bloom.w, 0.0f, 2.0f);
+    // Subtle Golden Hour 12-tap radial crepuscular god-rays (sun_uv precomputed once on CPU!)
+    if (pc.sun_uv_str.z > 0.001f) {
+        float ray_depth_mask = 1.0f;
+        if (depth < 0.9999f) {
+            float m23 = ubo.inv_view_proj[2].w;
+            float m33 = ubo.inv_view_proj[3].w;
+            float cam_dist_ray = fast_view_z(depth, m23, m33, abs(m23) > 1e-6f, 100.0f);
+            ray_depth_mask = mix(0.06f, 1.0f, smoothstep(11.5f, 20.0f, cam_dist_ray));
+        }
+        float2 delta_uv = pc.sun_uv_str.xy - uv;
+        float ray_len = length(delta_uv);
+        float2 step_uv = delta_uv * (min(ray_len, 0.85f) / max(ray_len, 1e-4f)) * (1.0f / 12.0f);
+        float jitter = ign_noise(in.position.xy);
+        float2 sample_uv = uv + step_uv * jitter;
+        float illum_decay = 1.0f;
+        float shaft_acc = 0.0f;
+        for (int s = 0; s < 12; s++) {
+            if (sample_uv.x >= 0.0f && sample_uv.x <= 1.0f && sample_uv.y >= 0.0f && sample_uv.y <= 1.0f) {
+                float sd = depth_tex.sample(pt_samp, sample_uv);
+                if (sd >= 0.9999f) {
+                    float2 e2 = min(sample_uv, 1.0f - sample_uv);
+                    float ef = smoothstep(0.0f, 0.06f, min(e2.x, e2.y));
+                    shaft_acc += illum_decay * ef;
+                }
+            }
+            sample_uv += step_uv;
+            illum_decay *= 0.86f;
+        }
+        float shaft = shaft_acc * (1.0f / 5.26f);
+        float radial_env = exp(-ray_len * 1.45f);
+        float3 ray_col = ubo.atmo_sun_col_size.rgb * float3(1.12f, 0.86f, 0.62f);
+        hdr += ray_col * (shaft * radial_env * ray_depth_mask * pc.sun_uv_str.z * 0.32f);
+    }
+
     float day_exp = mix(1.0f, 1.12f, smoothstep(1.5f, 5.0f, sun_int) * smoothstep(0.22f, 0.48f, sun_dir.y));
     float exposure = max(ubo.atmo_sky_horiz_exp.w, 0.05f) * day_exp;
     hdr += bloom * (0.072f * bloom_strength);
 
-    // Subtle optical edge chromatic aberration (0.35px radial R/B offset toward screen corners)
+    // Subtle optical edge chromatic aberration (reuses already-fetched `scene.rb`, saving 2 full-res fetches)
     float2 rad_dir = uv - 0.5f;
     float rad2 = dot(rad_dir, rad_dir);
     if (rad2 > 0.03f) {
         float2 ca_off = rad_dir * (0.70f * rad2) * ubo.screen_params.xy;
-        float dr = max(hdr_tex.sample(lin_samp, uv + ca_off).r, 0.0f) - max(hdr_tex.sample(lin_samp, uv).r, 0.0f);
-        float db = max(hdr_tex.sample(lin_samp, uv - ca_off).b, 0.0f) - max(hdr_tex.sample(lin_samp, uv).b, 0.0f);
+        float dr = max(hdr_tex.sample(lin_samp, uv + ca_off).r, 0.0f) - max(scene.r, 0.0f);
+        float db = max(hdr_tex.sample(lin_samp, uv - ca_off).b, 0.0f) - max(scene.b, 0.0f);
         hdr.r = max(hdr.r + dr * 0.55f, 0.0f);
         hdr.b = max(hdr.b + db * 0.55f, 0.0f);
     }
 
-    // AgX Punchy filmic tone mapping -> sRGB
     float3 lin = agx_punchy_tonemap(hdr * exposure);
     float3 srgb = linear_to_srgb(lin);
 
-    // Subtle optical vignette (0.10)
     float2 vc = uv * 2.0f - 1.0f;
     float vig = clamp(1.0f - 0.10f * dot(vc, vc), 0.78f, 1.0f);
     srgb *= vig;
 
-    // Ultra-subtle optical film grain (0.005) + triangular dither (eliminates 8-bit sky & shadow banding)
     float srgb_luma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
     float grain_env = smoothstep(0.02f, 0.25f, srgb_luma) * (1.0f - smoothstep(0.78f, 0.98f, srgb_luma));
     float grain = (ign_noise(in.position.xy + float2(ubo.atmo_sky_params.z * 37.0f, 11.3f)) - 0.5f) * 0.010f * grain_env;
-    float n1 = hash21(in.position.xy);
-    float n2 = hash21(in.position.xy + float2(13.7f, 29.3f));
+    float n1 = ign_noise(in.position.xy);
+    float n2 = ign_noise(in.position.xy + float2(13.7f, 29.3f));
     float dither = (n1 + n2 - 1.0f) / 255.0f;
     srgb = clamp(srgb + grain + dither, 0.0f, 1.0f);
 
@@ -3908,6 +4196,7 @@ struct WaterVsOut {
 #define FOAM_TEX(uv) t_foam.sample(s_clamp, uv, level(0.0f))
 #define TRAIL_TEX(uv) t_trail.sample(s_clamp, uv, level(0.0f))
 #define SCENE_AT(uv) scene_at(uv)
+#define SCENE_HERE() scene_here()
 #define MIRROR_TEX(uv) t_mirror.sample(s_clamp, uv, level(0.0f)).rgb
 #define PROJECT(p) project_uv(p)
 #define PROJECT_FLAT(p) project_uv(p)
@@ -3953,6 +4242,11 @@ struct WaterFx {
     float4 scene_at(float2 uv) {
         int2 size = int2(int(t_scene.get_width()), int(t_scene.get_height()));
         return t_scene.read(uint2(clamp(int2(uv * float2(size)), int2(0), size - 1)));
+    }
+
+    float4 scene_here() {
+        int2 size = int2(int(t_scene.get_width()), int(t_scene.get_height()));
+        return t_scene.read(uint2(clamp(int2(pixel), int2(0), size - 1)));
     }
 )MSL";
 
@@ -4283,12 +4577,18 @@ static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLRenderPipelineState> g_sky_pipe = nil;
 static id<MTLRenderPipelineState> g_pipe = nil;
+static id<MTLRenderPipelineState> g_pipe_simple = nil;
+static id<MTLRenderPipelineState> g_pipe_unlit = nil;
+static id<MTLRenderPipelineState> g_pipe_pbr = nil;
+static id<MTLRenderPipelineState> g_pipe_pbr_scanned = nil;
 static id<MTLRenderPipelineState> g_pipe_alpha = nil;
+static id<MTLRenderPipelineState> g_pipe_alpha_unlit = nil;
 static id<MTLRenderPipelineState> g_shadow_pipe = nil;
 static id<MTLRenderPipelineState> g_pt_shadow_pipe = nil;
 static id<MTLRenderPipelineState> g_prefilter_pipe = nil;
 static id<MTLRenderPipelineState> g_gtao_pipe = nil;
 static id<MTLRenderPipelineState> g_gtao_blur_pipe = nil;
+static id<MTLRenderPipelineState> g_half_hz_pipe = nil;
 static id<MTLRenderPipelineState> g_ssr_pipe = nil;
 static id<MTLRenderPipelineState> g_ssr_blur_pipe = nil;
 static id<MTLRenderPipelineState> g_ssgi_pipe = nil;
@@ -4310,10 +4610,16 @@ static id<MTLSamplerState> g_clamp_linear_samp = nil;
 static id<MTLSamplerState> g_shadow_samp = nil;
 static id<MTLSamplerState> g_cube_samp = nil;
 static id<MTLSamplerState> g_pbr_samp = nil;
+static id<MTLSamplerState> g_sky_noise_samp = nil;
+static id<MTLTexture> g_sky_noise_3d = nil;
+static id<MTLTexture> g_sky_noise_2d = nil;
 static id<MTLBuffer> g_builtin_vb = nil;
 static id<MTLBuffer> g_builtin_ib = nil;
 static MeshRange g_builtin[3];
 static id<MTLBuffer> g_inst_buf = nil;
+static id<MTLBuffer> g_mirror_inst_buf = nil;
+static id<MTLBuffer> g_readback_buf = nil;
+static size_t g_readback_cap = 0u;
 static id<MTLTexture> g_shadow_tex = nil;
 static id<MTLTexture> g_pt_shadow_tex = nil;
 static id<MTLTexture> g_env_raw_cube = nil;
@@ -4331,6 +4637,7 @@ static id<MTLTexture> g_gbuf_nr_tex = nil;
 static id<MTLTexture> g_depth_tex = nil;
 static id<MTLTexture> g_ao_raw_tex = nil;
 static id<MTLTexture> g_ao_blur_tex = nil;
+static id<MTLTexture> g_half_hz_tex = nil;
 static id<MTLTexture> g_ssr_tex = nil;
 static id<MTLTexture> g_ssr_blur_tex = nil;
 static id<MTLTexture> g_ssgi_tex = nil;
@@ -4380,18 +4687,44 @@ static bool ensure_metal(void) {
         return false;
     }
 
+    MTLFunctionConstantValues *cv0 = [MTLFunctionConstantValues new];
+    uint32_t m0 = 0u, m1 = 1u, m2 = 2u, m3 = 3u, m4 = 4u;
+    [cv0 setConstantValue:&m0 type:MTLDataTypeUInt atIndex:0];
+    MTLFunctionConstantValues *cv1 = [MTLFunctionConstantValues new];
+    [cv1 setConstantValue:&m1 type:MTLDataTypeUInt atIndex:0];
+    MTLFunctionConstantValues *cv2 = [MTLFunctionConstantValues new];
+    [cv2 setConstantValue:&m2 type:MTLDataTypeUInt atIndex:0];
+    MTLFunctionConstantValues *cv3 = [MTLFunctionConstantValues new];
+    [cv3 setConstantValue:&m3 type:MTLDataTypeUInt atIndex:0];
+    MTLFunctionConstantValues *cv4 = [MTLFunctionConstantValues new];
+    [cv4 setConstantValue:&m4 type:MTLDataTypeUInt atIndex:0];
+    id<MTLFunction> fs_full = [lib newFunctionWithName:@"main_fs" constantValues:cv0 error:&err];
+    id<MTLFunction> fs_simple = [lib newFunctionWithName:@"main_fs" constantValues:cv1 error:&err];
+    id<MTLFunction> fs_unlit = [lib newFunctionWithName:@"main_fs" constantValues:cv2 error:&err];
+    id<MTLFunction> fs_pbr = [lib newFunctionWithName:@"main_fs" constantValues:cv3 error:&err];
+    id<MTLFunction> fs_pbr_scanned = [lib newFunctionWithName:@"main_fs" constantValues:cv4 error:&err];
+    if (!fs_full || !fs_simple || !fs_unlit || !fs_pbr || !fs_pbr_scanned) return false;
+
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"main_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"main_fs"];
+    pd.fragmentFunction = fs_full;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     g_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!g_pipe) return false;
+    pd.fragmentFunction = fs_simple;
+    g_pipe_simple = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    pd.fragmentFunction = fs_unlit;
+    g_pipe_unlit = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    pd.fragmentFunction = fs_pbr;
+    g_pipe_pbr = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    pd.fragmentFunction = fs_pbr_scanned;
+    g_pipe_pbr_scanned = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!g_pipe || !g_pipe_simple || !g_pipe_unlit || !g_pipe_pbr || !g_pipe_pbr_scanned) return false;
 
     MTLRenderPipelineDescriptor *apd = [MTLRenderPipelineDescriptor new];
     apd.vertexFunction = pd.vertexFunction;
-    apd.fragmentFunction = pd.fragmentFunction;
+    apd.fragmentFunction = fs_full;
     apd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     apd.colorAttachments[0].blendingEnabled = YES;
     apd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
@@ -4405,7 +4738,9 @@ static bool ensure_metal(void) {
     apd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     apd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     g_pipe_alpha = [g_dev newRenderPipelineStateWithDescriptor:apd error:&err];
-    if (!g_pipe_alpha) return false;
+    apd.fragmentFunction = fs_unlit;
+    g_pipe_alpha_unlit = [g_dev newRenderPipelineStateWithDescriptor:apd error:&err];
+    if (!g_pipe_alpha || !g_pipe_alpha_unlit) return false;
 
     MTLRenderPipelineDescriptor *shpd = [MTLRenderPipelineDescriptor new];
     shpd.vertexFunction = pd.vertexFunction;
@@ -4457,8 +4792,9 @@ static bool ensure_metal(void) {
 
     g_prefilter_pipe = make_fs_pipe(lib, @"prefilter_fs", MTLPixelFormatRGBA16Float, false);
     g_scene_copy_pipe = make_fs_pipe(lib, @"scene_copy_fs", MTLPixelFormatRGBA16Float, false);
-    g_gtao_pipe = make_fs_pipe(lib, @"gtao_fs", MTLPixelFormatRG16Float, false);
-    g_gtao_blur_pipe = make_fs_pipe(lib, @"gtao_blur_fs", MTLPixelFormatRG16Float, false);
+    g_gtao_pipe = make_fs_pipe(lib, @"gtao_fs", MTLPixelFormatRGBA16Float, false);
+    g_gtao_blur_pipe = make_fs_pipe(lib, @"gtao_blur_fs", MTLPixelFormatRGBA16Float, false);
+    g_half_hz_pipe = make_fs_pipe(lib, @"half_hz_fs", MTLPixelFormatRGBA16Float, false);
     g_ssr_pipe = make_fs_pipe(lib, @"ssr_fs", MTLPixelFormatRGBA16Float, false);
     g_ssr_blur_pipe = make_fs_pipe(lib, @"ssr_blur_fs", MTLPixelFormatRGBA16Float, false);
     g_ssgi_pipe = make_fs_pipe(lib, @"ssgi_fs", MTLPixelFormatRGBA16Float, false);
@@ -4467,14 +4803,14 @@ static bool ensure_metal(void) {
     g_bloom_down_pipe = make_fs_pipe(lib, @"bloom_down_fs", MTLPixelFormatRGBA16Float, false);
     g_bloom_up_pipe = make_fs_pipe(lib, @"bloom_up_fs", MTLPixelFormatRGBA16Float, true);
     g_composite_pipe = make_fs_pipe(lib, @"composite_fs", MTLPixelFormatRGBA8Unorm, false);
-    if (!g_prefilter_pipe || !g_gtao_pipe || !g_gtao_blur_pipe ||
+    if (!g_prefilter_pipe || !g_gtao_pipe || !g_gtao_blur_pipe || !g_half_hz_pipe ||
         !g_ssr_pipe || !g_ssr_blur_pipe || !g_ssgi_pipe || !g_ssgi_blur_pipe ||
         !g_bloom_prefilter_pipe || !g_bloom_down_pipe || !g_bloom_up_pipe || !g_composite_pipe) {
         return false;
     }
 
     MTLDepthStencilDescriptor *sdsd = [MTLDepthStencilDescriptor new];
-    sdsd.depthCompareFunction = MTLCompareFunctionAlways;
+    sdsd.depthCompareFunction = MTLCompareFunctionLessEqual;
     sdsd.depthWriteEnabled = NO;
     g_ds_sky = [g_dev newDepthStencilStateWithDescriptor:sdsd];
 
@@ -4527,6 +4863,50 @@ static bool ensure_metal(void) {
     psd.maxAnisotropy = 8;
     g_pbr_samp = [g_dev newSamplerStateWithDescriptor:psd];
 
+    MTLSamplerDescriptor *snsd = [MTLSamplerDescriptor new];
+    snsd.minFilter = MTLSamplerMinMagFilterLinear;
+    snsd.magFilter = MTLSamplerMinMagFilterLinear;
+    snsd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    snsd.sAddressMode = MTLSamplerAddressModeRepeat;
+    snsd.tAddressMode = MTLSamplerAddressModeRepeat;
+    snsd.rAddressMode = MTLSamplerAddressModeRepeat;
+    g_sky_noise_samp = [g_dev newSamplerStateWithDescriptor:snsd];
+
+    {
+        uint8_t *n3 = sky_build_noise_3d();
+        if (n3) {
+            MTLTextureDescriptor *td3 = [MTLTextureDescriptor new];
+            td3.textureType = MTLTextureType3D;
+            td3.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            td3.width = SKY_NOISE_3D_DIM;
+            td3.height = SKY_NOISE_3D_DIM;
+            td3.depth = SKY_NOISE_3D_DIM;
+            td3.usage = MTLTextureUsageShaderRead;
+            td3.storageMode = MTLStorageModeShared;
+            g_sky_noise_3d = [g_dev newTextureWithDescriptor:td3];
+            [g_sky_noise_3d replaceRegion:MTLRegionMake3D(0, 0, 0, SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM, SKY_NOISE_3D_DIM)
+                              mipmapLevel:0
+                                    slice:0
+                                withBytes:n3
+                              bytesPerRow:SKY_NOISE_3D_DIM * 4u
+                            bytesPerImage:SKY_NOISE_3D_DIM * SKY_NOISE_3D_DIM * 4u];
+            free(n3);
+        }
+        uint8_t *n2 = sky_build_noise_2d();
+        if (n2) {
+            MTLTextureDescriptor *td2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                width:SKY_NOISE_2D_DIM height:SKY_NOISE_2D_DIM mipmapped:NO];
+            td2.usage = MTLTextureUsageShaderRead;
+            td2.storageMode = MTLStorageModeShared;
+            g_sky_noise_2d = [g_dev newTextureWithDescriptor:td2];
+            [g_sky_noise_2d replaceRegion:MTLRegionMake2D(0, 0, SKY_NOISE_2D_DIM, SKY_NOISE_2D_DIM)
+                              mipmapLevel:0
+                                withBytes:n2
+                              bytesPerRow:SKY_NOISE_2D_DIM * 4u];
+            free(n2);
+        }
+    }
+
     MeshBuilder mb = {0};
     build_builtins(&mb, g_builtin);
     g_builtin_vb = [g_dev newBufferWithBytes:mb.verts length:(size_t)mb.v_len * sizeof(Scene3DVertex) options:MTLResourceStorageModeShared];
@@ -4534,6 +4914,7 @@ static bool ensure_metal(void) {
     free(mb.verts); free(mb.inds);
 
     g_inst_buf = [g_dev newBufferWithLength:(size_t)SCENE3D_MAX_INSTANCES * sizeof(Scene3DInstance) options:MTLResourceStorageModeShared];
+    g_mirror_inst_buf = [g_dev newBufferWithLength:(size_t)SCENE3D_MAX_INSTANCES * sizeof(Scene3DInstance) options:MTLResourceStorageModeShared];
 
     MTLTextureDescriptor *std = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:SHADOW_MAP_DIM height:SHADOW_MAP_DIM mipmapped:NO];
     std.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -4554,12 +4935,12 @@ static bool ensure_metal(void) {
 
     MTLTextureDescriptor *edtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:ENV_CUBE_DIM height:ENV_CUBE_DIM mipmapped:NO];
     edtd.usage = MTLTextureUsageRenderTarget;
-    edtd.storageMode = MTLStorageModePrivate;
+    edtd.storageMode = MTLStorageModeMemoryless;
     g_env_depth = [g_dev newTextureWithDescriptor:edtd];
 
     MTLTextureDescriptor *enrtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:ENV_CUBE_DIM height:ENV_CUBE_DIM mipmapped:NO];
     enrtd.usage = MTLTextureUsageRenderTarget;
-    enrtd.storageMode = MTLStorageModePrivate;
+    enrtd.storageMode = MTLStorageModeMemoryless;
     g_env_nr_dummy = [g_dev newTextureWithDescriptor:enrtd];
 
     MTLTextureDescriptor *patd = [MTLTextureDescriptor new];
@@ -4587,6 +4968,21 @@ static bool ensure_metal(void) {
     g_pbr_albedo_mask = 0u;
     g_pbr_ormh_mask = 0u;
     g_pbr_layer_mask = 0u;
+
+    if (mac_profile_enabled() && [g_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        for (id<MTLCounterSet> cs in g_dev.counterSets) {
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
+                csd.counterSet = cs;
+                csd.storageMode = MTLStorageModeShared;
+                csd.sampleCount = PROF_PASS_COUNT * 2u;
+                csd.label = @"scene3d_timestamps";
+                NSError *cserr = nil;
+                g_ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cserr];
+                break;
+            }
+        }
+    }
 
     MTLTextureDescriptor *wtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:1 height:1 mipmapped:NO];
     wtd.usage = MTLTextureUsageShaderRead;
@@ -4679,13 +5075,20 @@ static id<MTLTexture> make_target(MTLPixelFormat format, NSUInteger w, NSUIntege
     return [g_dev newTextureWithDescriptor:td];
 }
 
+static id<MTLTexture> make_memoryless_target(MTLPixelFormat format, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeMemoryless;
+    return [g_dev newTextureWithDescriptor:td];
+}
+
 static void ensure_water_targets(void) {
     if (g_scene_copy_tex && g_scene_copy_tex.width == g_rt_w && g_scene_copy_tex.height == g_rt_h) return;
     NSUInteger mw = g_rt_w > 1u ? g_rt_w / 2u : 1u, mh = g_rt_h > 1u ? g_rt_h / 2u : 1u;
     g_scene_copy_tex = make_target(MTLPixelFormatRGBA16Float, g_rt_w, g_rt_h);
     g_mirror_tex = make_target(MTLPixelFormatRGBA16Float, mw, mh);
-    g_mirror_nr_tex = make_target(MTLPixelFormatRGBA16Float, mw, mh);
-    g_mirror_depth_tex = make_target(MTLPixelFormatDepth32Float, mw, mh);
+    g_mirror_nr_tex = make_memoryless_target(MTLPixelFormatRGBA16Float, mw, mh);
+    g_mirror_depth_tex = make_memoryless_target(MTLPixelFormatDepth32Float, mw, mh);
 }
 
 // Uploads changed water textures. Returns true when all exist and the water can be drawn.
@@ -4740,7 +5143,7 @@ static void sync_metal_pbr_arrays(id<MTLCommandBuffer> cb) {
             op[i * 4u + 0u] = 128u;
             op[i * 4u + 1u] = 178u;
             op[i * 4u + 2u] = 255u;
-            op[i * 4u + 3u] = 255u;
+            op[i * 4u + 3u] = 128u;
         }
         for (uint32_t layer = 0u; layer < PBR_TEX_LAYERS; layer++) {
             [blit copyFromBuffer:alb_def
@@ -4773,7 +5176,31 @@ static void sync_metal_pbr_arrays(id<MTLCommandBuffer> cb) {
         bool is_ormh = ((t - PBR_SLOT_BASE) & 1u) != 0u;
         if (layer < PBR_TEX_LAYERS && g_cpu_tex[t].rgba && g_cpu_tex[t].w > 0u && g_cpu_tex[t].h > 0u) {
             id<MTLBuffer> stg = [g_dev newBufferWithLength:slice_bytes options:MTLResourceStorageModeShared];
-            resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].w, g_cpu_tex[t].h, (uint8_t *)[stg contents], PBR_TEX_DIM, PBR_TEX_DIM);
+            uint8_t *stg_px = (uint8_t *)[stg contents];
+            resample_rgba8_bilinear(g_cpu_tex[t].rgba, g_cpu_tex[t].w, g_cpu_tex[t].h, stg_px, PBR_TEX_DIM, PBR_TEX_DIM);
+            if (is_ormh) {
+                uint8_t *h = (uint8_t *)malloc((size_t)PBR_TEX_DIM * (size_t)PBR_TEX_DIM);
+                if (h) {
+                    for (size_t i = 0u; i < (size_t)PBR_TEX_DIM * (size_t)PBR_TEX_DIM; i++) h[i] = stg_px[i * 4u];
+                    for (uint32_t y = 0u; y < PBR_TEX_DIM; y++) {
+                        uint32_t yn = (y + 1u < PBR_TEX_DIM) ? (y + 1u) : 0u;
+                        const uint8_t *row = h + (size_t)y * PBR_TEX_DIM;
+                        const uint8_t *rown = h + (size_t)yn * PBR_TEX_DIM;
+                        uint8_t *out = stg_px + (size_t)y * PBR_TEX_DIM * 4u;
+                        for (uint32_t x = 0u; x < PBR_TEX_DIM; x++) {
+                            uint32_t xn = (x + 1u < PBR_TEX_DIM) ? (x + 1u) : 0u;
+                            int h0 = (int)row[x];
+                            int dx = (int)row[xn] - h0;
+                            int dy = (int)rown[x] - h0;
+                            if (dx < -127) dx = -127; else if (dx > 127) dx = 127;
+                            if (dy < -127) dy = -127; else if (dy > 127) dy = 127;
+                            out[x * 4u + 0u] = (uint8_t)(128 + dx);
+                            out[x * 4u + 3u] = (uint8_t)(128 + dy);
+                        }
+                    }
+                    free(h);
+                }
+            }
             [blit copyFromBuffer:stg
                     sourceOffset:0
                sourceBytesPerRow:PBR_TEX_DIM * 4u
@@ -4960,34 +5387,46 @@ static bool mac_instance_visible(const MacFrustum *f, const Scene3DInstance *ins
     return true;
 }
 
+static id<MTLRenderPipelineState> pick_opaque_pipe(const Scene3DInstance *inst, bool shore_on) {
+    uint32_t mat = inst_material(inst);
+    if (shore_on && mat == SCENE3D_MAT_SHORE) return g_pipe_shore;
+    if ((inst->shape & SCENE3D_FLAG_UNLIT) != 0u) return g_pipe_unlit;
+    if (mat == 0u) return g_pipe_simple;
+    if (mat == 3u) return g_pipe;
+    return ((g_pbr_layer_mask & 0x7Fu) == 0x7Fu) ? g_pipe_pbr_scanned : g_pipe_pbr;
+}
+
 static void draw_opaque_runs(
     id<MTLRenderCommandEncoder> enc, const Scene3DInstance *dst,
     const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
     const uint32_t counts[SCENE3D_MAX_MESHES],
     bool shore_on
 ) {
-    bool shore_bound = false;
+    id<MTLRenderPipelineState> bound_pipe = nil;
+    uint32_t bound_tex = UINT32_MAX;
     for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
         if (counts[m] == 0u) continue;
         uint32_t k = 0u;
         while (k < counts[m]) {
             uint32_t tex = (dst[opaque_offsets[m] + k].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
             if (tex >= SCENE3D_MAX_TEXTURES || !g_tex[tex]) tex = 0u;
-            bool shore = shore_on && inst_material(&dst[opaque_offsets[m] + k]) == SCENE3D_MAT_SHORE;
-            if (shore != shore_bound) {
-                [enc setRenderPipelineState:shore ? g_pipe_shore : g_pipe];
-                shore_bound = shore;
+            id<MTLRenderPipelineState> pipe = pick_opaque_pipe(&dst[opaque_offsets[m] + k], shore_on);
+            if (pipe != bound_pipe) {
+                [enc setRenderPipelineState:pipe];
+                bound_pipe = pipe;
             }
             uint32_t run = 1u;
             while (k + run < counts[m]) {
-                bool ns = shore_on && inst_material(&dst[opaque_offsets[m] + k + run]) == SCENE3D_MAT_SHORE;
-                if (ns != shore) break;
+                if (pick_opaque_pipe(&dst[opaque_offsets[m] + k + run], shore_on) != pipe) break;
                 uint32_t nt = (dst[opaque_offsets[m] + k + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
                 if (nt >= SCENE3D_MAX_TEXTURES || !g_tex[nt]) nt = 0u;
                 if (nt != tex) break;
                 run++;
             }
-            [enc setFragmentTexture:g_tex[tex] atIndex:1];
+            if (tex != bound_tex) {
+                [enc setFragmentTexture:g_tex[tex] atIndex:1];
+                bound_tex = tex;
+            }
             draw_bucket(enc, m, opaque_offsets[m] + k, run);
             k += run;
         }
@@ -4995,20 +5434,31 @@ static void draw_opaque_runs(
 }
 
 static void draw_alpha_runs(id<MTLRenderCommandEncoder> enc, const Scene3DInstance *dst, uint32_t base_offset, uint32_t count) {
+    id<MTLRenderPipelineState> bound_pipe = nil;
+    uint32_t bound_tex = UINT32_MAX;
     uint32_t i = 0u;
     while (i < count) {
         uint32_t m = dst[base_offset + i].shape & 0xFFu;
         uint32_t tex = (dst[base_offset + i].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
         if (tex >= SCENE3D_MAX_TEXTURES || !g_tex[tex]) tex = 0u;
+        id<MTLRenderPipelineState> pipe = ((dst[base_offset + i].shape & SCENE3D_FLAG_UNLIT) != 0u) ? g_pipe_alpha_unlit : g_pipe_alpha;
+        if (pipe != bound_pipe) {
+            [enc setRenderPipelineState:pipe];
+            bound_pipe = pipe;
+        }
         uint32_t run = 1u;
         while (i + run < count) {
             uint32_t nm = dst[base_offset + i + run].shape & 0xFFu;
             uint32_t nt = (dst[base_offset + i + run].shape >> SCENE3D_TEX_SHIFT) & SCENE3D_TEX_MASK;
             if (nt >= SCENE3D_MAX_TEXTURES || !g_tex[nt]) nt = 0u;
-            if (nm != m || nt != tex) break;
+            id<MTLRenderPipelineState> np = ((dst[base_offset + i + run].shape & SCENE3D_FLAG_UNLIT) != 0u) ? g_pipe_alpha_unlit : g_pipe_alpha;
+            if (nm != m || nt != tex || np != pipe) break;
             run++;
         }
-        [enc setFragmentTexture:g_tex[tex] atIndex:1];
+        if (tex != bound_tex) {
+            [enc setFragmentTexture:g_tex[tex] atIndex:1];
+            bound_tex = tex;
+        }
         draw_bucket(enc, m, base_offset + i, run);
         i += run;
     }
@@ -5064,19 +5514,155 @@ static void bind_water(id<MTLRenderCommandEncoder> enc) {
     [enc setFragmentSamplerState:g_clamp_linear_samp atIndex:5];
 }
 
+static void mac_quat_rotate(const float q[4], const float v[3], float out[3]) {
+    float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+// Conservative screen-space UV bounds [u0, v0, u1, v1] of visible water instances, padded for wave bend/refraction.
+// Returns true if any matching water instance projected onto the screen.
+static bool mac_water_uv_bounds(
+    const float vp[16], const Scene3DInstance *water_insts, uint32_t water_count,
+    bool mirror_only, float water_level, float pad, float out_uv[4]
+) {
+    float u0 = 1.0f, v0 = 1.0f, u1 = 0.0f, v1 = 0.0f;
+    bool any = false;
+    static const uint8_t k_edges[12][2] = {
+        {0,1},{2,3},{4,5},{6,7},
+        {0,2},{1,3},{4,6},{5,7},
+        {0,4},{1,5},{2,6},{3,7},
+    };
+    const float near_w = 0.05f;
+    const float pad_y = mirror_only ? 0.6f : 2.5f;
+    for (uint32_t i = 0u; i < water_count; i++) {
+        const Scene3DInstance *ins = &water_insts[i];
+        // Water shader only samples the mirror texture when |wp.y - w_level()| < 0.8.
+        if (mirror_only && fabsf(ins->pos[1] - water_level) >= 1.2f) continue;
+        uint32_t m = ins->shape & 0xFFu;
+        float bmin[3] = { -1.0f, -1.0f, -1.0f };
+        float bmax[3] = {  1.0f,  1.0f,  1.0f };
+        if (m >= SCENE3D_FIRST_CUSTOM && m < SCENE3D_MAX_MESHES && g_cpu_meshes[m].vcount > 0u) {
+            memcpy(bmin, g_cpu_meshes[m].min_xyz, sizeof(bmin));
+            memcpy(bmax, g_cpu_meshes[m].max_xyz, sizeof(bmax));
+        }
+        // Account for wave vertex displacement above/below local water mesh Y.
+        float c[8][4];
+        for (int k = 0; k < 8; k++) {
+            float lv[3] = {
+                ((k & 1) ? bmax[0] : bmin[0]) * ins->scale[0],
+                ((k & 2) ? bmax[1] : bmin[1]) * ins->scale[1] + ((k & 2) ? pad_y : -pad_y),
+                ((k & 4) ? bmax[2] : bmin[2]) * ins->scale[2],
+            };
+            float rv[3];
+            mac_quat_rotate(ins->quat, lv, rv);
+            float wx = rv[0] + ins->pos[0];
+            float wy = rv[1] + ins->pos[1];
+            float wz = rv[2] + ins->pos[2];
+            c[k][0] = vp[0] * wx + vp[4] * wy + vp[8]  * wz + vp[12];
+            c[k][1] = vp[1] * wx + vp[5] * wy + vp[9]  * wz + vp[13];
+            c[k][2] = vp[2] * wx + vp[6] * wy + vp[10] * wz + vp[14];
+            c[k][3] = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15];
+        }
+        for (int e = 0; e < 12; e++) {
+            const float *a = c[k_edges[e][0]];
+            const float *b = c[k_edges[e][1]];
+            bool a_in = a[3] >= near_w;
+            bool b_in = b[3] >= near_w;
+            if (!a_in && !b_in) continue;
+            float p0[4], p1[4];
+            memcpy(p0, a, sizeof(p0));
+            memcpy(p1, b, sizeof(p1));
+            if (!a_in) {
+                float t = (near_w - a[3]) / (b[3] - a[3]);
+                for (int j = 0; j < 4; j++) p0[j] = a[j] + t * (b[j] - a[j]);
+            } else if (!b_in) {
+                float t = (near_w - b[3]) / (a[3] - b[3]);
+                for (int j = 0; j < 4; j++) p1[j] = b[j] + t * (a[j] - b[j]);
+            }
+            float pts[2][4];
+            memcpy(pts[0], p0, sizeof(p0));
+            memcpy(pts[1], p1, sizeof(p1));
+            for (int q = 0; q < 2; q++) {
+                float u = (pts[q][0] / pts[q][3]) * 0.5f + 0.5f;
+                float v = (pts[q][1] / pts[q][3]) * 0.5f + 0.5f;
+                if (u < u0) u0 = u;
+                if (u > u1) u1 = u;
+                if (v < v0) v0 = v;
+                if (v > v1) v1 = v;
+                any = true;
+            }
+        }
+    }
+    if (!any) {
+        out_uv[0] = 0.0f; out_uv[1] = 0.0f; out_uv[2] = 1.0f; out_uv[3] = 1.0f;
+        return false;
+    }
+    out_uv[0] = fmaxf(0.0f, fminf(1.0f, u0 - pad));
+    out_uv[1] = fmaxf(0.0f, fminf(1.0f, v0 - pad));
+    out_uv[2] = fmaxf(0.0f, fminf(1.0f, u1 + pad));
+    out_uv[3] = fmaxf(0.0f, fminf(1.0f, v1 + pad));
+    if (out_uv[2] <= out_uv[0] || out_uv[3] <= out_uv[1]) {
+        out_uv[0] = 0.0f; out_uv[1] = 0.0f; out_uv[2] = 1.0f; out_uv[3] = 1.0f;
+        return false;
+    }
+    return true;
+}
+
 // Draws the scene as the still water mirrors it. The part of the target in use follows
 // the mirror quality, which the water shader reads from the same parameter.
-static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const Scene3DInstance *dst,
-                          const uint32_t opaque_offsets[SCENE3D_MAX_MESHES],
-                          const uint32_t opaque_counts[SCENE3D_MAX_MESHES],
-                          uint32_t alpha_base, uint32_t alpha_count) {
+static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const float water_uv[4]) {
     FrameUbo ubo = *frame;
+    uint32_t mirror_flags = 0u;
+    memcpy(&mirror_flags, &ubo.eye_and_flags[3], sizeof(mirror_flags));
+    mirror_flags |= 2u;
+    memcpy(&ubo.eye_and_flags[3], &mirror_flags, sizeof(mirror_flags));
     float flat_vp[16];
     const float level = g_water_params[WATER_PARAM_LEVEL];
     mac_mirror_matrices(g_cam.view_proj, level, flat_vp, ubo.view_proj);
     // The sky finds its rays from the plain camera: the laid-over near plane would bend them.
     (void)mac_invert_mat4(flat_vp, ubo.inv_view_proj);
     ubo.eye_and_flags[1] = 2.0f * level - ubo.eye_and_flags[1];
+    const float eye[3] = { ubo.eye_and_flags[0], ubo.eye_and_flags[1], ubo.eye_and_flags[2] };
+
+    MacFrustum frustum;
+    mac_extract_frustum(flat_vp, &frustum);
+    uint32_t counts[SCENE3D_MAX_MESHES] = {0}, offsets[SCENE3D_MAX_MESHES], cursor[SCENE3D_MAX_MESHES];
+    static uint8_t vis[SCENE3D_MAX_INSTANCES];
+    static MacAlphaSortItem alpha[SCENE3D_MAX_INSTANCES];
+    uint32_t alpha_count = 0u, total = 0u;
+    for (uint32_t i = 0u; i < g_inst_count; i++) {
+        uint32_t m = g_insts[i].shape & 0xFFu;
+        vis[i] = 0u;
+        if (m >= SCENE3D_MAX_MESHES || inst_material(&g_insts[i]) == SCENE3D_MAT_WATER_SURFACE ||
+            !mac_instance_visible(&frustum, &g_insts[i])) continue;
+        // Skip geometry completely submerged below the mirror plane.
+        if ((g_insts[i].shape & SCENE3D_FLAG_FLOOR_GRID) == 0u) {
+            float max_sc = fmaxf(fabsf(g_insts[i].scale[0]), fmaxf(fabsf(g_insts[i].scale[1]), fabsf(g_insts[i].scale[2])));
+            float r = max_sc * ((m >= SCENE3D_FIRST_CUSTOM && g_cpu_meshes[m].max_radius > 1.85f) ? g_cpu_meshes[m].max_radius : 1.85f);
+            if (g_insts[i].pos[1] + r < level - 0.15f) continue;
+        }
+        if ((g_insts[i].shape & SCENE3D_FLAG_ALPHA_BLEND) != 0u) {
+            float dx = g_insts[i].pos[0] - eye[0], dy = g_insts[i].pos[1] - eye[1], dz = g_insts[i].pos[2] - eye[2];
+            alpha[alpha_count++] = (MacAlphaSortItem){ i, dx * dx + dy * dy + dz * dz };
+        } else {
+            vis[i] = 1u;
+            counts[m]++;
+        }
+    }
+    for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
+        offsets[m] = cursor[m] = total;
+        total += counts[m];
+    }
+    Scene3DInstance *mdst = (Scene3DInstance *)[g_mirror_inst_buf contents];
+    for (uint32_t i = 0u; i < g_inst_count; i++) {
+        if (vis[i] != 0u) mdst[cursor[g_insts[i].shape & 0xFFu]++] = g_insts[i];
+    }
+    if (alpha_count > 1u) mac_sort_alpha_desc(alpha, alpha_count);
+    for (uint32_t i = 0u; i < alpha_count; i++) mdst[total + i] = g_insts[alpha[i].src_idx];
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = g_mirror_tex;
@@ -5090,27 +5676,50 @@ static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const 
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.storeAction = MTLStoreActionDontCare;
     rp.depthAttachment.clearDepth = 1.0;
+    mac_attach_ts(rp, PROF_MIRROR * 2u, PROF_MIRROR * 2u + 1u);
     double quality = (double)fminf(g_water_params[WATER_PARAM_MIRROR], 1.0f);
-    MTLViewport vp = { 0.0, 0.0, (double)g_mirror_tex.width * quality, (double)g_mirror_tex.height * quality, 0.0, 1.0 };
+    double vpw = (double)g_mirror_tex.width * quality;
+    double vph = (double)g_mirror_tex.height * quality;
+    MTLViewport vp = { 0.0, 0.0, vpw, vph, 0.0, 1.0 };
+    NSUInteger sx0 = (NSUInteger)floor((double)water_uv[0] * vpw);
+    NSUInteger sy0 = (NSUInteger)floor((double)water_uv[1] * vph);
+    NSUInteger sx1 = (NSUInteger)ceil((double)water_uv[2] * vpw);
+    NSUInteger sy1 = (NSUInteger)ceil((double)water_uv[3] * vph);
+    if (sx1 > g_mirror_tex.width) sx1 = g_mirror_tex.width;
+    if (sy1 > g_mirror_tex.height) sy1 = g_mirror_tex.height;
+    if (sx0 >= sx1) { sx0 = 0u; sx1 = g_mirror_tex.width; }
+    if (sy0 >= sy1) { sy0 = 0u; sy1 = g_mirror_tex.height; }
+    MTLScissorRect sc = { sx0, sy0, sx1 - sx0, sy1 - sy0 };
 
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setViewport:vp];
+    [enc setScissorRect:sc];
     [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
     [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+    if (total > 0u || alpha_count > 0u) {
+        [enc setCullMode:MTLCullModeBack];
+        [enc setFrontFacingWinding:MTLWindingClockwise];
+        bind_scene_textures(enc);
+        [enc setVertexBuffer:g_mirror_inst_buf offset:0 atIndex:1];
+    }
+    if (total > 0u) {
+        [enc setRenderPipelineState:g_pipe];
+        [enc setDepthStencilState:g_ds];
+        draw_opaque_runs(enc, mdst, offsets, counts, false);
+    }
     [enc setCullMode:MTLCullModeNone];
     [enc setRenderPipelineState:g_sky_pipe];
     [enc setDepthStencilState:g_ds_sky];
+    [enc setFragmentTexture:g_sky_noise_3d atIndex:13];
+    [enc setFragmentTexture:g_sky_noise_2d atIndex:14];
+    [enc setFragmentSamplerState:g_sky_noise_samp atIndex:4];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc setCullMode:MTLCullModeBack];
-    [enc setFrontFacingWinding:MTLWindingClockwise];
-    bind_scene_textures(enc);
-    [enc setRenderPipelineState:g_pipe];
-    [enc setDepthStencilState:g_ds];
-    draw_opaque_runs(enc, dst, opaque_offsets, opaque_counts, false);
     if (alpha_count > 0u) {
+        [enc setCullMode:MTLCullModeBack];
+        [enc setFrontFacingWinding:MTLWindingClockwise];
         [enc setRenderPipelineState:g_pipe_alpha];
         [enc setDepthStencilState:g_ds_alpha];
-        draw_alpha_runs(enc, dst, alpha_base, alpha_count);
+        draw_alpha_runs(enc, mdst, total, alpha_count);
     }
     [enc endEncoding];
 }
@@ -5118,7 +5727,7 @@ static void record_mirror(id<MTLCommandBuffer> cb, const FrameUbo *frame, const 
 // The scene is drawn at width x height and ends up in an image of out_w x out_h.
 static void ensure_render_targets(uint32_t width, uint32_t height, uint32_t out_w, uint32_t out_h) {
     if (width == g_rt_w && height == g_rt_h && g_color_tex && g_color_tex.width == out_w && g_color_tex.height == out_h && g_hdr_tex && g_gbuf_nr_tex && g_depth_tex &&
-        g_ao_raw_tex && g_ao_blur_tex && g_ssr_tex && g_ssr_blur_tex && g_ssgi_tex && g_ssgi_blur_tex && g_bloom_tex[0]) {
+        g_ao_raw_tex && g_ao_blur_tex && g_half_hz_tex && g_ssr_tex && g_ssr_blur_tex && g_ssgi_tex && g_ssgi_blur_tex && g_bloom_tex[0]) {
         return;
     }
     MTLTextureDescriptor *htd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:width height:height mipmapped:NO];
@@ -5134,19 +5743,22 @@ static void ensure_render_targets(uint32_t width, uint32_t height, uint32_t out_
 
     uint32_t half_w = width > 1u ? width / 2u : 1u;
     uint32_t half_h = height > 1u ? height / 2u : 1u;
-    MTLTextureDescriptor *atd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:half_w height:half_h mipmapped:NO];
-    atd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    atd.storageMode = MTLStorageModePrivate;
-    g_ao_raw_tex = [g_dev newTextureWithDescriptor:atd];
-    g_ao_blur_tex = [g_dev newTextureWithDescriptor:atd];
-
+    uint32_t qtr_w = half_w > 1u ? half_w / 2u : 1u;
+    uint32_t qtr_h = half_h > 1u ? half_h / 2u : 1u;
     MTLTextureDescriptor *hrtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:half_w height:half_h mipmapped:NO];
     hrtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     hrtd.storageMode = MTLStorageModePrivate;
+    g_ao_raw_tex = [g_dev newTextureWithDescriptor:hrtd];
+    g_ao_blur_tex = [g_dev newTextureWithDescriptor:hrtd];
+    g_half_hz_tex = [g_dev newTextureWithDescriptor:hrtd];
     g_ssr_tex = [g_dev newTextureWithDescriptor:hrtd];
     g_ssr_blur_tex = [g_dev newTextureWithDescriptor:hrtd];
-    g_ssgi_tex = [g_dev newTextureWithDescriptor:hrtd];
-    g_ssgi_blur_tex = [g_dev newTextureWithDescriptor:hrtd];
+
+    MTLTextureDescriptor *qrtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:qtr_w height:qtr_h mipmapped:NO];
+    qrtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    qrtd.storageMode = MTLStorageModePrivate;
+    g_ssgi_tex = [g_dev newTextureWithDescriptor:qrtd];
+    g_ssgi_blur_tex = [g_dev newTextureWithDescriptor:qrtd];
 
     uint32_t bw = width;
     uint32_t bh = height;
@@ -5161,8 +5773,14 @@ static void ensure_render_targets(uint32_t width, uint32_t height, uint32_t out_
 
     MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:out_w height:out_h mipmapped:NO];
     ctd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    ctd.storageMode = MTLStorageModeShared;
+    ctd.storageMode = MTLStorageModePrivate;
     g_color_tex = [g_dev newTextureWithDescriptor:ctd];
+
+    size_t rb_bytes = (size_t)out_w * (size_t)out_h * 4u;
+    if (!g_readback_buf || g_readback_cap < rb_bytes) {
+        g_readback_buf = [g_dev newBufferWithLength:rb_bytes options:MTLResourceStorageModeShared];
+        g_readback_cap = rb_bytes;
+    }
 
     g_rt_w = width;
     g_rt_h = height;
@@ -5283,6 +5901,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         }
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        uint32_t prof_ran = 0u;
+        uint64_t t_cpu_start = mac_clock_ns(CLOCK_MONOTONIC);
         sync_metal_pbr_arrays(cb);
         bool water_on = sync_metal_water(cb);
 
@@ -5295,7 +5915,9 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         ubo.eye_and_flags[1] = g_cam.eye[1];
         ubo.eye_and_flags[2] = g_cam.eye[2];
         uint32_t flags = (want_shadows ? 8u : 0u) | (shadow_is_moon ? 16u : 0u) | (any_active_pt_light ? 64u : 0u)
-            | (mac_cut(RENDER_CUT_SIMPLE) ? 2u : 0u);
+            | (mac_cut(RENDER_CUT_SIMPLE) ? 2u : 0u)
+            | (mac_cut(RENDER_CUT_SSGI) ? 512u : 0u)
+            | (mac_cut(RENDER_CUT_SSR) ? 1024u : 0u);
         memcpy(&ubo.eye_and_flags[3], &flags, sizeof(uint32_t));
         memcpy(ubo.light_dir_amb, g_cam.light_dir, sizeof(ubo.light_dir_amb));
         for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
@@ -5323,6 +5945,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             srp.depthAttachment.loadAction = MTLLoadActionClear;
             srp.depthAttachment.storeAction = MTLStoreActionStore;
             srp.depthAttachment.clearDepth = 1.0;
+            mac_attach_ts(srp, PROF_SHADOW * 2u, PROF_SHADOW * 2u + 1u);
+            prof_ran |= (1u << PROF_SHADOW);
             id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:srp];
             if (want_shadows && opaque_total > 0u) {
                 [senc setRenderPipelineState:g_shadow_pipe];
@@ -5350,12 +5974,14 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 2: 4x6 Omnidirectional Point-Light Cube Shadow Atlas (2304x1536 D32F, 384x384/face) ---
         uint64_t pthash = mac_pt_shadow_hash(g_point_lights, g_point_light_count, g_insts, g_inst_count);
-        if (any_active_pt_light && (!g_mac_pt_shadow_valid || g_mac_pt_shadow_hash != pthash)) {
+        if (want_shadows && any_active_pt_light && (!g_mac_pt_shadow_valid || g_mac_pt_shadow_hash != pthash)) {
             MTLRenderPassDescriptor *ptrp = [MTLRenderPassDescriptor renderPassDescriptor];
             ptrp.depthAttachment.texture = g_pt_shadow_tex;
             ptrp.depthAttachment.loadAction = MTLLoadActionClear;
             ptrp.depthAttachment.storeAction = MTLStoreActionStore;
             ptrp.depthAttachment.clearDepth = 1.0;
+            mac_attach_ts(ptrp, PROF_PT_SHADOW * 2u, PROF_PT_SHADOW * 2u + 1u);
+            prof_ran |= (1u << PROF_PT_SHADOW);
             id<MTLRenderCommandEncoder> ptenc = [cb renderCommandEncoderWithDescriptor:ptrp];
             if (opaque_total > 0u) {
                 [ptenc setRenderPipelineState:g_pt_shadow_pipe];
@@ -5366,7 +5992,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 [ptenc setVertexBuffer:g_inst_buf offset:0 atIndex:1];
                 for (uint32_t li = 0u; li < g_point_light_count && li < SCENE3D_MAX_POINT_LIGHTS; li++) {
                     if (g_point_lights[li].color_intensity[3] <= 0.05f || g_point_lights[li].pos_radius[3] <= 0.2f) continue;
-                    float far_p = fmaxf(g_point_lights[li].pos_radius[3], 1.0f);
+                    const float *lpos = g_point_lights[li].pos_radius;
+                    float far_p = fmaxf(lpos[3], 1.0f);
                     for (uint32_t face = 0u; face < 6u; face++) {
                         MTLViewport vp = {
                             (double)(face * PT_SHADOW_TILE), (double)(li * PT_SHADOW_TILE),
@@ -5378,17 +6005,28 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                         [ptenc setViewport:vp];
                         [ptenc setScissorRect:sc];
                         PointShadowUbo pt_ubo;
-                        build_point_face_vp(g_point_lights[li].pos_radius, face, 0.18f, far_p, pt_ubo.face_vp);
-                        pt_ubo.light_pos_skip[0] = g_point_lights[li].pos_radius[0];
-                        pt_ubo.light_pos_skip[1] = g_point_lights[li].pos_radius[1];
-                        pt_ubo.light_pos_skip[2] = g_point_lights[li].pos_radius[2];
+                        build_point_face_vp(lpos, face, 0.18f, far_p, pt_ubo.face_vp);
+                        pt_ubo.light_pos_skip[0] = lpos[0];
+                        pt_ubo.light_pos_skip[1] = lpos[1];
+                        pt_ubo.light_pos_skip[2] = lpos[2];
                         pt_ubo.light_pos_skip[3] = 0.06f;
                         [ptenc setVertexBytes:&pt_ubo length:sizeof(pt_ubo) atIndex:2];
                         for (uint32_t m = 0u; m < SCENE3D_MAX_MESHES; m++) {
                             if (total_opaque_counts[m] == 0u) continue;
                             uint32_t rs = 0u, rl = 0u;
                             for (uint32_t k = 0u; k < total_opaque_counts[m]; k++) {
-                                bool casts = (dst[opaque_offsets[m] + k].shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                                const Scene3DInstance *ins = &dst[opaque_offsets[m] + k];
+                                bool casts = (ins->shape & SCENE3D_FLAG_CAST_SHADOW) != 0u;
+                                if (casts) {
+                                    uint32_t mat_id = inst_material(ins);
+                                    float dx = ins->pos[0] - lpos[0];
+                                    float dy = ins->pos[1] - lpos[1];
+                                    float dz = ins->pos[2] - lpos[2];
+                                    float d2 = dx * dx + dy * dy + dz * dz;
+                                    float max_sc = fmaxf(fabsf(ins->scale[0]), fmaxf(fabsf(ins->scale[1]), fabsf(ins->scale[2])));
+                                    float cull_r = far_p + max_sc * 2.0f;
+                                    if (mat_id == 7u /* FROSTED_GLASS */ || d2 < 0.06f * 0.06f || d2 > cull_r * cull_r) casts = false;
+                                }
                                 if (casts) { if (rl == 0u) rs = opaque_offsets[m] + k; rl++; }
                                 else if (rl > 0u) { draw_bucket(ptenc, m, rs, rl); rl = 0u; }
                             }
@@ -5402,14 +6040,25 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             g_mac_pt_shadow_valid = true;
         }
 
-        // --- Pass 3: Real-Time Local HDR Reflection Cubemap (128x128x6 RGBA16F + 5 Mips) ---
+        // --- Pass 3: Real-Time Local HDR Reflection Cubemap (128x128x6 RGBA16F + 5 Mips, amortized like Vulkan) ---
         if (draw_sky) {
-            uint64_t env_hash = water_on && g_water_params[WATER_PARAM_LIVE_MAP] < 0.5f
+            const bool env_water = water_on && g_water_params[WATER_PARAM_LIVE_MAP] < 0.5f;
+            uint64_t env_static = mac_env_static_hash(&g_atmo, g_point_light_count);
+            uint64_t env_hash = env_water
                 ? mac_env_water_hash(&g_atmo, g_point_light_count)
                 : mac_env_scene_hash(shash, pthash, &g_atmo, g_point_lights, g_point_light_count, g_insts, g_inst_count);
-            if (!g_mac_env_valid || g_mac_env_hash != env_hash) {
+            if (g_mac_env_water != env_water || g_mac_env_static_hash != env_static) g_mac_env_valid = false;
+            g_mac_env_water = env_water;
+            g_mac_env_static_hash = env_static;
+            const bool whole_cube = !g_mac_env_valid;
+            if (whole_cube || g_mac_env_part >= ENV_CUBE_PARTS) {
+                g_mac_env_part = (whole_cube || g_mac_env_hash != env_hash) ? 0u : ENV_CUBE_PARTS;
+            }
+            const uint32_t part = g_mac_env_part;
+            if (part < ENV_CUBE_PARTS) {
                 static const float probe_pos[3] = { 0.0f, 2.25f, 0.0f };
                 for (uint32_t face = 0u; face < 6u; face++) {
+                    if (!whole_cube && part != face) continue;
                     FrameUbo cube_ubo = ubo;
                     build_env_cube_vp(probe_pos, face, 0.2f, 140.0f, cube_ubo.view_proj);
                     (void)mac_invert_mat4(cube_ubo.view_proj, cube_ubo.inv_view_proj);
@@ -5433,15 +6082,16 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                     crp.depthAttachment.loadAction = MTLLoadActionClear;
                     crp.depthAttachment.storeAction = MTLStoreActionDontCare;
                     crp.depthAttachment.clearDepth = 1.0;
+                    if (!whole_cube || face == 0u || face == 5u) {
+                        mac_attach_ts(crp,
+                            (!whole_cube || face == 0u) ? PROF_ENV_CUBE * 2u : MTLCounterDontSample,
+                            (!whole_cube || face == 5u) ? PROF_ENV_CUBE * 2u + 1u : MTLCounterDontSample);
+                    }
+                    prof_ran |= (1u << PROF_ENV_CUBE);
 
                     id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:crp];
                     [cenc setVertexBytes:&cube_ubo length:sizeof(cube_ubo) atIndex:2];
                     [cenc setFragmentBytes:&cube_ubo length:sizeof(cube_ubo) atIndex:2];
-
-                    [cenc setCullMode:MTLCullModeNone];
-                    [cenc setRenderPipelineState:g_sky_pipe];
-                    [cenc setDepthStencilState:g_ds_sky];
-                    [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
                     if (opaque_total > 0u || total_alpha_count > 0u) {
                         [cenc setCullMode:MTLCullModeBack];
@@ -5463,7 +6113,16 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                         [cenc setDepthStencilState:g_ds];
                         draw_opaque_runs(cenc, dst, opaque_offsets, total_opaque_counts, false);
                     }
+                    [cenc setCullMode:MTLCullModeNone];
+                    [cenc setRenderPipelineState:g_sky_pipe];
+                    [cenc setDepthStencilState:g_ds_sky];
+                    [cenc setFragmentTexture:g_sky_noise_3d atIndex:13];
+                    [cenc setFragmentTexture:g_sky_noise_2d atIndex:14];
+                    [cenc setFragmentSamplerState:g_sky_noise_samp atIndex:4];
+                    [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     if (total_alpha_count > 0u) {
+                        [cenc setCullMode:MTLCullModeBack];
+                        [cenc setFrontFacingWinding:MTLWindingClockwise];
                         [cenc setRenderPipelineState:g_pipe_alpha];
                         [cenc setDepthStencilState:g_ds_alpha];
                         draw_alpha_runs(cenc, dst, opaque_total, total_alpha_count);
@@ -5471,24 +6130,27 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                     [cenc endEncoding];
                 }
 
-                // Copy mip 0 raw -> prefiltered cube & generate raw mip chain for filtered GGX sampling
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                for (uint32_t face = 0u; face < 6u; face++) {
-                    [blit copyFromTexture:g_env_raw_cube
-                              sourceSlice:face
-                              sourceLevel:0
-                             sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(ENV_CUBE_DIM, ENV_CUBE_DIM, 1)
-                                toTexture:g_env_cube
-                         destinationSlice:face
-                         destinationLevel:0
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                // Copy mip 0 raw -> prefiltered cube & generate raw mip chain once all 6 faces are captured
+                if (whole_cube || part == 5u) {
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    for (uint32_t face = 0u; face < 6u; face++) {
+                        [blit copyFromTexture:g_env_raw_cube
+                                  sourceSlice:face
+                                  sourceLevel:0
+                                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                   sourceSize:MTLSizeMake(ENV_CUBE_DIM, ENV_CUBE_DIM, 1)
+                                    toTexture:g_env_cube
+                             destinationSlice:face
+                             destinationLevel:0
+                            destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                    [blit generateMipmapsForTexture:g_env_raw_cube];
+                    [blit endEncoding];
                 }
-                [blit generateMipmapsForTexture:g_env_raw_cube];
-                [blit endEncoding];
 
                 // Prefilter mip levels 1..4 (roughness 0.25, 0.50, 0.75, 1.00)
                 for (uint32_t mip = 1u; mip < ENV_CUBE_MIPS; mip++) {
+                    if (!whole_cube && part != 5u + mip) continue;
                     float rough = (float)mip / (float)(ENV_CUBE_MIPS - 1u);
                     for (uint32_t face = 0u; face < 6u; face++) {
                         MTLRenderPassDescriptor *prp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -5497,6 +6159,14 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                         prp.colorAttachments[0].level = mip;
                         prp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                         prp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        bool is_first = whole_cube ? (mip == 1u && face == 0u) : (face == 0u);
+                        bool is_last = whole_cube ? (mip == ENV_CUBE_MIPS - 1u && face == 5u) : (face == 5u);
+                        if (is_first || is_last) {
+                            mac_attach_ts(prp,
+                                is_first ? PROF_PREFILTER * 2u : MTLCounterDontSample,
+                                is_last ? PROF_PREFILTER * 2u + 1u : MTLCounterDontSample);
+                        }
+                        prof_ran |= (1u << PROF_PREFILTER);
                         id<MTLRenderCommandEncoder> penc = [cb renderCommandEncoderWithDescriptor:prp];
                         [penc setRenderPipelineState:g_prefilter_pipe];
                         PrefilterUbo pf = { face, rough, (float)mip, 0.0f };
@@ -5507,14 +6177,28 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                         [penc endEncoding];
                     }
                 }
-                g_mac_env_hash = env_hash;
+                if (part == 0u) g_mac_env_hash = env_hash;
+                g_mac_env_part = whole_cube ? ENV_CUBE_PARTS : part + 1u;
                 g_mac_env_valid = true;
+            }
+        } else {
+            g_mac_env_valid = false;
+        }
+
+        float water_uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+        float mirror_uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+        bool has_mirror_water = false;
+        if (water_on && water_count > 0u) {
+            (void)mac_water_uv_bounds(g_cam.view_proj, &dst[water_base], water_count, false, 0.0f, 0.15f, water_uv);
+            if (draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f) {
+                has_mirror_water = mac_water_uv_bounds(
+                    g_cam.view_proj, &dst[water_base], water_count, true, g_water_params[WATER_PARAM_LEVEL], 0.10f, mirror_uv);
             }
         }
 
-        bool mirror_on = water_on && water_count > 0u && draw_sky && g_water_params[WATER_PARAM_MIRROR] > 0.0f;
-        if (mirror_on) {
-            record_mirror(cb, &ubo, dst, opaque_offsets, total_opaque_counts, opaque_total, total_alpha_count);
+        if (has_mirror_water) {
+            prof_ran |= (1u << PROF_MIRROR);
+            record_mirror(cb, &ubo, mirror_uv);
         }
 
         // --- Pass 4: Main RGBA16F HDR + MRT #1 Normal/Roughness/Reflectivity GBuffer ---
@@ -5532,18 +6216,13 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
         rp.depthAttachment.loadAction = MTLLoadActionClear;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
         rp.depthAttachment.clearDepth = 1.0;
+        mac_attach_ts(rp, PROF_MAIN * 2u, PROF_MAIN * 2u + 1u);
+        prof_ran |= (1u << PROF_MAIN);
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (draw_sky || vis_opaque_total > 0u || alpha_count > 0u || water_count > 0u) {
             [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
             [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
-
-            if (draw_sky) {
-                [enc setCullMode:MTLCullModeNone];
-                [enc setRenderPipelineState:g_sky_pipe];
-                [enc setDepthStencilState:g_ds_sky];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            }
 
             if (water_on) bind_water(enc);
 
@@ -5559,6 +6238,21 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 draw_opaque_runs(enc, dst, opaque_offsets, vis_opaque_counts, water_on);
             }
 
+            // Draw sky AFTER opaque geometry so hidden clouds/ocean are rejected by early-Z.
+            if (draw_sky) {
+                [enc setCullMode:MTLCullModeNone];
+                [enc setRenderPipelineState:g_sky_pipe];
+                [enc setDepthStencilState:g_ds_sky];
+                [enc setFragmentTexture:g_sky_noise_3d atIndex:13];
+                [enc setFragmentTexture:g_sky_noise_2d atIndex:14];
+                [enc setFragmentSamplerState:g_sky_noise_samp atIndex:4];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (alpha_count > 0u || water_count > 0u) {
+                    [enc setCullMode:MTLCullModeBack];
+                    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+                }
+            }
+
             if (water_on && water_count > 0u && g_water_params[WATER_PARAM_REFRACTION] > 0.0f) {
                 // The water bends what lies behind it, so take a copy of that and go on.
                 [enc endEncoding];
@@ -5566,7 +6260,19 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 crp.colorAttachments[0].texture = g_scene_copy_tex;
                 crp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 crp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(crp, PROF_SCENE_COPY * 2u, PROF_SCENE_COPY * 2u + 1u);
+                prof_ran |= (1u << PROF_SCENE_COPY);
                 id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:crp];
+                NSUInteger cx0 = (NSUInteger)floor((double)water_uv[0] * (double)scene_w);
+                NSUInteger cy0 = (NSUInteger)floor((double)water_uv[1] * (double)scene_h);
+                NSUInteger cx1 = (NSUInteger)ceil((double)water_uv[2] * (double)scene_w);
+                NSUInteger cy1 = (NSUInteger)ceil((double)water_uv[3] * (double)scene_h);
+                if (cx1 > scene_w) cx1 = scene_w;
+                if (cy1 > scene_h) cy1 = scene_h;
+                if (cx0 < cx1 && cy0 < cy1) {
+                    MTLScissorRect csc = { cx0, cy0, cx1 - cx0, cy1 - cy0 };
+                    [cenc setScissorRect:csc];
+                }
                 [cenc setRenderPipelineState:g_scene_copy_pipe];
                 [cenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
                 [cenc setFragmentTexture:g_depth_tex atIndex:0];
@@ -5577,6 +6283,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
                 rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
                 rp.depthAttachment.loadAction = MTLLoadActionLoad;
+                mac_attach_ts(rp, PROF_WATER * 2u, PROF_WATER * 2u + 1u);
+                prof_ran |= (1u << PROF_WATER);
                 enc = [cb renderCommandEncoderWithDescriptor:rp];
                 [enc setVertexBytes:&ubo length:sizeof(ubo) atIndex:2];
                 [enc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
@@ -5589,8 +6297,13 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             if (water_on && water_count > 0u) {
                 [enc setRenderPipelineState:g_pipe_water];
                 [enc setDepthStencilState:g_ds];
-                for (uint32_t i = 0u; i < water_count; i++) {
-                    draw_bucket(enc, dst[water_base + i].shape & 0xFFu, water_base + i, 1u);
+                uint32_t i = 0u;
+                while (i < water_count) {
+                    uint32_t wm = dst[water_base + i].shape & 0xFFu;
+                    uint32_t run = 1u;
+                    while (i + run < water_count && (dst[water_base + i + run].shape & 0xFFu) == wm) run++;
+                    draw_bucket(enc, wm, water_base + i, run);
+                    i += run;
                 }
             }
 
@@ -5608,6 +6321,8 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             aorp.colorAttachments[0].texture = g_ao_raw_tex;
             aorp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             aorp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            mac_attach_ts(aorp, PROF_GTAO * 2u, PROF_GTAO * 2u + 1u);
+            prof_ran |= (1u << PROF_GTAO);
             id<MTLRenderCommandEncoder> aoenc = [cb renderCommandEncoderWithDescriptor:aorp];
             [aoenc setRenderPipelineState:g_gtao_pipe];
             [aoenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
@@ -5621,23 +6336,40 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             brp.colorAttachments[0].texture = g_ao_blur_tex;
             brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             brp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            mac_attach_ts(brp, PROF_GTAO_BLUR * 2u, PROF_GTAO_BLUR * 2u + 1u);
+            prof_ran |= (1u << PROF_GTAO_BLUR);
             id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
             [benc setRenderPipelineState:g_gtao_blur_pipe];
-            [benc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
             [benc setFragmentTexture:g_ao_raw_tex atIndex:0];
-            [benc setFragmentTexture:g_depth_tex atIndex:1];
             [benc setFragmentSamplerState:g_shadow_samp atIndex:0];
             [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [benc endEncoding];
         }
 
-        // --- Pass 5B: Half-Res SSR + SSGI + Cross-Bilateral Spatial Denoise ---
+        // --- Pass 5B: Half-Res HDR+Z Downsample + SSR + SSGI + Cross-Bilateral Spatial Denoise ---
         {
+            if (!mac_cut(RENDER_CUT_SSR) || !mac_cut(RENDER_CUT_SSGI)) {
+                MTLRenderPassDescriptor *hzrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                hzrp.colorAttachments[0].texture = g_half_hz_tex;
+                hzrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                hzrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> hzenc = [cb renderCommandEncoderWithDescriptor:hzrp];
+                [hzenc setRenderPipelineState:g_half_hz_pipe];
+                [hzenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [hzenc setFragmentTexture:g_depth_tex atIndex:0];
+                [hzenc setFragmentTexture:g_hdr_tex atIndex:1];
+                [hzenc setFragmentSamplerState:g_clamp_linear_samp atIndex:0];
+                [hzenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [hzenc endEncoding];
+            }
+
             if (!mac_cut(RENDER_CUT_SSR)) {
                 MTLRenderPassDescriptor *ssrrp = [MTLRenderPassDescriptor renderPassDescriptor];
                 ssrrp.colorAttachments[0].texture = g_ssr_tex;
                 ssrrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 ssrrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(ssrrp, PROF_SSR * 2u, PROF_SSR * 2u + 1u);
+                prof_ran |= (1u << PROF_SSR);
                 id<MTLRenderCommandEncoder> ssrenc = [cb renderCommandEncoderWithDescriptor:ssrrp];
                 [ssrenc setRenderPipelineState:g_ssr_pipe];
                 [ssrenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
@@ -5648,63 +6380,91 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 [ssrenc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
                 [ssrenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [ssrenc endEncoding];
+
+                MTLRenderPassDescriptor *ssrbrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                ssrbrp.colorAttachments[0].texture = g_ssr_blur_tex;
+                ssrbrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                ssrbrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(ssrbrp, PROF_SSR_BLUR * 2u, PROF_SSR_BLUR * 2u + 1u);
+                prof_ran |= (1u << PROF_SSR_BLUR);
+                id<MTLRenderCommandEncoder> ssrbenc = [cb renderCommandEncoderWithDescriptor:ssrbrp];
+                [ssrbenc setRenderPipelineState:g_ssr_blur_pipe];
+                [ssrbenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [ssrbenc setFragmentTexture:g_ssr_tex atIndex:0];
+                [ssrbenc setFragmentTexture:g_half_hz_tex atIndex:1];
+                [ssrbenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
+                [ssrbenc setFragmentSamplerState:g_shadow_samp atIndex:0];
+                [ssrbenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ssrbenc endEncoding];
             }
 
-            MTLRenderPassDescriptor *ssrbrp = [MTLRenderPassDescriptor renderPassDescriptor];
-            ssrbrp.colorAttachments[0].texture = g_ssr_blur_tex;
-            ssrbrp.colorAttachments[0].loadAction = mac_cut(RENDER_CUT_SSR) ? MTLLoadActionClear : MTLLoadActionDontCare;
-            ssrbrp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-            ssrbrp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ssrbenc = [cb renderCommandEncoderWithDescriptor:ssrbrp];
-            [ssrbenc setRenderPipelineState:g_ssr_blur_pipe];
-            [ssrbenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
-            [ssrbenc setFragmentTexture:g_ssr_tex atIndex:0];
-            [ssrbenc setFragmentTexture:g_depth_tex atIndex:1];
-            [ssrbenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
-            [ssrbenc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            if (!mac_cut(RENDER_CUT_SSR)) [ssrbenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ssrbenc endEncoding];
-
             if (!mac_cut(RENDER_CUT_SSGI)) {
+                // Raw SSGI -> g_ssgi_blur_tex, then separable H -> g_ssgi_tex, V -> g_ssgi_blur_tex
                 MTLRenderPassDescriptor *ssgirp = [MTLRenderPassDescriptor renderPassDescriptor];
-                ssgirp.colorAttachments[0].texture = g_ssgi_tex;
+                ssgirp.colorAttachments[0].texture = g_ssgi_blur_tex;
                 ssgirp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 ssgirp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(ssgirp, PROF_SSGI * 2u, PROF_SSGI * 2u + 1u);
+                prof_ran |= (1u << PROF_SSGI);
                 id<MTLRenderCommandEncoder> ssgienc = [cb renderCommandEncoderWithDescriptor:ssgirp];
                 [ssgienc setRenderPipelineState:g_ssgi_pipe];
                 [ssgienc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
                 [ssgienc setFragmentTexture:g_depth_tex atIndex:0];
                 [ssgienc setFragmentTexture:g_gbuf_nr_tex atIndex:1];
-                [ssgienc setFragmentTexture:g_hdr_tex atIndex:2];
+                [ssgienc setFragmentTexture:g_half_hz_tex atIndex:2];
                 [ssgienc setFragmentSamplerState:g_shadow_samp atIndex:0];
-                [ssgienc setFragmentSamplerState:g_clamp_linear_samp atIndex:1];
                 [ssgienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [ssgienc endEncoding];
-            }
 
-            MTLRenderPassDescriptor *ssgibrp = [MTLRenderPassDescriptor renderPassDescriptor];
-            ssgibrp.colorAttachments[0].texture = g_ssgi_blur_tex;
-            ssgibrp.colorAttachments[0].loadAction = mac_cut(RENDER_CUT_SSGI) ? MTLLoadActionClear : MTLLoadActionDontCare;
-            ssgibrp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-            ssgibrp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ssgibenc = [cb renderCommandEncoderWithDescriptor:ssgibrp];
-            [ssgibenc setRenderPipelineState:g_ssgi_blur_pipe];
-            [ssgibenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
-            [ssgibenc setFragmentTexture:g_ssgi_tex atIndex:0];
-            [ssgibenc setFragmentTexture:g_depth_tex atIndex:1];
-            [ssgibenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
-            [ssgibenc setFragmentSamplerState:g_shadow_samp atIndex:0];
-            if (!mac_cut(RENDER_CUT_SSGI)) [ssgibenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ssgibenc endEncoding];
+                float half_tx = 1.0f / (float)g_ssgi_tex.width;
+                float half_ty = 1.0f / (float)g_ssgi_tex.height;
+                float dir_h[4] = { half_tx, 0.0f, 0.0f, 0.0f };
+                float dir_v[4] = { 0.0f, half_ty, 0.0f, 0.0f };
+
+                MTLRenderPassDescriptor *ssgihrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                ssgihrp.colorAttachments[0].texture = g_ssgi_tex;
+                ssgihrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                ssgihrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(ssgihrp, PROF_SSGI_BLUR * 2u, MTLCounterDontSample);
+                prof_ran |= (1u << PROF_SSGI_BLUR);
+                id<MTLRenderCommandEncoder> ssgihenc = [cb renderCommandEncoderWithDescriptor:ssgihrp];
+                [ssgihenc setRenderPipelineState:g_ssgi_blur_pipe];
+                [ssgihenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [ssgihenc setFragmentBytes:dir_h length:sizeof(dir_h) atIndex:3];
+                [ssgihenc setFragmentTexture:g_ssgi_blur_tex atIndex:0];
+                [ssgihenc setFragmentTexture:g_half_hz_tex atIndex:1];
+                [ssgihenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
+                [ssgihenc setFragmentSamplerState:g_shadow_samp atIndex:0];
+                [ssgihenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ssgihenc endEncoding];
+
+                MTLRenderPassDescriptor *ssgibrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                ssgibrp.colorAttachments[0].texture = g_ssgi_blur_tex;
+                ssgibrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                ssgibrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mac_attach_ts(ssgibrp, MTLCounterDontSample, PROF_SSGI_BLUR * 2u + 1u);
+                id<MTLRenderCommandEncoder> ssgibenc = [cb renderCommandEncoderWithDescriptor:ssgibrp];
+                [ssgibenc setRenderPipelineState:g_ssgi_blur_pipe];
+                [ssgibenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+                [ssgibenc setFragmentBytes:dir_v length:sizeof(dir_v) atIndex:3];
+                [ssgibenc setFragmentTexture:g_ssgi_tex atIndex:0];
+                [ssgibenc setFragmentTexture:g_half_hz_tex atIndex:1];
+                [ssgibenc setFragmentTexture:g_gbuf_nr_tex atIndex:2];
+                [ssgibenc setFragmentSamplerState:g_shadow_samp atIndex:0];
+                [ssgibenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ssgibenc endEncoding];
+            }
         }
 
         // --- Pass 6: 5-Mip Energy-Conserving Jimenez Dual-Kawase HDR Bloom ---
-        {
+        if (g_atmo.ground_ambient_bloom[3] > 0.001f) {
             // Prefilter + Downsample mip 0 (with Karis average)
             MTLRenderPassDescriptor *prp = [MTLRenderPassDescriptor renderPassDescriptor];
             prp.colorAttachments[0].texture = g_bloom_tex[0];
             prp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             prp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            mac_attach_ts(prp, PROF_BLOOM * 2u, MTLCounterDontSample);
+            prof_ran |= (1u << PROF_BLOOM);
             id<MTLRenderCommandEncoder> penc = [cb renderCommandEncoderWithDescriptor:prp];
             [penc setRenderPipelineState:g_bloom_prefilter_pipe];
             [penc setFragmentTexture:g_hdr_tex atIndex:0];
@@ -5732,6 +6492,7 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
                 urp.colorAttachments[0].texture = g_bloom_tex[i - 1];
                 urp.colorAttachments[0].loadAction = MTLLoadActionLoad;
                 urp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                if (i == 1) mac_attach_ts(urp, MTLCounterDontSample, PROF_BLOOM * 2u + 1u);
                 id<MTLRenderCommandEncoder> uenc = [cb renderCommandEncoderWithDescriptor:urp];
                 [uenc setRenderPipelineState:g_bloom_up_pipe];
                 [uenc setFragmentTexture:g_bloom_tex[i] atIndex:0];
@@ -5743,13 +6504,56 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 
         // --- Pass 7: Final Composite + SSGI + SSR + AgX Punchy Tone Mapping + Optical Post -> RGBA8 ---
         {
+            float sun_pc[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
+            if (draw_sky && g_atmo.sun_dir_intensity[3] > 0.2f &&
+                g_atmo.sun_dir_intensity[1] < 0.35f && g_atmo.sun_dir_intensity[1] > -0.04f) {
+                float sx = g_atmo.sun_dir_intensity[0], sy = g_atmo.sun_dir_intensity[1], sz = g_atmo.sun_dir_intensity[2];
+                float sl = sqrtf(sx * sx + sy * sy + sz * sz);
+                if (sl > 1e-4f) {
+                    sx /= sl; sy /= sl; sz /= sl;
+                    const float *inv = ubo.inv_view_proj;
+                    float w0 = (inv[15] >= 0.0f) ? fmaxf(inv[15], 1e-5f) : fminf(inv[15], -1e-5f);
+                    float p0x = inv[12] / w0, p0y = inv[13] / w0, p0z = inv[14] / w0;
+                    float c1w = inv[11] * 0.9f + inv[15];
+                    float w1 = (c1w >= 0.0f) ? fmaxf(c1w, 1e-5f) : fminf(c1w, -1e-5f);
+                    float p1x = (inv[8] * 0.9f + inv[12]) / w1;
+                    float p1y = (inv[9] * 0.9f + inv[13]) / w1;
+                    float p1z = (inv[10] * 0.9f + inv[14]) / w1;
+                    float fx = p1x - p0x, fy = p1y - p0y, fz = p1z - p0z;
+                    float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+                    float fwd_dot = (fl > 1e-5f) ? ((fx * sx + fy * sy + fz * sz) / fl) : 0.0f;
+                    if (fwd_dot > 0.25f) {
+                        float px = g_cam.eye[0] + sx * 200.0f;
+                        float py = g_cam.eye[1] + sy * 200.0f;
+                        float pz = g_cam.eye[2] + sz * 200.0f;
+                        const float *m = g_cam.view_proj;
+                        float cx = m[0] * px + m[4] * py + m[8]  * pz + m[12];
+                        float cy = m[1] * px + m[5] * py + m[9]  * pz + m[13];
+                        float cw = m[3] * px + m[7] * py + m[11] * pz + m[15];
+                        if (cw > 1e-4f) {
+                            float t_el0 = fminf(fmaxf((sy + 0.02f) / 0.06f, 0.0f), 1.0f);
+                            float t_el1 = fminf(fmaxf((0.35f - sy) / 0.23f, 0.0f), 1.0f);
+                            float elev_fade = (t_el0 * t_el0 * (3.0f - 2.0f * t_el0)) * (t_el1 * t_el1 * (3.0f - 2.0f * t_el1));
+                            float t_al = fminf(fmaxf((fwd_dot - 0.25f) / 0.30f, 0.0f), 1.0f);
+                            float align_fade = t_al * t_al * (3.0f - 2.0f * t_al);
+                            float sun_i = fminf(fmaxf(g_atmo.sun_dir_intensity[3], 0.0f), 2.2f);
+                            sun_pc[0] = (cx / cw) * 0.5f + 0.5f;
+                            sun_pc[1] = (cy / cw) * 0.5f + 0.5f;
+                            sun_pc[2] = elev_fade * align_fade * sun_i;
+                        }
+                    }
+                }
+            }
             MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
             crp.colorAttachments[0].texture = g_color_tex;
             crp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             crp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            mac_attach_ts(crp, PROF_TONEMAP * 2u, PROF_TONEMAP * 2u + 1u);
+            prof_ran |= (1u << PROF_TONEMAP);
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:crp];
             [cenc setRenderPipelineState:g_composite_pipe];
             [cenc setFragmentBytes:&ubo length:sizeof(ubo) atIndex:2];
+            [cenc setFragmentBytes:sun_pc length:sizeof(sun_pc) atIndex:3];
             [cenc setFragmentTexture:g_hdr_tex atIndex:0];
             [cenc setFragmentTexture:g_ao_blur_tex atIndex:1];
             [cenc setFragmentTexture:g_bloom_tex[0] atIndex:2];
@@ -5763,13 +6567,69 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
             [cenc endEncoding];
         }
 
+        // GPU hardware DMA linearizes tiled g_color_tex into linear shared buffer (eliminates 3ms CPU deswizzle).
+        {
+            id<MTLBlitCommandEncoder> rblit = [cb blitCommandEncoder];
+            [rblit copyFromTexture:g_color_tex
+                       sourceSlice:0
+                       sourceLevel:0
+                      sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(width, height, 1)
+                          toBuffer:g_readback_buf
+                 destinationOffset:0
+            destinationBytesPerRow:width * 4u
+          destinationBytesPerImage:(size_t)width * (size_t)height * 4u];
+            [rblit endEncoding];
+        }
+
         uint64_t t0 = mac_clock_ns(CLOCK_MONOTONIC);
         [cb commit];
         [cb waitUntilCompleted];
         uint64_t t1 = mac_clock_ns(CLOCK_MONOTONIC);
 
-        [g_color_tex getBytes:out_rgba bytesPerRow:width * 4u fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        double gpu_s = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) : 0.0;
+        if (gpu_s > 0.0) {
+            g_mac_gpu_supported = 1u;
+            g_mac_gpu_time_ns += (uint64_t)(gpu_s * 1e9);
+        }
+
+        memcpy(out_rgba, [g_readback_buf contents], (size_t)width * (size_t)height * 4u);
         uint64_t t2 = mac_clock_ns(CLOCK_MONOTONIC);
+
+        if (mac_profile_enabled()) {
+            double enc_ms = t0 >= t_cpu_start ? (double)(t0 - t_cpu_start) / 1e6 : 0.0;
+            double wait_ms = t1 >= t0 ? (double)(t1 - t0) / 1e6 : 0.0;
+            double gpu_ms = gpu_s * 1000.0;
+            double copy_ms = t2 >= t1 ? (double)(t2 - t1) / 1e6 : 0.0;
+            fprintf(stderr, "PROF total_gpu=%.3fms wait=%.3fms enc=%.3fms copy=%.3fms",
+                gpu_ms, wait_ms, enc_ms, copy_ms);
+            if (g_ts_buf) {
+                NSData *data = [g_ts_buf resolveCounterRange:NSMakeRange(0, PROF_PASS_COUNT * 2u)];
+                if (data && data.length >= sizeof(MTLCounterResultTimestamp) * PROF_PASS_COUNT * 2u) {
+                    const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)data.bytes;
+                    uint64_t tmin = UINT64_MAX, tmax = 0u;
+                    for (uint32_t p = 0u; p < PROF_PASS_COUNT; p++) {
+                        if ((prof_ran & (1u << p)) == 0u) continue;
+                        uint64_t a = ts[p * 2u].timestamp;
+                        uint64_t b = ts[p * 2u + 1u].timestamp;
+                        if (a != MTLCounterErrorValue && a < tmin) tmin = a;
+                        if (b != MTLCounterErrorValue && b > tmax) tmax = b;
+                    }
+                    double tick_ms = (tmax > tmin && gpu_ms > 0.0) ? (gpu_ms / (double)(tmax - tmin)) : 1e-6;
+                    for (uint32_t p = 0u; p < PROF_PASS_COUNT; p++) {
+                        if ((prof_ran & (1u << p)) == 0u) continue;
+                        uint64_t a = ts[p * 2u].timestamp;
+                        uint64_t b = ts[p * 2u + 1u].timestamp;
+                        if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b > a) {
+                            double pms = (double)(b - a) * tick_ms;
+                            double pct = gpu_ms > 0.0 ? 100.0 * pms / gpu_ms : 0.0;
+                            fprintf(stderr, " %s=%.2fms(%.0f%%)", k_prof_names[p], pms, pct);
+                        }
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+        }
 
         g_last_target_w = width;
         g_last_target_h = height;
@@ -5785,15 +6645,26 @@ bool game_mac_render_rgba(uint32_t width, uint32_t height, uint8_t *out_rgba, si
 void game_mac_shutdown(void) {
     game_audio_stop();
     g_color_tex = nil;
+    g_readback_buf = nil;
+    g_readback_cap = 0u;
     g_hdr_tex = nil;
     g_gbuf_nr_tex = nil;
     g_depth_tex = nil;
     g_ao_raw_tex = nil;
     g_ao_blur_tex = nil;
+    g_half_hz_tex = nil;
     g_ssr_tex = nil;
     g_ssr_blur_tex = nil;
     g_ssgi_tex = nil;
     g_ssgi_blur_tex = nil;
+    g_scene_copy_tex = nil;
+    g_mirror_tex = nil;
+    g_mirror_nr_tex = nil;
+    g_mirror_depth_tex = nil;
+    for (uint32_t i = 0u; i < SCENE3D_WATER_TEXTURES; i++) {
+        g_water_tex[i] = nil;
+        g_water_tex_gen[i] = 0u;
+    }
     for (uint32_t i = 0u; i < BLOOM_MIPS; i++) {
         g_bloom_tex[i] = nil;
     }
@@ -5801,6 +6672,7 @@ void game_mac_shutdown(void) {
     g_mac_shadow_valid = false;
     g_mac_pt_shadow_valid = false;
     g_mac_env_valid = false;
+    g_mac_env_part = ENV_CUBE_PARTS;
 }
 
 uint32_t game_mac_find_font(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {

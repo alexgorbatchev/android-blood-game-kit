@@ -27,6 +27,18 @@ bool simple_shading() {
     return (floatBitsToUint(ubo.eye_and_flags.w) & 256u) != 0u;
 }
 
+const vec2 kVogel8[8] = vec2[8](
+    vec2(+0.250000, +0.000000), vec2(-0.319290, +0.292496), vec2(+0.048872, -0.556877), vec2(+0.402444, +0.524918),
+    vec2(-0.738535, -0.130636), vec2(+0.699605, -0.445031), vec2(-0.234004, +0.870484), vec2(-0.446271, -0.859268)
+);
+
+const vec2 kVogel16[16] = vec2[16](
+    vec2(+0.125000, +0.125000), vec2(-0.305893, -0.013397), vec2(+0.302874, -0.254002), vec2(-0.061236, +0.463681),
+    vec2(-0.303949, -0.434586), vec2(+0.572318, +0.127287), vec2(-0.552244, +0.318240), vec2(+0.206498, -0.652770),
+    vec2(+0.307317, +0.660913), vec2(-0.711537, -0.295745), vec2(+0.761613, -0.276036), vec2(-0.392587, +0.751416),
+    vec2(-0.227377, -0.854137), vec2(+0.773834, +0.494905), vec2(-0.937821, +0.163529), vec2(+0.600760, -0.779639)
+);
+
 // Pass 1: Contact-Hardening PCSS Directional Shadow (exact Metal v9 parity)
 // 8-tap rotated Vogel-disk blocker search -> penumbra [0.70..4.4] texels -> 16-tap Vogel-disk PCF
 float sample_shadow_pcss(vec4 lc, float ndl) {
@@ -40,11 +52,13 @@ float sample_shadow_pcss(vec4 lc, float ndl) {
     float receiver_z = proj.z - bias;
     vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
     float angle = ign_noise(gl_FragCoord.xy) * (2.0 * PI);
+    float ca = cos(angle);
+    float sa = sin(angle);
 
     if (simple_shading()) {
         // Four samples on a ring that turns from pixel to pixel, always equally soft.
         float lit = 0.0;
-        vec2 arm = vec2(cos(angle), sin(angle)) * 1.4;
+        vec2 arm = vec2(ca, sa) * 1.4;
         for (int i = 0; i < 4; i++) {
             lit += (receiver_z <= texture(u_shadow_map, uv + arm * texel).r) ? 0.25 : 0.0;
             arm = vec2(-arm.y, arm.x);
@@ -56,11 +70,9 @@ float sample_shadow_pcss(vec4 lc, float ndl) {
     float blocker_sum = 0.0;
     float blocker_cnt = 0.0;
     vec2 search_rad = texel * 5.5;
+    mat2 rot_s = mat2(ca * search_rad.x, sa * search_rad.y, -sa * search_rad.x, ca * search_rad.y);
     for (int i = 0; i < 8; i++) {
-        float r = sqrt((float(i) + 0.5) * (1.0 / 8.0));
-        float th = float(i) * GOLDEN_ANGLE + angle;
-        vec2 off = vec2(cos(th), sin(th)) * r * search_rad;
-        float d = texture(u_shadow_map, uv + off).r;
+        float d = texture(u_shadow_map, uv + rot_s * kVogel8[i]).r;
         if (d < receiver_z) {
             blocker_sum += d;
             blocker_cnt += 1.0;
@@ -73,14 +85,11 @@ float sample_shadow_pcss(vec4 lc, float ndl) {
     float avg_blocker = blocker_sum / blocker_cnt;
     float penumbra = clamp(((receiver_z - avg_blocker) / max(avg_blocker, 0.06)) * 18.0, 0.70, 4.4);
     vec2 filter_rad = texel * penumbra;
+    mat2 rot_f = mat2(ca * filter_rad.x, sa * filter_rad.y, -sa * filter_rad.x, ca * filter_rad.y);
 
     float vis = 0.0;
-    float angle2 = angle + 0.785398;
     for (int i = 0; i < 16; i++) {
-        float r = sqrt((float(i) + 0.5) * (1.0 / 16.0));
-        float th = float(i) * GOLDEN_ANGLE + angle2;
-        vec2 off = vec2(cos(th), sin(th)) * r * filter_rad;
-        float d = texture(u_shadow_map, uv + off).r;
+        float d = texture(u_shadow_map, uv + rot_f * kVogel16[i]).r;
         vis += (receiver_z <= d) ? 1.0 : 0.0;
     }
     float shadow = vis * (1.0 / 16.0);
