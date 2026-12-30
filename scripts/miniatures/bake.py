@@ -17,6 +17,9 @@ from land import *
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples/showcase_android/assets/worlds")
 BASE = -1.05  # height of the table under every model
+# How a lit window looks: bare panes behind leads that the model has, panes with leads of their own, the same
+# under a round arch, and a forge.
+STYLES = ("bare", "leaded", "arched", "forge")
 
 
 class World:
@@ -58,6 +61,17 @@ class World:
         axis = np.asarray(axis, float) / np.linalg.norm(axis)
         for g in split(geo.at(move(*-np.asarray(pivot, float)))):
             self.lines.append("spin %d %d %g " % (self.mesh(g), pic, rough) + " ".join("%.4f" % v for v in [*pivot, *axis, speed]))
+
+    def window(self, at, normal, wide, high, style):
+        """A window with a candle behind it: its middle, the way it looks, its size and one of `STYLES`."""
+        n = np.asarray(normal, float) / np.linalg.norm(normal)
+        self.lines.append("window " + " ".join("%.3f" % v for v in [*at, *n, wide, high]) + f" {STYLES.index(style)}")
+
+    def afloat(self, geo, pic, rough, places):
+        """A boat that rocks on the water, bow to +z. `places` holds x, z, turn and size of each copy."""
+        n = self.mesh(geo); half = (geo.hi - geo.lo) / 2
+        for x, z, a, k in places:
+            self.lines.append("float %d %d %g " % (n, pic, rough) + " ".join("%.3f" % v for v in (x, 0, z, a, k, half[0] * k, half[2] * k)))
 
     def water(self, land_or_geo, bed, half, level):
         n = self.mesh(land_or_geo)
@@ -182,6 +196,58 @@ def wear(parts, rects, pages, at, only=None):
         if only and not only(p): continue
         page, rect = rects[p.key]
         pages.setdefault(page, []).append(p.geo.at(at).in_rect(rect))
+
+
+def row(xs, y, wide, high, style="leaded"): return [(x, y, wide, high, style) for x in xs]
+
+
+# The windows of the village's houses, in the units of `model`: for each side, seen from +z, +x, -z and -x, the
+# middle, the size and the style. A `~` before the style marks a hole in the wall.
+WINDOWS = {
+    "tavern": ([(-0.045, 0.495, 0.17, 0.10, "leaded")],
+               [(0.093, 0.155, 0.125, 0.12, "leaded"), *row((-0.17, 0.178), 0.495, 0.085, 0.085)],
+               [(0.057, 0.495, 0.185, 0.105, "leaded")],
+               [(0.112, 0.150, 0.15, 0.105, "leaded"), *row((-0.175, 0.172), 0.495, 0.085, 0.085)]),
+    "romano": ([(-0.19, 0.56, 0.14, 0.075, "leaded"), (0.227, 0.215, 0.055, 0.085, "leaded")],
+               [(0.175, 0.475, 0.062, 0.08, "arched"), (0.205, 0.255, 0.06, 0.09, "leaded")],
+               [(0.155, 0.222, 0.12, 0.075, "leaded")], [(0.13, 0.247, 0.078, 0.10, "leaded")]),
+    "manor": ([(0.172, 0.672, 0.045, 0.072, "arched"), (0.185, 0.477, 0.08, 0.075, "leaded"), *row((-0.03, 0.165, 0.34), 0.287, 0.05, 0.072),
+               *row((-0.027, 0.165, 0.337), 0.112, 0.042, 0.072, "arched"), (-0.365, 0.287, 0.042, 0.078, "arched")],
+              [*row((-0.335, -0.14, 0.093, 0.297), 0.287, 0.05, 0.072), *row((-0.33, -0.14, 0.097, 0.297), 0.112, 0.042, 0.072, "arched")],
+              [(-0.22, 0.482, 0.042, 0.08, "arched"), *row((-0.31, -0.133), 0.287, 0.05, 0.072), (0.365, 0.287, 0.042, 0.078, "arched"),
+               *row((-0.302, -0.135), 0.112, 0.042, 0.072, "arched")],
+              [*row((-0.29, -0.09, 0.337), 0.287, 0.05, 0.072), (0.16, 0.287, 0.042, 0.078, "arched"), *row((-0.297, 0.333), 0.112, 0.042, 0.072, "arched"),
+               (-0.213, 0.527, 0.032, 0.05, "arched"), (0.243, 0.625, 0.042, 0.068, "arched")]),
+    "doni": ([(-0.007, 0.212, 0.085, 0.085, "leaded")], row((-0.03, 0.04), 0.62, 0.046, 0.088, "bare"),
+             [(0.007, 0.212, 0.085, 0.085, "leaded")], row((-0.033, 0.037), 0.62, 0.046, 0.088, "bare")),
+    "smith": ([(-0.138, 0.283, 0.10, 0.04, "~leaded")], [(-0.173, 0.09, 0.06, 0.036, "forge")], [],
+              [(-0.185, 0.242, 0.095, 0.085, "~leaded"), (0.107, 0.245, 0.10, 0.085, "~leaded")]),
+    "mill": ([(0.087, 0.435, 0.045, 0.055, "leaded")], [], [], []),
+    "old_mill": ([(0.217, 0.355, 0.08, 0.062, "leaded")], [], [], []),
+}
+
+
+def light_windows(w, name, parts, at, size):
+    """Finds each of the model's windows on its walls and puts a light there."""
+    geo = join([p.geo for p in parts])
+    for side, windows in enumerate(WINDOWS[name]):
+        turned = geo.at(turn_y(-side * np.pi / 2))
+        a, b, c = (turned.p[turned.f[:, i]] for i in range(3))
+        e, f = (b - a)[:, :2], (c - a)[:, :2]; area = e[:, 0] * f[:, 1] - e[:, 1] * f[:, 0]; flat = np.abs(area) > 1e-12
+
+        def wall(x, y):
+            """How far out the model reaches at (x, y), seen from this side."""
+            q = np.array([x, y]) - a[:, :2]; safe = np.where(flat, area, 1)
+            u, v = (q[:, 0] * f[:, 1] - q[:, 1] * f[:, 0]) / safe, (e[:, 0] * q[:, 1] - e[:, 1] * q[:, 0]) / safe
+            on = flat & (u >= 0) & (v >= 0) & (u + v <= 1)
+            return (a[:, 2] + u * (b - a)[:, 2] + v * (c - a)[:, 2])[on].max(initial=-9)
+
+        for x, y, wide, high, style in windows:
+            hole = style.startswith("~"); r = 0.62 if hole else 0.3
+            z = np.median([wall(x + i * wide * r, y + j * high * r) for i in (-1, 0, 1) for j in (-1, 0, 1) if not hole or i or j])
+            assert z > -1, f"no wall behind a window of {name}"
+            m = at @ turn_y(side * np.pi / 2)
+            w.window((m @ (x, y, z + (0.0 if hole else 0.006), 1))[:3], m[:3, 2], wide * size, high * size, style.lstrip("~"))
 
 
 # --- Village ---
@@ -344,6 +410,9 @@ def village(src):
     still = [p for p in mill if p.material == "01_-_Default_0"]
     if still: w.part(join([p.geo.at(at).in_rect(rects[p.key][1]) for p in still]), pics[rects[still[0].key][0]], 0.82)
     bed, half = land.bed_picture(); w.water(land.water(), bed, half, level)
+    names = {id(tavern): "tavern", id(romano): "romano", id(manor): "manor", id(doni): "doni", id(smith): "smith", id(mill): "mill", id(old_mill): "old_mill"}
+    for x, z, a, s, parts in houses:
+        light_windows(w, names[id(parts)], parts, move(x, float(height(np.float64(x), np.float64(z))) - 0.02, z) @ turn_y(a) @ grow(s), s)
 
     def step(x, z):
         over = (2.3 < x) & (x < 4.9) & (abs(z - 0.64) < 0.5)
@@ -362,7 +431,7 @@ class Kit:
     """Builds houses from the pieces of the MegaKit, in its own metres, and sorts them by material and tint."""
 
     def __init__(self, folder):
-        self.folder, self.cache, self.parts = folder, {}, {}
+        self.folder, self.cache, self.parts, self.windows = folder, {}, {}, []
 
     def piece(self, name, share=1.0):
         if name not in self.cache:
@@ -376,6 +445,11 @@ class Kit:
             tint = tints.get(material, 0xffffff)
             if tint == "slate": material, tint = "Slate", 0xffffff
             self.parts.setdefault((material, tint), []).append(geo.at(at))
+            if material == "WindowGlass":
+                # The light goes a hair before the glass, behind the leads.
+                n = geo.n.mean(0); size = geo.hi - geo.lo; across = size[0] if abs(n[2]) > 0.5 else size[2]
+                scale = np.linalg.norm(at[:3, :3], axis=0)
+                self.windows.append(((at @ [*((geo.lo + geo.hi) / 2 + n * 0.012), 1])[:3], at[:3, :3] @ n, across * scale[0], size[1] * scale[1]))
 
     def house(self, at, wide, deep, floors, tints, rng, tower=False, door="front", chimney=True, jetty=1.05, dormers=0):
         """`wide` runs along x and carries the gable, `deep` along z, both in metres. The door looks to +z."""
@@ -547,18 +621,16 @@ def town(src):
         for i in range(int(long / 0.7) + 1):
             for side in (-0.33, 0.33):
                 page0("deck").append(cone(0.05, 0.045, -0.9, 0.44, 7).at(move(x + side, 0, quay_z + 0.3 + i * 0.68)).in_rect(rects["deck"][1]))
-    for x, z, a, k, colour in ((-2.35, 5.6, 0.04, 1.0, "sail"), (3.45, 5.35, -0.05, 0.85, "sail")):
-        hull, sail = ship(rects["deck"][1], rects[colour][1])
-        page0("deck").append(hull.at(move(x, 0, z) @ turn_y(a) @ grow(k))); page0(colour).append(sail.at(move(x, 0, z) @ turn_y(a) @ grow(k)))
-    for x, z, a in ((-4.55, 4.6, 0.3), (1.2, 4.35, 1.4), (6.9, 3.3, -0.7), (-7.6, 5.6, 2.2)):
-        page0("deck").append(rowing_boat(rects["deck"][1]).at(move(x, 0, z) @ turn_y(a) @ grow(0.42)))
+    assert rects["sail"][0] == rects["deck"][0], "a ship wears one picture"
+    fleet = [(join(ship(rects["deck"][1], rects["sail"][1])), [(-2.35, 5.6, 0.04, 1.0), (3.45, 5.35, -0.05, 0.85)]),
+             (rowing_boat(rects["deck"][1]), [(-4.55, 4.6, 0.3, 0.42), (1.2, 4.35, 1.4, 0.42), (6.9, 3.3, -0.7, 0.42), (-7.6, 5.6, 2.2, 0.42)])]
 
     for (material, tint), geos in kit.parts.items():
         if material in ("MetalOrnaments", "RedBrick", "Brick", "stone"):
             for g in geos: page0(material).append(Geo(g.p, g.n, np.where(g.u > 1, g.u % 1, g.u), g.f).in_rect(rects[material][1]))
 
     standing = [g for v in pages.values() for g in v] + [g for v in kit.parts.values() for g in v]
-    paint.shade_under(standing)
+    paint.shade_under(standing + [geo.at(move(x, 0, z) @ turn_y(a) @ grow(k)) for geo, places in fleet for x, z, a, k in places])
     free = blur(paint.feet, 11) < 0.02
     woods = paint.noise(4, 2)
 
@@ -590,8 +662,10 @@ def town(src):
     for page, geos in sorted(pages.items()): w.part(join(geos), pics[page], 0.82)
     for (material, tint), geos in sorted(kit.parts.items()):
         if material in own: w.part(join(geos), own[material], 0.72 if material in ("RoundTiles", "Slate") else 0.86, tint=tint)
-        elif material == "WindowGlass": w.part(join(geos), -1, 0.12, "glow", 0x46627a)
+        elif material == "WindowGlass": w.part(join(geos), -1, 0.12, "solid", 0x46627a)
     bed, half = land.bed_picture(); w.water(land.water(), bed, half, level)
+    for geo, places in fleet: w.afloat(geo, pics[rects["deck"][0]], 0.82, places)
+    for window in kit.windows: w.window(*window, "bare")
     for x, z, r in ((0.0, 1.5, 3.6), (-4.2, 3.0, 3.2), (4.6, 2.7, 3.2), (-5.6, -3.0, 3.2)): w.light(x, ground(x, z) + 0.95, z, r)
     solid = [g for v in pages.values() for g in v] + [g for v in kit.parts.values() for g in v]
     walk = lambda line: [(x, ground(x, z), z) for x, z in detour([p for p in line if land.inside(*p, 0.5)], solid, height)]
@@ -655,7 +729,7 @@ def ship(wood, canvas):
 def rowing_boat(wood):
     t = np.linspace(-1, 1, 9); beam = 0.34 * np.sqrt(np.clip(1 - np.abs(t) ** 2.4, 0, 1)) + 0.01; z = t * 0.95; out = []
     for s in (-1, 1): out.append(loft([[(s * beam[i] * k, h * (0.26 + 0.12 * t[i] ** 2) - (1 - h) * 0.1, z[i]) for i in range(9)] for k, h in ((0.05, 0), (0.75, 0.3), (1, 1))], wood))
-    out.append(loft([[(-beam[i] * 0.8, 0.04, z[i]) for i in range(9)], [(beam[i] * 0.8, 0.04, z[i]) for i in range(9)]], wood))
+    out.append(loft([[(-beam[i] * 0.86, 0.15, z[i]) for i in range(9)], [(beam[i] * 0.86, 0.15, z[i]) for i in range(9)]], wood))
     for q in (-0.4, 0.25): out.append(box((-0.3, 0.17, q - 0.07), (0.3, 0.2, q + 0.07)).in_rect(wood))
     return join(out)
 
@@ -683,7 +757,10 @@ def book(src):
             tri = g.p[g.f]; falls.append(g.keep(tri[..., 1].mean(1) < -0.03)); river = p.geo
         elif p.material == "Texture-base-gloss-jpg":
             tri = g.p[g.f]; n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]); lit = n[:, 1] < 0.7 * np.linalg.norm(n, axis=1)
-            w.part(g.keep(lit), pic, 0.3, "glow"); falls.append(g.keep(~lit))
+            glass = g.keep(lit); w.part(glass, pic, 0.3); falls.append(g.keep(~lit))
+            for pane in pieces(glass):
+                n = pane.n.mean(0); n /= np.linalg.norm(n); size = pane.hi - pane.lo
+                w.window((pane.lo + pane.hi) / 2 + n * 0.02, n, np.hypot(size[0], size[2]), size[1], "leaded" if len(pane.f) < 5 else "arched")
         elif p.material == "Book-tittle": w.part(g, pic, 0.7)
         else: still.append(g)
     w.part(join(still), pics["Texture-base"], 0.88)

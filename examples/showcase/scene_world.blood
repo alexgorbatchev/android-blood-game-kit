@@ -1008,10 +1008,10 @@ pub fn WorldDemo.build_scene(
 
     if !(w.place is .Villa) {
         let night = 1.0f32 - game_water.ramp(-0.04f32, 0.1f32, w.tod.sample().sun_dir.y)
-        w.mini.build(night, shadows, mut insts)
         let shifted = w.orbit
         if shake.is_active() { shifted.focus = shifted.focus.add(shake.offset) }
         let (vp, eye) = game_core.build_view_proj(shifted, 1.0f32, vp_w, vp_h, 1.0f32, 420.0f32)
+        w.mini.build(eye, night, shadows, mut insts)
         let cam = game_render.Scene3DCamera {
             view_proj: mat4_to_array(vp),
             eye: [eye.x, eye.y, eye.z, if shadows { 1.0f32 } else { 0.0f32 }],

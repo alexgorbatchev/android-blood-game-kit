@@ -82,6 +82,19 @@ class Geo:
     def hi(self): return self.p.max(0)
 
 
+def pieces(g):
+    """The parts of `g` that do not touch each other."""
+    _, same = np.unique(np.round(g.p, 3), axis=0, return_inverse=True)
+    f = same.ravel()[g.f]; root = np.arange(f.max() + 1)
+    while True:
+        low = root[f].min(1); new = root.copy()
+        for i in range(3): np.minimum.at(new, f[:, i], low)
+        new = new[new]
+        if (new == root).all(): break
+        root = new
+    return [g.keep(root[f[:, 0]] == r) for r in np.unique(root[f[:, 0]])]
+
+
 def join(geos):
     geos = [g for g in geos if len(g.f)]
     base = np.cumsum([0] + [len(g.p) for g in geos])

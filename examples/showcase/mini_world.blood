@@ -5,7 +5,10 @@ namespace showcase
 // it on its table and keeps its mill, its water and its people moving.
 
 const MINI_MESH_FIRST: u32 = game_render.FIRST_CUSTOM_MESH + 36u32
-const MINI_MESH_COUNT: u64 = 25u64
+const MINI_MESH_COUNT: u64 = 21u64
+/// The panes of a window: its two lower rows, the row above, and that row under a round arch. Then a flame.
+const MINI_MESH_PANES: u32 = MINI_MESH_FIRST + 21u32
+const MINI_MESH_FLAME: u32 = MINI_MESH_FIRST + 24u32
 const MINI_TEX_FIRST: u32 = 7u32
 const MINI_TEX_COUNT: u64 = 9u64
 
@@ -88,8 +91,6 @@ pub fn WorldPlace.orbit(p: WorldPlace) -> game_core.Orbit {
 enum PartKind {
     Ground,
     Solid,
-    /// Panes that light up after dark.
-    Glow,
     Water,
 }
 
@@ -104,6 +105,32 @@ struct MiniPart {
     /// Turns about `axis`, in radians a second.
     axis: math.Vec3 = math.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
     speed: f32 = 0.0f32
+}
+
+/// Something that rocks on the water.
+@derive(Copy)
+struct Afloat {
+    part: MiniPart = MiniPart {}
+    yaw: f32 = 0.0f32
+    scale: f32 = 1.0f32
+}
+
+/// What burns behind a window, numbered as in `STYLES` of the baker.
+@derive(Copy, Eq)
+enum PaneKind {
+    Bare,
+    Leaded,
+    Arched,
+    Forge,
+}
+
+@derive(Copy)
+struct Window {
+    at: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    turn: math.Quat = math.Quat.IDENTITY
+    wide: f32 = 0.1f32
+    high: f32 = 0.1f32
+    kind: PaneKind = .Bare
 }
 
 struct Path {
@@ -138,11 +165,16 @@ pub struct MiniWorld {
     pictures: u64 = 0u64
     parts: Vec<MiniPart> = []
     lights: Vec<[f32; 4]> = []
+    windows: Vec<Window> = []
+    boats: Vec<Afloat> = []
     paths: Vec<Path> = []
     walkers: Vec<Walker> = []
     /// The water of this model: one or none.
     pool: Vec<MiniWater> = []
     time: f32 = 0.0f32
+    panes_sent: bool = false
+    /// Whether the eye is close enough to see the flames.
+    near: bool = false
     /// Where a tap has sent the camera.
     goal: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.6f32, z: 0.0f32 }
     pub lens: bool = true
@@ -186,6 +218,8 @@ pub fn MiniWorld.open(mut w: MiniWorld, place: WorldPlace) needs { game_platform
     w.pictures = 0u64
     w.parts.clear()
     w.lights.clear()
+    w.windows.clear()
+    w.boats.clear()
     w.paths.clear()
     w.walkers.clear()
     w.pool.clear()
@@ -196,6 +230,15 @@ pub fn MiniWorld.open(mut w: MiniWorld, place: WorldPlace) needs { game_platform
 /// Loads the next piece of the model: at most one picture or mesh a call, so that a frame never waits
 /// for more than that.
 pub fn MiniWorld.load_next(mut w: MiniWorld) needs { game_render.Scene3D, game_platform.PlatformHost } {
+    if !w.panes_sent {
+        w.panes_sent = true
+        for row in 0u32..3u32 {
+            let (verts, inds) = pane_mesh(row)
+            let _ = game_render.Scene3D.upload_mesh(MINI_MESH_PANES + row, verts, inds)
+        }
+        let (verts, inds) = flame_mesh()
+        let _ = game_render.Scene3D.upload_mesh(MINI_MESH_FLAME, verts, inds)
+    }
     while w.next < w.lines.len() {
         let words = w.lines[w.next].trim().split(" ")
         w.next += 1u64
@@ -232,8 +275,8 @@ fn MiniWorld.read_line(mut w: MiniWorld, kind: str, words: Vec<str>) needs { gam
         rough: number(words, 3u64),
     }
     match kind {
-        "ground" | "solid" | "glow" => {
-            part.kind = if kind == "ground" { .Ground } else if kind == "glow" { .Glow } else { .Solid }
+        "ground" | "solid" => {
+            part.kind = if kind == "ground" { .Ground } else { .Solid }
             part.tint = hex(words, 4u64, 0xffffffu32)
             w.parts.push(part)
         }
@@ -250,6 +293,33 @@ fn MiniWorld.read_line(mut w: MiniWorld, kind: str, words: Vec<str>) needs { gam
             w.parts.push(part)
             if game_platform.load_asset_image("worlds/${words[2]}") is .Some(bed) {
                 w.pool.push(MiniWater { water: mini_water(w.place, bed, number(words, 3u64), part.pos.y) })
+            }
+        }
+        "window" => {
+            let n = math.Vec3.new(number(words, 4u64), number(words, 5u64), number(words, 6u64))
+            let lean = math.Quat.from_rotation_x(-std.f32.asin(world_clamp(n.y, -1.0f32, 1.0f32)))
+            w.windows.push(Window {
+                at: math.Vec3.new(number(words, 1u64), number(words, 2u64), number(words, 3u64)),
+                turn: math.Quat.mul(math.Quat.from_rotation_y(std.f32.atan2(n.x, n.z)), lean).normalize_or_identity(),
+                wide: number(words, 7u64),
+                high: number(words, 8u64),
+                kind: match number(words, 9u64).to_u32() {
+                    1u32 => .Leaded
+                    2u32 => .Arched
+                    3u32 => .Forge
+                    _ => .Bare
+                },
+            })
+        }
+        "float" => {
+            part.pos = math.Vec3.new(number(words, 4u64), number(words, 5u64), number(words, 6u64))
+            let boat = Afloat { part, yaw: number(words, 7u64), scale: number(words, 8u64) }
+            w.boats.push(boat)
+            // The water of the model comes before its boats, and breaks along the first few of them.
+            for pool in mut w.pool {
+                pool.water.hulls.push(game_water.Hull {
+                    x: part.pos.x, z: part.pos.z, yaw: boat.yaw, half_w: number(words, 9u64) * 0.6f32, half_l: number(words, 10u64), pointed: true, foam: 0.35f32,
+                })
             }
         }
         "path" => w.add_path(words)
@@ -301,21 +371,37 @@ fn bed_height(bed: game_platform.DecodedImage, x: f32, z: f32, half: f32) -> f32
     )
 }
 
-/// Water at the scale of a model: ripples a hand wide instead of waves.
+/// Water at the scale of a model: ripples a hand wide instead of waves, shaded so that they show from above.
 fn mini_look(place: WorldPlace) -> game_water.WaterLook {
     game_water.WaterLook {
         calm: if place is .Town { 0.55 } else { 0.62 },
         wind: 0.5, wind_deg: 35.0, wind_waves: 0.22, fetch: 0.05, shelter: 0.6, swell: 0.0,
         shallow: 0x58b0a2u32, deep: 0x14536au32, absorb: 1.5,
-        surf_amplitude: 0.0, surf_run: 0.0, shore_foam: 0.0, sheet_amount: 0.0, wake_foam: 0.35,
-        caustics: 0.5, sand_grain: 0.0, reflection: 1.0, ring_life: 0.5,
+        // Small waves break on the quay and the beaches of the harbour.
+        surf_amplitude: if place is .Town { 0.12 } else { 0.0 }, surf_reach: 1.6, surf_period: 2.4, surf_run: 0.0,
+        shore_foam: if place is .Town { 0.45 } else { 0.0 }, sheet_amount: 0.0, wake_foam: if place is .Village { 0.21 } else { 0.38 },
+        caustics: 0.5, sand_grain: 0.0, reflection: 1.0, ring_life: 0.5, ripple_scale: if place is .Town { 1.3 } else { 1.0 }, relief: if place is .Town { 1.6 } else { 1.0 },
     }
+}
+
+/// The rivers run towards the front of the table, along their banks and quickest in the middle.
+fn mini_flow(bed: game_platform.DecodedImage, x: f32, z: f32, half: f32) -> (f32, f32) {
+    let here = bed_height(bed, x, z, half)
+    if here > 0.05f32 { return (0.0f32, 0.0f32) }
+    let reach = 0.5f32
+    let gx = bed_height(bed, x + reach, z, half) - bed_height(bed, x - reach, z, half)
+    let gz = bed_height(bed, x, z + reach, half) - bed_height(bed, x, z - reach, half)
+    let steep = (gx * gx + gz * gz).sqrt()
+    let bank = game_water.ramp(0.02f32, 0.25f32, steep) / (if steep > 1e-4f32 { steep } else { 1e-4f32 })
+    let nx = gx * bank
+    let nz = gz * bank
+    let speed = 0.24f32 + 0.3f32 * game_water.ramp(0.0f32, -0.45f32, here)
+    (-nz * nx * speed, (1.0f32 - nz * nz) * speed)
 }
 
 fn mini_water(place: WorldPlace, bed: game_platform.DecodedImage, half: f32, level: f32) -> game_water.Water {
     let map = game_water.WaterMap.build(128u64, -half, -half, half * 2.0f32, true) { x, z => bed_height(bed, x, z, half) }
-    // The rivers run towards the front of the table.
-    if !(place is .Town) { map.set_flow { x, z => (0.0f32, if bed_height(bed, x, z, half) < 0.0f32 { 0.2f32 } else { 0.0f32 }) } }
+    if !(place is .Town) { map.set_flow { x, z => mini_flow(bed, x, z, half) } }
     let field = game_water.WakeField.new(144u64, 0.0f32, 0.0f32, half * 2.0f32)
     field.add_solid { x, z => bed_height(bed, x, z, half) > 0.0f32 }
     field.keep = 0.3f32
@@ -363,8 +449,18 @@ pub fn MiniWorld.step(mut w: MiniWorld, dt: f32, mut orbit: game_core.Orbit) {
         p.yaw = turn_to(p.yaw, std.f32.atan2(ahead.x * p.way, ahead.z * p.way), world_clamp(dt * 6.0f32, 0.0f32, 1.0f32))
         w.walkers[i] = p
     }
-    for pool in mut w.pool { pool.water.step(dt) }
+    for pool in mut w.pool {
+        // The mill wheel of the book churns the river.
+        for part in w.parts {
+            if !(w.place is .Book) || part.speed == 0.0f32 || part.pos.y > 0.8f32 { continue }
+            let beat = 0.5f32 + 0.5f32 * (w.time * part.speed * 8.0f32).sin()
+            pool.water.field.press(part.pos.x, part.pos.z + 0.5f32, 0.16f32, 0.05f32 * beat, dt)
+            pool.water.field.add_foam(part.pos.x, part.pos.z + 0.6f32, 0.2f32, 0.5f32 + 0.4f32 * beat)
+        }
+        pool.water.step(dt)
+    }
     let share = 1.0f32 - (-dt * 5.0f32).exp()
+    w.near = orbit.distance < 24.0f32
     orbit.focus = orbit.focus.add(w.goal.sub(orbit.focus).scale(share))
 }
 
@@ -469,7 +565,7 @@ pub fn MiniWorld.hide(mut w: MiniWorld) needs { game_render.Scene3D } {
 pub fn MiniWorld.lens_strength(w: MiniWorld) -> f32 { if w.lens { 0.03f32 } else { 0.0f32 } }
 
 /// `night` runs from 0 by day to 1 after dark.
-pub fn MiniWorld.build(w: MiniWorld, night: f32, shadows: bool, mut insts: Vec<game_render.Scene3DInstance>) {
+pub fn MiniWorld.build(w: MiniWorld, eye: math.Vec3, night: f32, shadows: bool, mut insts: Vec<game_render.Scene3DInstance>) {
     let cast: u32 = if shadows { game_render.FLAG_CAST_SHADOW } else { 0u32 }
     for part in w.parts {
         if part.kind is .Water {
@@ -486,12 +582,10 @@ pub fn MiniWorld.build(w: MiniWorld, night: f32, shadows: bool, mut insts: Vec<g
         out.color_rgba = game_core.rgba_from_rgb(part.tint)
         // The land takes shadows and has nothing to cast one on.
         if part.kind is .Ground { out.shape = game_render.shape_with_tex(part.mesh, part.tex) }
-        if part.kind is .Glow && night > 0.02f32 {
-            out.color_rgba = game_core.rgba_from_rgb(blend_rgb(part.tint, 0xffb45au32, night))
-            out.material[2] = 1.7f32 * night
-        }
         insts.push(out)
     }
+    for i in 0u64..w.boats.len() { w.push_boat(i, cast, mut insts) }
+    if night > 0.02f32 { for i in 0u64..w.windows.len() { w.push_window(i, eye, night, mut insts) } }
     for p in w.walkers { w.push_walker(p, cast, mut insts) }
 }
 
@@ -544,13 +638,121 @@ fn MiniWorld.push_walker(w: MiniWorld, p: Walker, cast: u32, mut insts: Vec<game
     }
 }
 
+/// A boat at its mooring: it rises and falls, rolls and swings a little, each in its own time.
+fn MiniWorld.push_boat(w: MiniWorld, i: u64, cast: u32, mut insts: Vec<game_render.Scene3DInstance>) {
+    let b = w.boats[i]
+    let t = w.time + i.to_f32() * 2.3f32
+    // Small boats bob quicker and further than ships.
+    let light = 1.0f32 - 0.55f32 * b.scale
+    let pace = 1.1f32 + 0.9f32 * light
+    let roll = math.Quat.from_axis_angle(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), (0.035f32 + 0.05f32 * light) * (t * pace).sin())
+    let pitch = math.Quat.from_rotation_x((0.018f32 + 0.03f32 * light) * (t * pace * 0.73f32 + 1.0f32).sin())
+    let swing = math.Quat.from_rotation_y(b.yaw + 0.04f32 * (t * 0.31f32).sin())
+    let turn = math.Quat.mul(swing, math.Quat.mul(pitch, roll)).normalize_or_identity()
+    // A small boat rides high enough to keep its floor dry.
+    let y = b.part.pos.y + 0.024f32 * light + 0.018f32 * (t * pace * 0.86f32).sin()
+    insts.push(solid(game_render.shape_with_tex(b.part.mesh | cast, b.part.tex), [b.part.pos.x, y, b.part.pos.z], turn, [b.scale, b.scale, b.scale], b.part.rough))
+}
+
+/// Brightness of a candle, about 1: it breathes, trembles, and now and then a draught ducks it.
+pub fn candle(time: f32, seed: f32) -> f32 {
+    let t = time + seed * 17.3f32
+    let breath = 0.09f32 * (t * (1.3f32 + 0.5f32 * (seed * 5.1f32).sin())).sin()
+    let tremble = 0.07f32 * (t * 9.1f32 + 2.0f32 * (t * 2.3f32).sin()).sin() + 0.05f32 * (t * 15.7f32 + seed).sin()
+    let draught = game_water.ramp(0.9f32, 1.0f32, (t * 0.83f32 + 3.0f32 * (t * 0.19f32).sin()).sin())
+    1.0f32 + breath + tremble - draught * (0.28f32 + 0.16f32 * (t * 21.0f32).sin())
+}
+
+/// One lit window: brightest at the sill, where the candle stands, and redder above it.
+fn MiniWorld.push_window(w: MiniWorld, i: u64, eye: math.Vec3, night: f32, mut insts: Vec<game_render.Scene3DInstance>) {
+    let p = w.windows[i]
+    // Nobody sees the far side of a house.
+    if p.turn.mul_vec3(math.Vec3.new(0.0f32, 0.0f32, 1.0f32)).dot(eye.sub(p.at)) < 0.0f32 { return }
+    let seed = (i.to_f32() * 0.618034f32).rem_euclid(1.0f32)
+    let flame = candle(w.time, i.to_f32() * 0.618034f32)
+    // Some rooms have more candles than others.
+    let rich = 0.7f32 + 0.6f32 * seed
+    let forge = p.kind is .Forge
+    let low = if forge { 0xff5a1cu32 } else { blend_rgb(0xff9430u32, 0xffb45au32, seed) }
+    let high = if forge { 0xe03408u32 } else { blend_rgb(0xe8641au32, 0xf58a38u32, seed) }
+    let upper = if p.kind is .Arched || forge { 2u32 } else { 1u32 }
+    for (row, tint, power) in [(0u32, low, 1.0f32), (upper, high, 0.55f32)] {
+        let flags = game_render.FLAG_UNLIT | (if night < 0.98f32 { game_render.FLAG_ALPHA_BLEND } else { 0u32 })
+        let out = solid((MINI_MESH_PANES + row) | flags, [p.at.x, p.at.y, p.at.z], p.turn, [p.wide, p.high, 1.0f32], 1.0f32)
+        out.color_rgba = if night < 0.98f32 { (tint << 8u32) | (night * 255.0f32).round().to_u32() } else { game_core.rgba_from_rgb(tint) }
+        out.material[2] = 1.0f32 * power * rich * flame * flame * night
+        insts.push(out)
+    }
+    if !w.near || forge || night < 0.5f32 { return }
+    // The candle itself, on the sill behind one of the lower panes.
+    let side = if i % 2u64 == 0u64 { 0.25f32 } else { -0.25f32 }
+    let sway = 0.03f32 * (w.time * 3.1f32 + i.to_f32()).sin()
+    let at = p.at.add(p.turn.mul_vec3(math.Vec3.new((side + sway) * p.wide, -0.42f32 * p.high, 0.004f32)))
+    let tall = 0.3f32 * p.high * flame * flame
+    let out = solid(MINI_MESH_FLAME | game_render.FLAG_UNLIT, [at.x, at.y, at.z], p.turn, [0.22f32 * p.high, tall, 1.0f32], 1.0f32)
+    out.color_rgba = game_core.rgba_from_rgb(0xffe6a8u32)
+    out.material[2] = 2.4f32 * flame
+    insts.push(out)
+}
+
+/// A flame one high that stands on the origin, widest low down.
+fn flame_mesh() -> (Vec<game_render.Scene3DVertex>, Vec<u16>) {
+    let verts: Vec<game_render.Scene3DVertex> = []
+    let inds: Vec<u16> = []
+    for k in 0u64..7u64 {
+        let y = k.to_f32() / 6.0f32
+        let half = 0.34f32 * (y * std.f32.PI).sin().max(0.0f32).sqrt() * (1.0f32 - 0.75f32 * y)
+        verts.push(pane_vertex(-half, y))
+        verts.push(pane_vertex(half, y))
+        if k == 0u64 { continue }
+        let base = ((k - 1u64) * 2u64).to_u16()
+        for n in [0u16, 1u16, 3u16, 0u16, 3u16, 2u16] { inds.push(base + n) }
+    }
+    (move verts, move inds)
+}
+
+/// Two columns of panes with leads between them, in a unit square: the two lower rows, the top row, or the
+/// top row under a round arch.
+fn pane_mesh(row: u32) -> (Vec<game_render.Scene3DVertex>, Vec<u16>) {
+    let verts: Vec<game_render.Scene3DVertex> = []
+    let inds: Vec<u16> = []
+    let lead = 0.035f32
+    let (from, to) = if row == 0u32 { (0u64, 2u64) } else { (2u64, 3u64) }
+    for r in from..to {
+        for c in 0u64..2u64 {
+            let x0 = -0.5f32 + 0.5f32 * c.to_f32() + lead
+            let x1 = x0 + 0.5f32 - 2.0f32 * lead
+            let y0 = -0.5f32 + r.to_f32() / 3.0f32 + lead * 0.7f32
+            let y1 = y0 + 1.0f32 / 3.0f32 - lead * 1.4f32
+            // Strips, so that the top can follow an arch.
+            for k in 0u64..5u64 {
+                let base = verts.len().to_u16()
+                for side in 0u64..2u64 {
+                    let x = game_water.mix(x0, x1, (k + side).to_f32() / 5.0f32)
+                    let top = if row == 2u32 { y0 + (y1 - y0) * (1.0f32 - 3.4f32 * x * x) } else { y1 }
+                    verts.push(pane_vertex(x, y0))
+                    verts.push(pane_vertex(x, top))
+                }
+                for n in [0u16, 2u16, 3u16, 0u16, 3u16, 1u16] { inds.push(base + n) }
+            }
+        }
+    }
+    (move verts, move inds)
+}
+
+fn pane_vertex(x: f32, y: f32) -> game_render.Scene3DVertex {
+    game_render.Scene3DVertex { pos: [x, y, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [x + 0.5f32, 0.5f32 - y] }
+}
+
 /// The lamps of the model, which burn after dark.
 pub fn MiniWorld.lamps(w: MiniWorld, night: f32) -> Vec<game_render.PointLight> {
     let out: Vec<game_render.PointLight> = []
     if night < 0.02f32 { return move out }
     for l in w.lights {
         if out.len() >= game_render.SCENE3D_MAX_POINT_LIGHTS.to_u64() { break }
-        out.push(game_render.PointLight.new(l[0], l[1], l[2], l[3], 1.0f32, 0.66f32, 0.32f32, 2.6f32 * night))
+        // Lanterns: steadier than a candle.
+        let flame = 0.4f32 + 0.6f32 * candle(w.time, 31.0f32 + out.len().to_f32() * 0.37f32)
+        out.push(game_render.PointLight.new(l[0], l[1], l[2], l[3], 1.0f32, 0.66f32, 0.32f32, 2.6f32 * night * flame))
     }
     move out
 }

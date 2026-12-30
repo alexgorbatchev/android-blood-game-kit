@@ -48,7 +48,7 @@ fn world_look() -> game_water.WaterLook {
         swell: 0.8, swell_depth: 6.0, open_depth: 9.0,
         shallow: 0x4fae9fu32, deep: 0x103f5bu32, absorb: 0.75,
         surf_amplitude: 0.0, surf_run: 0.0, shore_foam: 0.0, sheet_amount: 0.0, wake_foam: 0.55,
-        caustics: 3.2, sand_grain: 0.0, reflection: 1.4, ring_life: 0.6,
+        caustics: 3.2, sand_grain: 0.0, reflection: 1.4, ring_life: 0.6, relief: 0.6,
     }
 }
 
