@@ -1,6 +1,6 @@
 Package {
     name: "showcase_android"
-    version: "0.6.1"
+    version: "0.6.2"
     entry: "showcase_android.main"
     deps: [
         Dep { name: "showcase" },

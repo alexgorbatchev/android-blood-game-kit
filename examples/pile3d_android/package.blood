@@ -1,6 +1,6 @@
 Package {
     name: "pile3d_android"
-    version: "0.6.1"
+    version: "0.6.2"
     entry: "pile3d_android.main"
     deps: [
         Dep { name: "pile3d" },
