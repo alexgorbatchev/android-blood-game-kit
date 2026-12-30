@@ -1,6 +1,6 @@
 Package {
     name: "showcase_headless"
-    version: "0.5.6"
+    version: "0.6.0"
     entry: "showcase_headless.main"
     deps: [
         Dep { name: "showcase" },
