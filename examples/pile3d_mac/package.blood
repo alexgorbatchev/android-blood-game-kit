@@ -1,6 +1,6 @@
 Package {
     name: "pile3d_mac"
-    version: "0.5.4"
+    version: "0.5.5"
     entry: "pile3d_mac.main"
     deps: [
         Dep { name: "pile3d" },
