@@ -155,6 +155,8 @@ pub struct Model {
     pub lights_enabled: bool = true
     pub detail: game_render.DetailChoice = game_render.DetailChoice {}
     pub paused: bool = false
+    /// The app paused itself when it lost the screen; the user did not ask for it.
+    pub paused_by_host: bool = false
     pub show_stats: bool = false
     pub menu_open: bool = false
     pub modal_preview: ModalPreview = .None
@@ -542,6 +544,15 @@ priv fn handle_back_action(mut m: Model) needs { game_platform.PlatformHost } {
     }
 }
 
+/// Scenes with a run to lose stay paused after a return until the player is ready.
+/// The others carry on by themselves, or their water and people would stand still.
+priv fn waits_for_player(scene: DemoScene) -> bool {
+    match scene {
+        .Tilt | .Ortho | .Arena => true
+        .Pile | .World | .Lab | .Water => false
+    }
+}
+
 pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
     if !m.platform_ready {
         init_platform(mut m)
@@ -555,13 +566,23 @@ pub fn sync_platform(mut m: Model) needs { game_platform.PlatformHost } {
         m.lab.lifecycle_last = lifecycle_label(ev)
         match ev {
             .Paused | .Backgrounded => {
-                m.paused = true
+                if !m.paused {
+                    m.paused = true
+                    m.paused_by_host = true
+                }
                 if m.scene is .Tilt && (m.tilt.flow.current is .Playing) {
                     m.tilt.flow.current = .Paused
                 }
                 let _ = write_saved_state(m)
             }
-            .Resumed | .Foregrounded => {
+            .Resumed => {
+                if m.paused_by_host {
+                    m.paused_by_host = false
+                    m.paused = waits_for_player(m.scene)
+                }
+                refresh_crash_preview(mut m)
+            }
+            .Foregrounded => {
                 refresh_crash_preview(mut m)
             }
             _ => {}
