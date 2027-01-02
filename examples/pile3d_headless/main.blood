@@ -14,26 +14,27 @@ fn render_png(mut m: pile3d.Model, w: u32, h: u32, path: str) -> bool needs {
         return false
     }
     let img = image.Image { w, h, pixels: move rgba }
-    let png_res: Option<Vec<u8>> = try {
-        .Some(image.png_encode(img)?)
-    } catch {
-        _ => .None
-    }
+    let png_res: Option<Vec<u8>> = try image.png_encode(img)
     let .Some(png) = move png_res else { return false }
     try {
         std.sys.Fs.write_atomic(path, png.view_of())?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs } {
     provide { game_render.Scene3D, game_audio.AudioOut, game_mac.MacHost, game_platform.PlatformHost } {
         defer game_mac.MacHost.shutdown()
-        let _ = try { std.sys.Fs.create_dir(".tmp")?; true } catch { _ => false }
         let out_dir = ".tmp/screenshots"
-        let _ = try { std.sys.Fs.create_dir(out_dir)?; true } catch { _ => false }
+        for dir in [".tmp", out_dir.clone()] {
+            std.sys.Fs.create_dir(dir) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .Exists { return 1u8 }
+                },
+            }
+        }
 
         let w = 860u32
         let h = 1720u32

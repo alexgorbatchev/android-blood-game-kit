@@ -103,16 +103,14 @@ priv fn tilt_pick_gem_pos(
         let bz = cz - avoid_ball.z
         if bx * bx + bz * bz < 6.25f32 { continue }
         if tilt_near_pillar(cx, cz, TILT_PILLAR_RADIUS + 1.15f32) { continue }
-        let too_close = false
-        for j in 0u64..gems.len() {
+        let too_close = for j in 0u64..gems.len() {
             if j == skip_idx { continue }
             let gx = cx - gems[j].x
             let gz = cz - gems[j].z
             if gx * gx + gz * gz < 5.76f32 {
-                too_close = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !too_close {
             return (cx, cz)
         }

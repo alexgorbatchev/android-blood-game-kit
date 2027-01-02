@@ -252,14 +252,12 @@ pub fn ArenaDemo.trigger_fire(
         life: 1.15f32,
         active: true,
     }
-    let placed = false
-    for i in 0u64..a.bolts.len() {
+    let placed = for i in 0u64..a.bolts.len() {
         if !a.bolts[i].active {
             a.bolts[i] = bolt
-            placed = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !placed && a.bolts.len() < 24u64 {
         a.bolts.push(bolt)
     }

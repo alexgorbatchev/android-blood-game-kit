@@ -117,13 +117,19 @@ pub fn styles<Msg>(mut v: ui.View<Msg>) -> Styles {
     }
 }
 
-fn hud_button<Msg>(mut v: ui.View<Msg>, st: Styles, key: str, lbl: str, primary: bool, md: bool, move on_click: Msg) {
-    let box_st = if primary {
-        if md { st.btn_md_pri } else { st.btn_pri }
-    } else {
-        st.btn_sec
+@derive(Copy)
+enum ButtonKind {
+    Secondary
+    Primary
+    PrimaryMedium
+}
+
+fn hud_button<Msg>(mut v: ui.View<Msg>, st: Styles, key: str, lbl: str, kind: ButtonKind, move on_click: Msg) {
+    let (box_st, txt_st) = match kind {
+        .Secondary => (st.btn_sec, st.btn_txt)
+        .Primary => (st.btn_pri, st.btn_txt_pri)
+        .PrimaryMedium => (st.btn_md_pri, st.btn_txt_pri)
     }
-    let txt_st = if primary { st.btn_txt_pri } else { st.btn_txt }
     v.row(key, ui.Box { w: .Hug, h: .Hug, min_w: 38.0f32, align: .Center, justify: .Center, style: box_st }) { mut v =>
         v.on_click(move on_click)
         v.text("t", lbl, txt_st)
@@ -169,9 +175,9 @@ pub fn top_bar<Msg>(
             v.text("stats", subtitle, st.sub)
         }
         let pause_lbl = if paused { "Play" } else { "Pause" }
-        hud_button(mut v, st, "pause", pause_lbl, false, false, move on_pause)
-        hud_button(mut v, st, "reset", "Reset", false, false, move on_reset)
-        hud_button(mut v, st, "menu", "Menu", menu_open, false, move on_menu)
+        hud_button(mut v, st, "pause", pause_lbl, .Secondary, move on_pause)
+        hud_button(mut v, st, "reset", "Reset", .Secondary, move on_reset)
+        hud_button(mut v, st, "menu", "Menu", if menu_open { .Primary } else { .Secondary }, move on_menu)
     }
 }
 
@@ -194,10 +200,10 @@ pub fn top_bar_with_stats<Msg>(
             v.text("stats", subtitle, st.sub)
         }
         let pause_lbl = if paused { "Play" } else { "Pause" }
-        hud_button(mut v, st, "pause", pause_lbl, false, false, move on_pause)
-        hud_button(mut v, st, "reset", "Reset", false, false, move on_reset)
-        hud_button(mut v, st, "nerd", "Stats", stats_open, false, move on_stats)
-        hud_button(mut v, st, "menu", "Menu", menu_open, false, move on_menu)
+        hud_button(mut v, st, "pause", pause_lbl, .Secondary, move on_pause)
+        hud_button(mut v, st, "reset", "Reset", .Secondary, move on_reset)
+        hud_button(mut v, st, "nerd", "Stats", if stats_open { .Primary } else { .Secondary }, move on_stats)
+        hud_button(mut v, st, "menu", "Menu", if menu_open { .Primary } else { .Secondary }, move on_menu)
     }
 }
 
@@ -270,7 +276,7 @@ pub fn detail_bar<Msg: std.Clone>(
             }
             ui.kit.slider(mut v, "sl", label, step.to_f32(), spec, .Dark, on_change)
         }
-        hud_button(mut v, st, "auto", "Auto", auto_on, false, move on_auto)
+        hud_button(mut v, st, "auto", "Auto", if auto_on { .Primary } else { .Secondary }, move on_auto)
     }
 }
 
@@ -316,7 +322,7 @@ pub fn toggle_row<Msg>(
             v.text("t", label, st.label)
         }
         let lbl = if active { "On" } else { "Off" }
-        hud_button(mut v, st, "btn", lbl, active, false, move on_toggle)
+        hud_button(mut v, st, "btn", lbl, if active { .Primary } else { .Secondary }, move on_toggle)
     }
 }
 
@@ -332,7 +338,7 @@ pub fn tool_dock<Msg>(
     v.row("dock", ui.Box { w: .Fill, gap: 10.0f32, align: .Center, style: st.panel }) { mut v =>
         hud_segments(mut v, st, "seg_tool", tools, choice, 214.0f32, on_pick)
         v.spacer("dock_gap", .Fill, .Fixed { pt: 1.0f32 })
-        hud_button(mut v, st, "action", action_label, true, true, move on_action)
+        hud_button(mut v, st, "action", action_label, .PrimaryMedium, move on_action)
     }
 }
 
@@ -542,7 +548,7 @@ pub fn update_about_row<Msg>(
             }
         }
         if u.can_check {
-            hud_button(mut v, st, "btn_check_updates", "Check updates", false, false, move on_check)
+            hud_button(mut v, st, "btn_check_updates", "Check updates", .Secondary, move on_check)
         }
     }
 }
@@ -681,10 +687,10 @@ pub fn update_card<Msg>(
             v.row("upd_actions", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
                 v.spacer("upd_gap", .Fill, .Fixed { pt: 1.0f32 })
                 if dismiss_lbl.len() > 0u64 {
-                    hud_button(mut v, st, "upd_dismiss", dismiss_lbl, false, false, move on_dismiss)
+                    hud_button(mut v, st, "upd_dismiss", dismiss_lbl, .Secondary, move on_dismiss)
                 }
                 if act_lbl.len() > 0u64 {
-                    hud_button(mut v, st, "upd_accept", act_lbl, true, false, move on_install)
+                    hud_button(mut v, st, "upd_accept", act_lbl, .Primary, move on_install)
                 }
             }
         }

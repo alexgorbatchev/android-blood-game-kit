@@ -35,11 +35,8 @@ pub fn mesh_from_fletch_transformed(
 
 /// Parses binary glTF 2.0 (`.glb`) bytes via `fletch_3d.parse_glb_bytes` into uploadable `Scene3D` meshes.
 pub fn load_gltf_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Vec<u16>)>> {
-    let parsed = try {
-        fletch_3d.parse_glb_bytes(bytes)?
-    } catch {
-        _ => return .None,
-    }
+    let result: Option<fletch_3d.ParsedGlb> = try fletch_3d.parse_glb_bytes(bytes)
+    let .Some(parsed) = move result else { return .None }
     let out: Vec<(Vec<Scene3DVertex>, Vec<u16>)> = Vec.with_capacity(parsed.parts.len())
     for i in 0u64..parsed.parts.len() {
         let part: view fletch_3d.ParsedGlbPart = parsed.parts[i]
@@ -53,11 +50,8 @@ pub fn load_gltf_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Ve
 
 /// Parses Wavefront `.obj` bytes via `fletch_3d.load_obj_bytes` into uploadable `Scene3D` meshes.
 pub fn load_obj_scene_meshes(bytes: [u8]) -> Option<Vec<(Vec<Scene3DVertex>, Vec<u16>)>> {
-    let model = try {
-        fletch_3d.load_obj_bytes(bytes)?
-    } catch {
-        _ => return .None,
-    }
+    let result: Option<fletch_3d.Model3D> = try fletch_3d.load_obj_bytes(bytes)
+    let .Some(model) = move result else { return .None }
     let out: Vec<(Vec<Scene3DVertex>, Vec<u16>)> = Vec.with_capacity(model.parts.len())
     for i in 0u64..model.parts.len() {
         let part: view fletch_3d.ModelPart = model.parts[i]

@@ -266,14 +266,12 @@ pub fn ActionPad.update(mut p: ActionPad, touches: [TouchSample], reserved_id: i
             continue
         }
         let hold_r = (if p.buttons[i].radius > 1.0f32 { p.buttons[i].radius } else { 34.0f32 }) * 1.35f32
-        let still_held = false
-        for ti in 0u64..touches.len() {
+        let still_held = for ti in 0u64..touches.len() {
             let t = touches[ti]
             if t.active && t.id == pid && point_in_circle(t.x, t.y, p.buttons[i].x, p.buttons[i].y, hold_r) {
-                still_held = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !still_held {
             p.buttons[i].pointer_id = -1i32
         }
