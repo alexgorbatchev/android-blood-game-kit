@@ -380,7 +380,7 @@ EOF
     cat > "$dir/workspace.blood" <<EOF
 Workspace {
     members: ["app", "android", "mac"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
 EOF
 
