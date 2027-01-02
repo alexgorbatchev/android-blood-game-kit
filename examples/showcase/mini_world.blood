@@ -108,7 +108,6 @@ struct MiniPart {
 }
 
 /// Something that rocks on the water.
-@derive(Copy)
 struct Afloat {
     part: MiniPart = MiniPart {}
     scale: f32 = 1.0f32
@@ -595,7 +594,7 @@ pub fn MiniWorld.build(w: MiniWorld, eye: math.Vec3, night: f32, shadows: bool, 
         if part.kind is .Ground { out.shape = game_render.shape_with_tex(part.mesh, part.tex) }
         insts.push(out)
     }
-    for i in 0u64..w.boats.len() { w.push_boat(i, cast, mut insts) }
+    for i in 0u64..w.boats.len() { push_boat(w.boats[i], w.time, i, cast, mut insts) }
     if night > 0.02f32 { for i in 0u64..w.windows.len() { w.push_window(i, eye, night, mut insts) } }
     for p in w.walkers { w.push_walker(p, cast, mut insts) }
 }
@@ -650,9 +649,8 @@ fn MiniWorld.push_walker(w: MiniWorld, p: Walker, cast: u32, mut insts: Vec<game
 }
 
 /// A boat at its mooring: it rides the waves and swings a little on its line.
-fn MiniWorld.push_boat(w: MiniWorld, i: u64, cast: u32, mut insts: Vec<game_render.Scene3DInstance>) {
-    let b = w.boats[i]
-    let swing = math.Quat.from_rotation_y(0.04f32 * (w.time * 0.31f32 + i.to_f32() * 0.7f32).sin())
+fn push_boat(b: Afloat, time: f32, i: u64, cast: u32, mut insts: Vec<game_render.Scene3DInstance>) {
+    let swing = math.Quat.from_rotation_y(0.04f32 * (time * 0.31f32 + i.to_f32() * 0.7f32).sin())
     let turn = math.Quat.mul(swing, b.hull.rotation()).normalize_or_identity()
     // A small boat rides high enough to keep its floor dry.
     let y = b.part.pos.y + b.hull.y + 0.024f32 * (1.0f32 - 0.55f32 * b.scale)

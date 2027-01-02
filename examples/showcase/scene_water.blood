@@ -148,7 +148,6 @@ fn water_look(s: WaterScene) -> game_water.WaterLook {
 // --- Things that move ---
 
 /// Something that floats. Its mesh sits in `WATER_MESH_MOVER` plus its place in the list.
-@derive(Copy)
 struct Floating {
     at: game_water.Floater
     draft: f32
@@ -1214,8 +1213,10 @@ pub fn WaterDemo.step(mut w: WaterDemo, dt: f32, stick_x: f32, stick_z: f32) {
     w.settle_look()
     let kx = stick_x + w.stick.axis_x
     let kz = stick_z + w.stick.axis_y
-    for i in 0u64..w.floats.len() {
-        let b = w.floats[i]
+    // Move the list out so the water and the floats can be borrowed separately.
+    let floats = std.mem.replace(mut w.floats, [])
+    let i = 0u64
+    for b in mut floats {
         let from = footprint(b)
         w.move_floating(i, mut b, dt, kx, kz)
         let ashore = w.which is .Cove && i == 0u64 && cove_height(b.at.x, b.at.z) > -0.1f32
@@ -1231,8 +1232,9 @@ pub fn WaterDemo.step(mut w: WaterDemo, dt: f32, stick_x: f32, stick_z: f32) {
         }
         b.speed = damp(b.speed, hypot2(b.at.x - from.x, b.at.z - from.z) / dt, 6.0f32, dt)
         if ashore { w.waddle(mut b, from) }
-        w.floats[i] = b
+        i += 1u64
     }
+    w.floats = move floats
     w.lay_hulls()
     if w.which is .Beach { w.light_lanterns(dt) }
     if w.which.is_journey() && !w.own_hour { w.tod.hour = story_hour(w.which, w.trip) }
@@ -1636,14 +1638,15 @@ pub fn WaterDemo.build_scene(
         insts.push(solid(if below { game_render.shape_with_mat(shape, game_render.MAT_SHORE) } else { shape }, here, NO_TURN, FULL_SIZE, 0.83f32))
     }
     for i in 0u64..w.floats.len() {
-        let b = w.floats[i]
+        let at = w.floats[i].at
+        let lift = w.floats[i].lift
         let shape = game_render.shape_with_tex((WATER_MESH_MOVER + i.to_u32()) | cast, TEX_WATER_PROPS)
-        insts.push(solid(shape, [b.at.x - ox, b.at.y + b.lift, b.at.z - oz], b.at.rotation(), FULL_SIZE, 0.6f32))
+        insts.push(solid(shape, [at.x - ox, at.y + lift, at.z - oz], at.rotation(), FULL_SIZE, 0.6f32))
     }
     if w.which is .Island && w.floats.len() > 0u64 {
-        let b = w.floats[0]
+        let at = w.floats[0].at
         let from = math.Vec3.new(1.0f32, 0.88f32, 3.5f32)
-        let to = math.Vec3.new(b.at.x, b.at.y, b.at.z).add(b.at.rotation().mul_vec3(math.Vec3.new(0.0f32, 0.3f32, -1.13f32)))
+        let to = math.Vec3.new(at.x, at.y, at.z).add(at.rotation().mul_vec3(math.Vec3.new(0.0f32, 0.3f32, -1.13f32)))
         let line = to.sub(from)
         let mid = from.add(line.scale(0.5f32))
         let rope = solid(MESH_CYLINDER | cast, [mid.x, mid.y, mid.z],

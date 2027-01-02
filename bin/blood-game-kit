@@ -4,7 +4,7 @@ set -euo pipefail
 KIT_ROOT=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")
 KIT_GIT_URL="${BLOOD_GAME_KIT_URL:-https://github.com/alexgorbatchev/android-blood-game-kit.git}"
 UPDATER_GIT_URL="${ANDROID_UPDATER_KIT_URL:-https://github.com/alexgorbatchev/android-updater-kit.git}"
-UPDATER_COMMIT="${ANDROID_UPDATER_KIT_REV:-72b1ec5d8ad352706ceab01c71eda113539663c9}"
+UPDATER_COMMIT="${ANDROID_UPDATER_KIT_REV:-f3a01a636cb19395f9c2d372858485394b8cb285}"
 
 usage() {
     cat <<'EOF'
